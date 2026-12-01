@@ -6,7 +6,6 @@ use bit::BitIndex;
 use byteorder::{LittleEndian, ReadBytesExt};
 use num::FromPrimitive;
 
-#[cfg(feature = "debugger")]
 pub mod disass;
 pub mod exec;
 

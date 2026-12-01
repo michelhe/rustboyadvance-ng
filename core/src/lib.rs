@@ -41,6 +41,7 @@ pub use interrupt::Interrupt;
 pub use interrupt::SharedInterruptFlags;
 pub mod gba;
 pub use gba::GameBoyAdvance;
+pub mod inspect;
 #[cfg(test)]
 mod gba_tests;
 pub mod dma;

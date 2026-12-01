@@ -1,4 +1,3 @@
-#[cfg(feature = "debugger")]
 pub mod disass;
 pub mod exec;
 
