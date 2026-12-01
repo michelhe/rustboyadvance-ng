@@ -9,7 +9,6 @@ use bit::BitIndex;
 
 // copied and slightly adjusted from arm7tdmi/thumb/mod.rs
 fn thumb_decode(i: u16) -> (&'static str, String) {
-    let offset5 = i.bit_range(6..11) as u8;
     let load = i.bit(11);
     if i & 0xf800 == 0x1800 {
         (
@@ -25,9 +24,8 @@ fn thumb_decode(i: u16) -> (&'static str, String) {
         (
             "MoveShiftedReg",
             format!(
-                "exec_thumb_move_shifted_reg::<{BS_OP}, {IMM}>",
+                "exec_thumb_move_shifted_reg::<{BS_OP}>",
                 BS_OP = i.bit_range(11..13) as u8,
-                IMM = i.bit_range(6..11) as u8
             ),
         )
     } else if i & 0xe000 == 0x2000 {
@@ -84,28 +82,18 @@ fn thumb_decode(i: u16) -> (&'static str, String) {
         )
     } else if i & 0xe000 == 0x6000 {
         let is_transferring_bytes = i.bit(12);
-        let offset = if is_transferring_bytes {
-            offset5
-        } else {
-            (offset5 << 3) >> 1
-        };
         (
             "LdrStrImmOffset",
             format!(
-                "exec_thumb_ldr_str_imm_offset::<{LOAD}, {BYTE}, {OFFSET}>",
+                "exec_thumb_ldr_str_imm_offset::<{LOAD}, {BYTE}>",
                 LOAD = load,
                 BYTE = is_transferring_bytes,
-                OFFSET = offset
             ),
         )
     } else if i & 0xf000 == 0x8000 {
         (
             "LdrStrHalfWord",
-            format!(
-                "exec_thumb_ldr_str_halfword::<{LOAD}, {OFFSET}>",
-                LOAD = load,
-                OFFSET = (offset5 << 1) as i32
-            ),
+            format!("exec_thumb_ldr_str_halfword::<{LOAD}>", LOAD = load),
         )
     } else if i & 0xf000 == 0x9000 {
         (
@@ -344,14 +332,16 @@ fn arm_decode(i: u32) -> (&'static str, String) {
                                 ("Undefined", String::from("arm_undefined"))
                             }
                         } else {
+                            let imm = i.bit(25);
+                            let shift_by_reg = if imm { false } else { i.bit(4) };
                             (
                                 "DataProcessing",
                                 format!(
                                     "exec_arm_data_processing::<{OP}, {IMM}, {SET_FLAGS}, {SHIFT_BY_REG}>",
                                     OP = i.bit_range(21..25),
-                                    IMM = i.bit(25),
+                                    IMM = imm,
                                     SET_FLAGS = i.bit(20),
-                                    SHIFT_BY_REG = i.bit(4)
+                                    SHIFT_BY_REG = shift_by_reg
                                 ),
                             )
                         }
@@ -361,20 +351,25 @@ fn arm_decode(i: u32) -> (&'static str, String) {
         }
         0b01 => {
             match (i.bit(25), i.bit(4)) {
-                (_, F) | (F, T) => (
-                    "SingleDataTransfer",
-                    format!(
-                        "exec_arm_ldr_str::<{LOAD}, {WRITEBACK}, {PRE_INDEX}, {BYTE}, {SHIFT}, {ADD}, {BS_OP}, {SHIFT_BY_REG}>",
-                        LOAD = i.bit(20),
-                        WRITEBACK = i.bit(21),
-                        BYTE = i.bit(22),
-                        ADD = i.bit(23),
-                        PRE_INDEX = i.bit(24),
-                        SHIFT = i.bit(25),
-                        BS_OP = i.bit_range(5..7) as u8,
-                        SHIFT_BY_REG = i.bit(4),
-                    ),
-                ),
+                (_, F) | (F, T) => {
+                    let shift = i.bit(25);
+                    let bs_op = if shift { i.bit_range(5..7) as u8 } else { 0 };
+                    let shift_by_reg = if shift { i.bit(4) } else { false };
+                    (
+                        "SingleDataTransfer",
+                        format!(
+                            "exec_arm_ldr_str::<{LOAD}, {WRITEBACK}, {PRE_INDEX}, {BYTE}, {SHIFT}, {ADD}, {BS_OP}, {SHIFT_BY_REG}>",
+                            LOAD = i.bit(20),
+                            WRITEBACK = i.bit(21),
+                            BYTE = i.bit(22),
+                            ADD = i.bit(23),
+                            PRE_INDEX = i.bit(24),
+                            SHIFT = shift,
+                            BS_OP = bs_op,
+                            SHIFT_BY_REG = shift_by_reg,
+                        ),
+                    )
+                }
                 (T, T) => ("Undefined", String::from("arm_undefined")), /* Possible ARM11 but we don't implement these */
             }
         }
