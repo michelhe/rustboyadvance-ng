@@ -205,3 +205,12 @@ fn test_rom_cpu_05_ldm_s_thumb() {
         30,
     );
 }
+
+#[test]
+fn test_rom_cpu_06_nested_exc() {
+    run_regression_rom(
+        "cpu_06_nested_exc.gba",
+        include_bytes!("../../tests/roms/cpu_06_nested_exc.gba"),
+        30,
+    );
+}
