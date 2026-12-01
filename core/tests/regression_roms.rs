@@ -214,3 +214,12 @@ fn test_rom_cpu_06_nested_exc() {
         30,
     );
 }
+
+#[test]
+fn test_rom_cpu_07_ldrt_mode() {
+    run_regression_rom(
+        "cpu_07_ldrt_mode.gba",
+        include_bytes!("../../tests/roms/cpu_07_ldrt_mode.gba"),
+        30,
+    );
+}
