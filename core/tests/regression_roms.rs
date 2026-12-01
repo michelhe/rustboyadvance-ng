@@ -169,3 +169,12 @@ fn test_rom_cpu_01_unaligned_c() {
         30,
     );
 }
+
+#[test]
+fn test_rom_cpu_02_msr_imm_c() {
+    run_regression_rom(
+        "cpu_02_msr_imm_c.gba",
+        include_bytes!("../../tests/roms/cpu_02_msr_imm_c.gba"),
+        30,
+    );
+}

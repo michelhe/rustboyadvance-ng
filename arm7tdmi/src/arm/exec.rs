@@ -77,10 +77,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         let value = if IMM {
             let immediate = insn & 0xff;
             let rotate = 2 * insn.bit_range(8..12);
-            let mut carry = self.cpsr.C();
-            let v = self.ror(immediate, rotate, &mut carry, false, true);
-            self.cpsr.set_C(carry);
-            v
+            immediate.rotate_right(rotate)
         } else {
             self.get_reg((insn & 0b1111) as usize)
         };
