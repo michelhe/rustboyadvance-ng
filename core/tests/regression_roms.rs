@@ -160,3 +160,12 @@ fn test_rom_smoke() {
     // Verify Mode 3 green pixel (0x03E0 -> R=0, G=31<<3=0xF8, B=0)
     assert_eq!(gba.get_frame_buffer()[0], 0x0000_F800);
 }
+
+#[test]
+fn test_rom_cpu_01_unaligned_c() {
+    run_regression_rom(
+        "cpu_01_unaligned_c.gba",
+        include_bytes!("../../tests/roms/cpu_01_unaligned_c.gba"),
+        30,
+    );
+}
