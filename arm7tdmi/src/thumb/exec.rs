@@ -129,7 +129,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             CMN => self.alu_add_flags(dst, src, &mut carry, &mut overflow),
             ORR => dst | src,
             MUL => {
-                let m = self.get_required_multipiler_array_cycles(src);
+                let m = self.get_required_multipiler_array_cycles(dst, true);
                 for _ in 0..m {
                     self.idle_cycle();
                 }
@@ -232,7 +232,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
 
             // +1I
             self.idle_cycle();
-            CpuAction::AdvancePC(Seq)
+            CpuAction::AdvancePC(NonSeq)
         } else {
             let value = self.get_reg(rd);
             if BYTE {
@@ -333,7 +333,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             let data = self.ldr_half(addr, NonSeq);
             self.idle_cycle();
             self.gpr[rd] = data;
-            CpuAction::AdvancePC(Seq)
+            CpuAction::AdvancePC(NonSeq)
         } else {
             self.store_aligned_16(addr, self.gpr[rd] as u16, NonSeq);
             CpuAction::AdvancePC(NonSeq)
@@ -351,7 +351,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             let data = self.ldr_word(addr, NonSeq);
             self.idle_cycle();
             self.gpr[RD] = data;
-            CpuAction::AdvancePC(Seq)
+            CpuAction::AdvancePC(NonSeq)
         } else {
             self.store_aligned_32(addr, self.gpr[RD], NonSeq);
             CpuAction::AdvancePC(NonSeq)
@@ -404,11 +404,6 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             };
         }
         macro_rules! pop {
-            ($r:expr) => {
-                let val = self.load_32(self.gpr[REG_SP] & !3, Seq);
-                self.set_reg($r, val);
-                self.gpr[REG_SP] += 4;
-            };
             ($r:expr, $access:ident) => {
                 let val = self.load_32(self.gpr[REG_SP] & !3, $access);
                 $access = Seq;
@@ -439,7 +434,9 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                 }
             }
             if FLAG_R {
-                pop!(REG_PC);
+                let val = self.load_32(self.gpr[REG_SP] & !3, access);
+                self.set_reg(REG_PC, val);
+                self.gpr[REG_SP] += 4;
                 self.pc &= !1;
                 result = CpuAction::PipelineFlushed;
                 self.reload_pipeline16();
@@ -512,6 +509,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             // From gbatek.htm: Empty Rlist: R15 loaded/stored (ARMv4 only), and Rb=Rb+40h (ARMv4-v5).
             if LOAD {
                 let val = self.load_32(addr, NonSeq);
+                self.idle_cycle();
                 self.pc = val & !1;
                 result = CpuAction::PipelineFlushed;
                 self.reload_pipeline16();

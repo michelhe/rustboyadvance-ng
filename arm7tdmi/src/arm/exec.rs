@@ -644,7 +644,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
 
         self.set_reg(rd, result);
 
-        let m = self.get_required_multipiler_array_cycles(op2);
+        let m = self.get_required_multipiler_array_cycles(op2, true);
         for _ in 0..m {
             self.idle_cycle();
         }
@@ -690,7 +690,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         self.set_reg(rd_hi, (result >> 32) as i32 as u32);
         self.set_reg(rd_lo, (result & 0xffffffff) as i32 as u32);
         self.idle_cycle();
-        let m = self.get_required_multipiler_array_cycles(self.get_reg(rs));
+        let m = self.get_required_multipiler_array_cycles(op2, U_FLAG);
         for _ in 0..m {
             self.idle_cycle();
         }
@@ -712,11 +712,11 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         let rd = insn.bit_range(12..16) as usize;
         if BYTE {
             let t = self.load_8(base_addr, NonSeq);
-            self.store_8(base_addr, self.get_reg(insn.rm()) as u8, Seq);
+            self.store_8(base_addr, self.get_reg(insn.rm()) as u8, NonSeq);
             self.set_reg(rd, t as u32);
         } else {
             let t = self.ldr_word(base_addr, NonSeq);
-            self.store_aligned_32(base_addr, self.get_reg(insn.rm()), Seq);
+            self.store_aligned_32(base_addr, self.get_reg(insn.rm()), NonSeq);
             self.set_reg(rd, t);
         }
         self.idle_cycle();

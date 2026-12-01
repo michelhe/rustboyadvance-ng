@@ -250,3 +250,12 @@ fn test_rom_cpu_10_mul_v() {
         30,
     );
 }
+
+#[test]
+fn test_rom_cpu_11_timing() {
+    run_regression_rom(
+        "cpu_11_timing.gba",
+        include_bytes!("../../tests/roms/cpu_11_timing.gba"),
+        30,
+    );
+}
