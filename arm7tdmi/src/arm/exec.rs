@@ -178,10 +178,10 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         } else {
             self.get_reg(rn)
         };
-        let mut s_flag = SET_FLAGS;
         let opcode =
             AluOpCode::from_u8(OP).unwrap_or_else(|| unsafe { std::hint::unreachable_unchecked() });
 
+        let cpsr_c = self.cpsr.C() as u32;
         let mut carry = self.cpsr.C();
         let op2 = if IMM {
             let immediate = insn & 0xff;
@@ -212,12 +212,9 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             self.register_shift(&shifted_reg, &mut carry)
         };
 
-        if rd == REG_PC && s_flag {
-            self.transfer_spsr_mode();
-            s_flag = false;
-        }
+        let restore_spsr = rd == REG_PC && SET_FLAGS;
 
-        let alu_res = if s_flag {
+        let alu_res = if SET_FLAGS && !restore_spsr {
             let mut overflow = self.cpsr.V();
             let result = match opcode {
                 AND | TST => op1 & op2,
@@ -241,31 +238,30 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             } else {
                 Some(result)
             }
+        } else if opcode.is_setting_flags() {
+            // TST/TEQ/CMP/CMN with rd == REG_PC && SET_FLAGS never write Rd.
+            None
         } else {
-            let c = carry as u32;
-            // TST/TEQ/CMP/CMN with s_flag=false is only reachable after the
-            // `rd == REG_PC && s_flag` block above called transfer_spsr_mode()
-            // and cleared s_flag. Those opcodes never write to Rd, so return None.
-            if opcode.is_setting_flags() {
-                None
-            } else {
-                Some(match opcode {
-                    AND => op1 & op2,
-                    EOR => op1 ^ op2,
-                    SUB => op1.wrapping_sub(op2),
-                    RSB => op2.wrapping_sub(op1),
-                    ADD => op1.wrapping_add(op2),
-                    ADC => op1.wrapping_add(op2).wrapping_add(c),
-                    SBC => op1.wrapping_sub(op2.wrapping_add(1 - c)),
-                    RSC => op2.wrapping_sub(op1.wrapping_add(1 - c)),
-                    ORR => op1 | op2,
-                    MOV => op2,
-                    BIC => op1 & (!op2),
-                    MVN => !op2,
-                    _ => unreachable!(),
-                })
-            }
+            Some(match opcode {
+                AND => op1 & op2,
+                EOR => op1 ^ op2,
+                SUB => op1.wrapping_sub(op2),
+                RSB => op2.wrapping_sub(op1),
+                ADD => op1.wrapping_add(op2),
+                ADC => op1.wrapping_add(op2).wrapping_add(cpsr_c),
+                SBC => op1.wrapping_sub(op2.wrapping_add(1 - cpsr_c)),
+                RSC => op2.wrapping_sub(op1.wrapping_add(1 - cpsr_c)),
+                ORR => op1 | op2,
+                MOV => op2,
+                BIC => op1 & (!op2),
+                MVN => !op2,
+                _ => unreachable!(),
+            })
         };
+
+        if restore_spsr {
+            self.transfer_spsr_mode();
+        }
 
         let mut result = CpuAction::AdvancePC(Seq);
         if let Some(alu_res) = alu_res {
