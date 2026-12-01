@@ -133,9 +133,8 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                 for _ in 0..m {
                     self.idle_cycle();
                 }
-                // TODO - meaningless values?
+                // C is unpredictable on ARMv4T; V is unaffected.
                 carry = false;
-                overflow = false;
                 dst.wrapping_mul(src)
             }
             BIC => dst & (!src),
