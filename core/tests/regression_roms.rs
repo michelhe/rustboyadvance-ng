@@ -196,3 +196,12 @@ fn test_rom_cpu_04_adc_carry() {
         30,
     );
 }
+
+#[test]
+fn test_rom_cpu_05_ldm_s_thumb() {
+    run_regression_rom(
+        "cpu_05_ldm_s_thumb.gba",
+        include_bytes!("../../tests/roms/cpu_05_ldm_s_thumb.gba"),
+        30,
+    );
+}
