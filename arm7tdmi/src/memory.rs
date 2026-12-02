@@ -33,6 +33,7 @@ pub enum MemoryAccessWidth {
 
 /// A trait meant to abstract memory accesses and report the access type back to the user of the arm7tdmi::Arm7tdmiCore
 ///
+/// ```ignore
 /// struct Memory {
 ///     data: [u8; 0x4000]
 /// }
@@ -57,6 +58,7 @@ pub enum MemoryAccessWidth {
 ///
 /// let mem = Shared::new(Memory { ... });
 /// let cpu = arm7tdmi::Arm7tdmiCore::new(mem.clone())
+/// ```
 ///
 pub trait MemoryInterface {
     /// Read a byte
