@@ -50,32 +50,43 @@ impl Gpu {
         macro_rules! render_loop {
             ($read_pixel_index:ident) => {
                 loop {
-                    let mut map_addr = tilemap_base
+                    let mut map_addr = (tilemap_base
                         + SCREEN_BLOCK_SIZE * sbb
-                        + 2 * index2d!(u32, se_row, se_column, 32);
+                        + 2 * index2d!(u32, se_row, se_column, 32))
+                        & 0xFFFF;
                     for _ in se_row..32 {
                         let entry = TileMapEntry(self.vram.read_16(map_addr));
                         let tile_addr = tileset_base + entry.tile_index() * tile_size;
 
-                        for tile_px in start_tile_x..8 {
-                            let index = self.$read_pixel_index(
-                                tile_addr,
-                                if entry.x_flip() { 7 - tile_px } else { tile_px },
-                                if entry.y_flip() { 7 - tile_py } else { tile_py },
-                            );
+                        if tile_addr >= 0x10000 {
+                            for _ in start_tile_x..8 {
+                                self.bg_line[bg][screen_x as usize] = Rgb15::TRANSPARENT;
+                                screen_x += 1;
+                                if (DISPLAY_WIDTH as u32) == screen_x {
+                                    return;
+                                }
+                            }
+                        } else {
                             let palette_bank = match pixel_format {
                                 PixelFormat::BPP4 => entry.palette_bank() as u32,
                                 PixelFormat::BPP8 => 0u32,
                             };
-                            let color = self.get_palette_color(index as u32, palette_bank, 0);
-                            self.bg_line[bg][screen_x as usize] = color;
-                            screen_x += 1;
-                            if (DISPLAY_WIDTH as u32) == screen_x {
-                                return;
+                            for tile_px in start_tile_x..8 {
+                                let index = self.$read_pixel_index(
+                                    tile_addr,
+                                    if entry.x_flip() { 7 - tile_px } else { tile_px },
+                                    if entry.y_flip() { 7 - tile_py } else { tile_py },
+                                );
+                                let color = self.get_palette_color(index as u32, palette_bank, 0);
+                                self.bg_line[bg][screen_x as usize] = color;
+                                screen_x += 1;
+                                if (DISPLAY_WIDTH as u32) == screen_x {
+                                    return;
+                                }
                             }
                         }
                         start_tile_x = 0;
-                        map_addr += 2;
+                        map_addr = (map_addr + 2) & 0xFFFF;
                     }
                     se_row = 0;
                     if bg_width == 512 {
@@ -118,9 +129,14 @@ impl Gpu {
                     continue;
                 }
             }
-            let map_addr = screen_block + index2d!(u32, t.0 / 8, t.1 / 8, texture_size / 8);
+            let map_addr =
+                (screen_block + index2d!(u32, t.0 / 8, t.1 / 8, texture_size / 8)) & 0xFFFF;
             let tile_index = self.vram.read_8(map_addr) as u32;
             let tile_addr = char_block + tile_index * 0x40;
+            if tile_addr >= 0x10000 {
+                self.bg_line[bg][screen_x as usize] = Rgb15::TRANSPARENT;
+                continue;
+            }
 
             let pixel_index = self.read_pixel_index(
                 tile_addr,
