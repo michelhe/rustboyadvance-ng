@@ -1236,6 +1236,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-inspect"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crc32fast",
+ "flate2",
+ "rustboyadvance-core",
+]
+
+[[package]]
 name = "gdbstub"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

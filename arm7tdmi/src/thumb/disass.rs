@@ -275,7 +275,6 @@ impl ThumbInstruction {
     }
 }
 
-#[cfg(feature = "debugger")]
 impl fmt::Display for ThumbInstruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.fmt {

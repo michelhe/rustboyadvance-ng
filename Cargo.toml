@@ -9,7 +9,8 @@ members = [
     "platform/rustboyadvance-wasm",
     "platform/rustboyadvance-jni",
     "platform/rustboyadvance-term",
-    "fps_bench"
+    "fps_bench",
+    "tools/gba-inspect"
 ]
 
 default-members = ["platform/rustboyadvance-sdl2"]
