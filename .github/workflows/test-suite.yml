@@ -1,0 +1,266 @@
+name: Test Suite
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-suite:
+    name: Cargo & mGBA Test Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-test-suite-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-test-suite-cargo-registry-
+
+      - name: Cache Cargo git index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-test-suite-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-test-suite-cargo-git-
+
+      - name: Cache Cargo target directory
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-test-suite-cargo-target-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-test-suite-cargo-target-
+
+      - name: Cache open-source test assets
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rba-test-assets
+          key: rba-test-assets-v1-61158c3ca3
+
+      - name: Download open-source test assets (mGBA suite & Cult-of-GBA BIOS)
+        run: |
+          python3 scripts/ci_test_suite.py \
+            --download-assets \
+            --assets-dir "$HOME/.cache/rba-test-assets"
+
+      - name: Run Cargo tests (head)
+        id: cargo-head
+        shell: bash
+        run: |
+          set -uo pipefail
+          ARM7_LOG="${{ runner.temp }}/cargo-head-arm7.log"
+          CORE_LOG="${{ runner.temp }}/cargo-head-core.log"
+          DOC_LOG="${{ runner.temp }}/cargo-head-arm7-doc.log"
+
+          echo "::group::cargo test -p arm7tdmi --lib --tests"
+          cargo test -p arm7tdmi --lib --tests 2>&1 | tee "$ARM7_LOG"
+          ARM7_RC=${PIPESTATUS[0]}
+          echo "::endgroup::"
+
+          echo "::group::cargo test -p rustboyadvance-core"
+          cargo test -p rustboyadvance-core 2>&1 | tee "$CORE_LOG"
+          CORE_RC=${PIPESTATUS[0]}
+          echo "::endgroup::"
+
+          echo "::group::cargo test -p arm7tdmi --doc (informational)"
+          cargo test -p arm7tdmi --doc 2>&1 | tee "$DOC_LOG"
+          DOC_RC=${PIPESTATUS[0]}
+          echo "::endgroup::"
+
+          {
+            echo "arm7_rc=$ARM7_RC"
+            echo "core_rc=$CORE_RC"
+            echo "doc_rc=$DOC_RC"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$ARM7_RC" -ne 0 ] || [ "$CORE_RC" -ne 0 ]; then
+            echo "::error::Required cargo tests failed (arm7tdmi=$ARM7_RC, core=$CORE_RC)"
+            exit 1
+          fi
+
+      - name: Build gba-inspect (head)
+        run: |
+          cargo build --release -p gba-inspect
+          cp target/release/gba-inspect "${{ runner.temp }}/gba-inspect-head"
+
+      - name: Run headless mGBA suite & benchmark (head)
+        run: |
+          HEAD_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          python3 scripts/ci_test_suite.py \
+            --run \
+            --inspect-bin "${{ runner.temp }}/gba-inspect-head" \
+            --suite "$HOME/.cache/rba-test-assets/suite.gba" \
+            --bios "$HOME/.cache/rba-test-assets/bios.bin" \
+            --nes-rom external/gba-tests/nes/nes.gba \
+            --label "head" \
+            --sha "$HEAD_SHA" \
+            --cargo-arm7-log "${{ runner.temp }}/cargo-head-arm7.log" \
+            --cargo-arm7-rc "${{ steps.cargo-head.outputs.arm7_rc }}" \
+            --cargo-core-log "${{ runner.temp }}/cargo-head-core.log" \
+            --cargo-core-rc "${{ steps.cargo-head.outputs.core_rc }}" \
+            --cargo-arm7-doc-log "${{ runner.temp }}/cargo-head-arm7-doc.log" \
+            --cargo-arm7-doc-rc "${{ steps.cargo-head.outputs.doc_rc }}" \
+            --out "${{ runner.temp }}/head.json"
+
+      - name: Build & run base commit comparison (PR only)
+        id: base
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          BASE_DIR="${{ runner.temp }}/base-worktree"
+          SHARED_TARGET="${{ github.workspace }}/target"
+
+          cleanup() {
+            if [ -d "$BASE_DIR" ]; then
+              git worktree remove --force "$BASE_DIR" || rm -rf "$BASE_DIR"
+            fi
+          }
+          trap cleanup EXIT
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+
+          git worktree add --detach "$BASE_DIR" "$BASE_SHA"
+
+          if [ ! -f "$BASE_DIR/tools/gba-inspect/Cargo.toml" ]; then
+            echo "::notice::Base commit $BASE_SHA predates tools/gba-inspect; skipping base comparison."
+            echo "has_base=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Populate external/gba-tests in base worktree without extra network calls
+          if [ -d "external/gba-tests/nes" ] && [ ! -f "$BASE_DIR/external/gba-tests/nes/nes.gba" ]; then
+            rm -rf "$BASE_DIR/external/gba-tests"
+            cp -a "external/gba-tests" "$BASE_DIR/external/gba-tests"
+            rm -rf "$BASE_DIR/external/gba-tests/.git"
+          fi
+
+          echo "::group::Build gba-inspect (base: $BASE_SHA)"
+          CARGO_TARGET_DIR="$SHARED_TARGET" cargo build --release --manifest-path "$BASE_DIR/Cargo.toml" -p gba-inspect
+          cp "$SHARED_TARGET/release/gba-inspect" "${{ runner.temp }}/gba-inspect-base"
+          echo "::endgroup::"
+
+          echo "::group::Run Cargo tests (base: $BASE_SHA)"
+          set +e
+          CARGO_TARGET_DIR="$SHARED_TARGET" cargo test --manifest-path "$BASE_DIR/Cargo.toml" -p arm7tdmi --lib --tests \
+            > "${{ runner.temp }}/cargo-base-arm7.log" 2>&1
+          BASE_ARM7_RC=$?
+          CARGO_TARGET_DIR="$SHARED_TARGET" cargo test --manifest-path "$BASE_DIR/Cargo.toml" -p rustboyadvance-core \
+            > "${{ runner.temp }}/cargo-base-core.log" 2>&1
+          BASE_CORE_RC=$?
+          CARGO_TARGET_DIR="$SHARED_TARGET" cargo test --manifest-path "$BASE_DIR/Cargo.toml" -p arm7tdmi --doc \
+            > "${{ runner.temp }}/cargo-base-arm7-doc.log" 2>&1
+          BASE_DOC_RC=$?
+          set -e
+          echo "base cargo test rcs: arm7=$BASE_ARM7_RC core=$BASE_CORE_RC doc=$BASE_DOC_RC"
+          echo "::endgroup::"
+
+          python3 scripts/ci_test_suite.py \
+            --run \
+            --inspect-bin "${{ runner.temp }}/gba-inspect-base" \
+            --suite "$HOME/.cache/rba-test-assets/suite.gba" \
+            --bios "$HOME/.cache/rba-test-assets/bios.bin" \
+            --nes-rom external/gba-tests/nes/nes.gba \
+            --label "base" \
+            --sha "$BASE_SHA" \
+            --cargo-arm7-log "${{ runner.temp }}/cargo-base-arm7.log" \
+            --cargo-arm7-rc "$BASE_ARM7_RC" \
+            --cargo-core-log "${{ runner.temp }}/cargo-base-core.log" \
+            --cargo-core-rc "$BASE_CORE_RC" \
+            --cargo-arm7-doc-log "${{ runner.temp }}/cargo-base-arm7-doc.log" \
+            --cargo-arm7-doc-rc "$BASE_DOC_RC" \
+            --out "${{ runner.temp }}/base.json"
+
+          echo "has_base=true" >> "$GITHUB_OUTPUT"
+
+      - name: Compare base vs head & check for regressions
+        id: compare
+        run: |
+          if [ "${{ steps.base.outputs.has_base }}" = "true" ] && [ -f "${{ runner.temp }}/base.json" ]; then
+            python3 scripts/ci_test_suite.py \
+              --compare "${{ runner.temp }}/base.json" "${{ runner.temp }}/head.json" \
+              --markdown-out "${{ runner.temp }}/report.md" \
+              --fail-on-regression
+          else
+            python3 scripts/ci_test_suite.py \
+              --report "${{ runner.temp }}/head.json" \
+              --markdown-out "${{ runner.temp }}/report.md"
+          fi
+
+      - name: Append report to job summary
+        if: always()
+        run: |
+          if [ -f "${{ runner.temp }}/report.md" ]; then
+            cat "${{ runner.temp }}/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Post or update sticky PR comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const reportPath = `${process.env.RUNNER_TEMP}/report.md`;
+            if (!fs.existsSync(reportPath)) {
+              core.info('No report.md generated; skipping PR comment.');
+              return;
+            }
+            const pr = context.payload.pull_request;
+            const isFork = pr?.head?.repo?.full_name !== context.payload.repository?.full_name;
+            if (isFork) {
+              core.info('Fork PR detected; skipping PR comment (report is available in job summary).');
+              return;
+            }
+            const body = fs.readFileSync(reportPath, 'utf8');
+            const marker = '<!-- rba-test-suite-report -->';
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                per_page: 100,
+              });
+              const existing = comments.find((c) => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: existing.id,
+                  body,
+                });
+                core.info(`Updated sticky PR comment #${existing.id}`);
+              } else {
+                const created = await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.issue.number,
+                  body,
+                });
+                core.info(`Created sticky PR comment #${created.data.id}`);
+              }
+            } catch (err) {
+              core.warning(`Unable to post/update PR comment (check permissions): ${err.message}`);
+            }
