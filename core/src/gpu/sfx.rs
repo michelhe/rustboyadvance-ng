@@ -37,31 +37,27 @@ impl Gpu {
             RenderLayerKind::Background2 => self.bg_line[2][x],
             RenderLayerKind::Background3 => self.bg_line[3][x],
             RenderLayerKind::Objects => self.obj_buffer_get(x, y).color,
-            RenderLayerKind::Backdrop => Rgb15(self.palette_ram.read_16(0)),
+            RenderLayerKind::Backdrop => Rgb15(self.palette_ram.read_16(0) & 0x7FFF),
         }
     }
 
     /// Composes the render layers into a final scanline while applying needed special effects, and render it to the frame buffer
-    pub fn finalize_scanline(&mut self, bg_start: usize, bg_end: usize) {
-        let backdrop_color = Rgb15(self.palette_ram.read_16(0));
+    pub fn finalize_scanline(&mut self, bg_range: std::ops::Range<usize>) {
+        let backdrop_color = Rgb15(self.palette_ram.read_16(0) & 0x7FFF);
 
         // filter out disabled backgrounds and sort by priority
         // the backgrounds are sorted once for the entire scanline
-        let mut sorted_backgrounds: ArrayVec<usize, 4> = (bg_start..=bg_end)
+        let mut sorted_backgrounds: ArrayVec<usize, 4> = bg_range
             .filter(|bg| self.dispcnt.enable_bg[*bg])
             .collect();
         sorted_backgrounds.sort_by_key(|bg| (self.bgcnt[*bg].priority, *bg));
 
         let y = self.vcount;
-
-        let output = unsafe {
-            let ptr = self.frame_buffer[y * DISPLAY_WIDTH..].as_mut_ptr();
-            std::slice::from_raw_parts_mut(ptr, DISPLAY_WIDTH)
-        };
+        let mut line = [0u32; DISPLAY_WIDTH];
 
         if !self.dispcnt.is_using_windows() {
-            for (x, pixel) in output.iter_mut().enumerate() {
-                let win = WindowInfo::new(WindowType::WinNone, WindowFlags::all());
+            let win = WindowInfo::new(WindowType::WinNone, WindowFlags::all());
+            for (x, pixel) in line.iter_mut().enumerate() {
                 *pixel = self
                     .finalize_pixel(x, y, &win, &sorted_backgrounds, backdrop_color)
                     .to_rgb24();
@@ -78,17 +74,17 @@ impl Gpu {
                     .take(self.win0.right())
                     .skip(self.win0.left())
                 {
-                    output[x] = self
+                    line[x] = self
                         .finalize_pixel(x, y, &win, &backgrounds, backdrop_color)
                         .to_rgb24();
                     *is_occupid = true;
                     occupied_count += 1;
                 }
             }
-            if occupied_count == DISPLAY_WIDTH {
-                return;
-            }
-            if self.dispcnt.enable_window1 && self.win1.contains_y(y) {
+            if occupied_count < DISPLAY_WIDTH
+                && self.dispcnt.enable_window1
+                && self.win1.contains_y(y)
+            {
                 let win = WindowInfo::new(WindowType::Win1, self.win1.flags);
                 let backgrounds = filter_window_backgrounds(&sorted_backgrounds, win.flags);
                 for (x, is_occupid) in occupied
@@ -100,55 +96,58 @@ impl Gpu {
                     if *is_occupid {
                         continue;
                     }
-                    output[x] = self
+                    line[x] = self
                         .finalize_pixel(x, y, &win, &backgrounds, backdrop_color)
                         .to_rgb24();
                     *is_occupid = true;
                     occupied_count += 1;
                 }
             }
-            if occupied_count == DISPLAY_WIDTH {
-                return;
-            }
-            let win_out = WindowInfo::new(WindowType::WinOut, self.winout_flags);
-            let win_out_backgrounds = filter_window_backgrounds(&sorted_backgrounds, win_out.flags);
-            if self.dispcnt.enable_obj_window {
-                let win_obj = WindowInfo::new(WindowType::WinObj, self.winobj_flags);
-                let win_obj_backgrounds =
-                    filter_window_backgrounds(&sorted_backgrounds, win_obj.flags);
-                for (x, is_occupied) in occupied.iter().enumerate().take(DISPLAY_WIDTH) {
-                    if *is_occupied {
-                        continue;
+            if occupied_count < DISPLAY_WIDTH {
+                let win_out = WindowInfo::new(WindowType::WinOut, self.winout_flags);
+                let win_out_backgrounds =
+                    filter_window_backgrounds(&sorted_backgrounds, win_out.flags);
+                if self.dispcnt.enable_obj_window {
+                    let win_obj = WindowInfo::new(WindowType::WinObj, self.winobj_flags);
+                    let win_obj_backgrounds =
+                        filter_window_backgrounds(&sorted_backgrounds, win_obj.flags);
+                    for (x, is_occupied) in occupied.iter().enumerate().take(DISPLAY_WIDTH) {
+                        if *is_occupied {
+                            continue;
+                        }
+                        let obj_entry = self.obj_buffer_get(x, y);
+                        if obj_entry.window {
+                            // WinObj
+                            line[x] = self
+                                .finalize_pixel(x, y, &win_obj, &win_obj_backgrounds, backdrop_color)
+                                .to_rgb24();
+                        } else {
+                            // WinOut
+                            line[x] = self
+                                .finalize_pixel(x, y, &win_out, &win_out_backgrounds, backdrop_color)
+                                .to_rgb24();
+                        }
                     }
-                    let obj_entry = self.obj_buffer_get(x, y);
-                    if obj_entry.window {
-                        // WinObj
-                        output[x] = self
-                            .finalize_pixel(x, y, &win_obj, &win_obj_backgrounds, backdrop_color)
-                            .to_rgb24();
-                    } else {
-                        // WinOut
-                        output[x] = self
+                } else {
+                    for (x, is_occupied) in occupied.iter().enumerate() {
+                        if *is_occupied {
+                            continue;
+                        }
+                        line[x] = self
                             .finalize_pixel(x, y, &win_out, &win_out_backgrounds, backdrop_color)
                             .to_rgb24();
                     }
                 }
-            } else {
-                for (x, is_occupied) in occupied.iter().enumerate() {
-                    if *is_occupied {
-                        continue;
-                    }
-                    output[x] = self
-                        .finalize_pixel(x, y, &win_out, &win_out_backgrounds, backdrop_color)
-                        .to_rgb24();
-                }
             }
         }
+
+        let row_start = y * DISPLAY_WIDTH;
+        self.frame_buffer[row_start..row_start + DISPLAY_WIDTH].copy_from_slice(&line);
     }
 
     #[must_use]
     fn finalize_pixel(
-        &mut self,
+        &self,
         x: usize,
         y: usize,
         win: &WindowInfo,
