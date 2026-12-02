@@ -238,13 +238,25 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             0..=7 => self.gpr[r],
             8..=12 => {
                 if self.cpsr.mode() == CpuMode::Fiq {
-                    self.gpr[r]
-                } else {
                     self.banks.gpr_banked_old_r8_12[r - 8]
+                } else {
+                    self.gpr[r]
                 }
             }
-            13 => self.banks.gpr_banked_r13[0],
-            14 => self.banks.gpr_banked_r14[0],
+            13 => {
+                if matches!(self.cpsr.mode(), CpuMode::User | CpuMode::System) {
+                    self.gpr[13]
+                } else {
+                    self.banks.gpr_banked_r13[0]
+                }
+            }
+            14 => {
+                if matches!(self.cpsr.mode(), CpuMode::User | CpuMode::System) {
+                    self.gpr[14]
+                } else {
+                    self.banks.gpr_banked_r14[0]
+                }
+            }
             _ => panic!("invalid register"),
         }
     }
@@ -269,16 +281,24 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             0..=7 => self.gpr[r] = val,
             8..=12 => {
                 if self.cpsr.mode() == CpuMode::Fiq {
-                    self.gpr[r] = val;
-                } else {
                     self.banks.gpr_banked_old_r8_12[r - 8] = val;
+                } else {
+                    self.gpr[r] = val;
                 }
             }
             13 => {
-                self.banks.gpr_banked_r13[0] = val;
+                if matches!(self.cpsr.mode(), CpuMode::User | CpuMode::System) {
+                    self.gpr[13] = val;
+                } else {
+                    self.banks.gpr_banked_r13[0] = val;
+                }
             }
             14 => {
-                self.banks.gpr_banked_r14[0] = val;
+                if matches!(self.cpsr.mode(), CpuMode::User | CpuMode::System) {
+                    self.gpr[14] = val;
+                } else {
+                    self.banks.gpr_banked_r14[0] = val;
+                }
             }
             _ => panic!("invalid register"),
         }
