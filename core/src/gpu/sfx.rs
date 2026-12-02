@@ -94,8 +94,8 @@ impl Gpu {
                 for (x, is_occupid) in occupied
                     .iter_mut()
                     .enumerate()
-                    .take(self.win0.right())
-                    .skip(self.win0.left())
+                    .take(self.win1.right())
+                    .skip(self.win1.left())
                 {
                     if *is_occupid {
                         continue;
