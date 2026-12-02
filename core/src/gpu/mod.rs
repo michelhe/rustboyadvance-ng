@@ -529,7 +529,7 @@ impl BusIO for Gpu {
                 if ofs >= 0x18000 {
                     ofs -= 0x8000;
                 }
-                self.vram.write_16(ofs, value)
+                self.vram.write_16(ofs & !1, value)
             }
             PAGE_OAM => self.oam.write_16(addr & 0x3fe, value),
             _ => unreachable!(),
@@ -564,7 +564,13 @@ impl DebugRead for Gpu {
         let page = (addr >> 24) as usize;
         match page {
             PAGE_PALRAM => self.palette_ram.read_8(addr & 0x3ff),
-            PAGE_VRAM => self.vram.read_8(addr & ((VIDEO_RAM_SIZE as u32) - 1)),
+            PAGE_VRAM => {
+                let mut ofs = addr & ((VIDEO_RAM_SIZE as u32) - 1);
+                if ofs >= 0x18000 {
+                    ofs -= 0x8000;
+                }
+                self.vram.read_8(ofs)
+            }
             PAGE_OAM => self.oam.read_8(addr & 0x3ff),
             _ => unreachable!(),
         }

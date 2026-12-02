@@ -218,8 +218,8 @@ impl BusIO for IoDevices {
         match io_addr {
             REG_DISPCNT => io.gpu.write_dispcnt(value),
             REG_DISPSTAT => io.gpu.write_dispstat(value),
-            REG_BG0CNT => io.gpu.bgcnt[0].write(value),
-            REG_BG1CNT => io.gpu.bgcnt[1].write(value),
+            REG_BG0CNT => io.gpu.bgcnt[0].write(value & !(1 << 13)),
+            REG_BG1CNT => io.gpu.bgcnt[1].write(value & !(1 << 13)),
             REG_BG2CNT => io.gpu.bgcnt[2].write(value),
             REG_BG3CNT => io.gpu.bgcnt[3].write(value),
             REG_BG0HOFS => io.gpu.bg_hofs[0] = value & 0x1ff,
