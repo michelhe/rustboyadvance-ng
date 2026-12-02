@@ -568,11 +568,8 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         }
     }
 
-    pub fn thumb_undefined(&mut self, insn: u16) -> CpuAction {
-        panic!(
-            "executing undefind thumb instruction {:04x} at @{:08x}",
-            insn,
-            self.pc_thumb()
-        )
+    pub fn thumb_undefined(&mut self, _insn: u16) -> CpuAction {
+        self.exception(Exception::UndefinedInstruction, self.pc.wrapping_sub(2));
+        CpuAction::PipelineFlushed
     }
 }
