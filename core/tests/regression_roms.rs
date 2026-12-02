@@ -276,3 +276,15 @@ fn test_rom_gpu_01_win1_bounds() {
     assert_eq!(pixel_at(&gba, 100, 80), 0x0000_F800, "(100, 80) inside WIN1 should be green");
     assert_eq!(pixel_at(&gba, 20, 80), 0x00F8_0000, "(20, 80) outside WIN1 should be red");
 }
+
+#[test]
+fn test_rom_gpu_02_affine_line0() {
+    let gba = run_regression_rom(
+        "gpu_02_affine_line0.gba",
+        include_bytes!("../../tests/roms/gpu_02_affine_line0.gba"),
+        30,
+    );
+    assert_eq!(pixel_at(&gba, 10, 0), 0x00F8_0000, "row 0 should be red");
+    assert_eq!(pixel_at(&gba, 10, 1), 0x0000_F800, "row 1 should be green");
+    assert_eq!(pixel_at(&gba, 10, 2), 0x0000_00F8, "row 2 should be blue");
+}
