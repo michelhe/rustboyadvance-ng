@@ -147,7 +147,7 @@ impl Gpu {
                     if screen_x >= screen_width {
                         break;
                     }
-                    let cur = self.obj_buffer_get(screen_x as usize, screen_y as usize);
+                    let cur = self.obj_buffer_get(screen_x as usize);
                     if cur.priority <= attrs.2.priority()
                         && !cur.color.is_transparent()
                         && !attrs.is_obj_window()
@@ -174,12 +174,7 @@ impl Gpu {
                             self.$read_pixel_index_fn(tile_addr, tile_x as u32, tile_y as u32);
                         let pixel_color =
                             self.get_palette_color(pixel_index as u32, palette_bank, PALRAM_OFS_FG);
-                        self.write_obj_pixel(
-                            screen_x as usize,
-                            screen_y as usize,
-                            pixel_color,
-                            &attrs,
-                        );
+                        self.write_obj_pixel(screen_x as usize, pixel_color, &attrs);
                     }
                 }
             };
@@ -260,7 +255,7 @@ impl Gpu {
                     if screen_x >= screen_width {
                         break;
                     }
-                    let cur = self.obj_buffer_get(screen_x as usize, screen_y as usize);
+                    let cur = self.obj_buffer_get(screen_x as usize);
                     if cur.priority <= attrs.2.priority()
                         && !cur.color.is_transparent()
                         && !attrs.is_obj_window()
@@ -285,12 +280,7 @@ impl Gpu {
                         self.$read_pixel_index_fn(tile_addr, tile_x as u32, tile_y as u32);
                     let pixel_color =
                         self.get_palette_color(pixel_index as u32, palette_bank, PALRAM_OFS_FG);
-                    self.write_obj_pixel(
-                        screen_x as usize,
-                        screen_y as usize,
-                        pixel_color,
-                        &attrs,
-                    );
+                    self.write_obj_pixel(screen_x as usize, pixel_color, &attrs);
                 }
             };
         }
@@ -301,8 +291,8 @@ impl Gpu {
         }
     }
 
-    fn write_obj_pixel(&mut self, x: usize, y: usize, pixel_color: Rgb15, attrs: &ObjAttrs) {
-        let current_obj = self.obj_buffer_get_mut(x, y);
+    fn write_obj_pixel(&mut self, x: usize, pixel_color: Rgb15, attrs: &ObjAttrs) {
+        let current_obj = self.obj_buffer_get_mut(x);
         let obj_mode = attrs.0.objmode();
         match obj_mode {
             ObjMode::Normal | ObjMode::Sfx => {
@@ -325,6 +315,7 @@ impl Gpu {
     }
 
     pub(in super::super) fn render_objs(&mut self) {
+        self.obj_buffer_reset();
         for obj_num in 0..128 {
             let obj = self.read_obj_attrs(obj_num);
             match obj.0.objtype() {
