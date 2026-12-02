@@ -14,6 +14,8 @@ pub struct DebugPort {
     enable: bool,
     flags: DebugFlags,
     debug_string: Box<[u8]>,
+    #[serde(skip)]
+    pub print_stdout: bool,
 }
 
 impl Default for DebugPort {
@@ -22,6 +24,7 @@ impl Default for DebugPort {
             enable: false,
             flags: DebugFlags(0),
             debug_string: vec![0; DEBUG_STRING_SIZE].into_boxed_slice(),
+            print_stdout: false,
         }
     }
 }
@@ -75,10 +78,30 @@ impl DebugPort {
 
     fn debug(&mut self) {
         if self.flags.send() {
-            let message = str::from_utf8(&self.debug_string)
+            let end = self
+                .debug_string
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(self.debug_string.len());
+
+            let raw_level = self.flags.level();
+            if self.print_stdout {
+                let level_str = match raw_level {
+                    0 => "FATAL",
+                    1 => "ERROR",
+                    2 => "WARN",
+                    3 => "INFO",
+                    4 => "DEBUG",
+                    _ => "UNK",
+                };
+                let msg = String::from_utf8_lossy(&self.debug_string[..end]);
+                println!("[mGBA:{}] {}", level_str, msg);
+            }
+
+            let message = str::from_utf8(&self.debug_string[..end])
                 .expect("Failed to parse log message to valid utf8");
 
-            let level: Level = match self.flags.level() {
+            let level: Level = match raw_level {
                 0 | 1 => Level::Error,
                 2 => Level::Warn,
                 3 => Level::Info,

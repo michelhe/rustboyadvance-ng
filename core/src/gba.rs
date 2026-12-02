@@ -49,7 +49,7 @@ struct SaveState {
 }
 
 #[derive(Debug, PartialEq)]
-enum BusMaster {
+pub(crate) enum BusMaster {
     Dma,
     Cpu,
 }
@@ -276,12 +276,12 @@ impl GameBoyAdvance {
     }
 
     #[inline]
-    fn dma_step(&mut self) {
+    pub(crate) fn dma_step(&mut self) {
         self.io_devs.dmac.perform_work(&mut self.sysbus);
     }
 
     #[inline]
-    fn cpu_interrupt(&mut self) {
+    pub(crate) fn cpu_interrupt(&mut self) {
         self.cpu.irq();
         self.io_devs.haltcnt = HaltState::Running; // Clear out from low power mode
     }
@@ -295,7 +295,7 @@ impl GameBoyAdvance {
     }
 
     #[inline]
-    fn get_bus_master(&mut self) -> Option<BusMaster> {
+    pub(crate) fn get_bus_master(&mut self) -> Option<BusMaster> {
         match (self.io_devs.dmac.is_active(), self.io_devs.haltcnt) {
             (true, _) => Some(BusMaster::Dma),
             (false, HaltState::Running) => Some(BusMaster::Cpu),

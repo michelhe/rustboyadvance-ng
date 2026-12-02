@@ -50,7 +50,6 @@ impl DecodedInstruction {
     }
 }
 
-#[cfg(feature = "debugger")]
 impl fmt::Display for DecodedInstruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

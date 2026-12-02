@@ -143,6 +143,11 @@ impl Scheduler {
         self.events.peek().map(|e| e.typ)
     }
 
+    #[inline]
+    pub fn peek_next_with_time(&self) -> Option<(EventType, usize)> {
+        self.events.peek().map(|e| (e.typ, e.time))
+    }
+
     /// Schedule an event to be executed in `when` cycles from now
     pub fn schedule(&mut self, event: FutureEvent) {
         let (typ, when) = event;
