@@ -67,6 +67,7 @@ jobs:
         id: cargo-head
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           ARM7_LOG="${{ runner.temp }}/cargo-head-arm7.log"
           CORE_LOG="${{ runner.temp }}/cargo-head-core.log"
