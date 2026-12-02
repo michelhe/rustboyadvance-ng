@@ -135,7 +135,13 @@ impl Gpu {
         let half_width = bbox_w / 2;
         let half_height = bbox_h / 2;
         let screen_width = DISPLAY_WIDTH as i32;
-        let iy = dy - half_height;
+        let obj_vsize = (self.mosaic.obj_vsize() + 1) as i32;
+        let sample_dy = if attrs.0.mosaic() && obj_vsize > 1 {
+            (dy - (screen_y % obj_vsize)).clamp(0, bbox_h - 1)
+        } else {
+            dy
+        };
+        let iy = sample_dy - half_height;
 
         macro_rules! render_loop {
             ($read_pixel_index_fn:ident) => {
@@ -238,7 +244,17 @@ impl Gpu {
         // render the pixels
         let screen_width = DISPLAY_WIDTH as i32;
         let end_x = ref_x + obj_w;
-        let sprite_y = if attrs.1.v_flip() { obj_h - dy - 1 } else { dy };
+        let obj_vsize = (self.mosaic.obj_vsize() + 1) as i32;
+        let sample_dy = if attrs.0.mosaic() && obj_vsize > 1 {
+            (dy - (screen_y % obj_vsize)).clamp(0, obj_h - 1)
+        } else {
+            dy
+        };
+        let sprite_y = if attrs.1.v_flip() {
+            obj_h - sample_dy - 1
+        } else {
+            sample_dy
+        };
         let tile_y = sprite_y % 8;
 
         macro_rules! render_loop {
@@ -295,6 +311,7 @@ impl Gpu {
                     if pixel_color != Rgb15::TRANSPARENT {
                         current_obj.color = pixel_color;
                         current_obj.alpha = obj_mode == ObjMode::Sfx;
+                        current_obj.mosaic = attrs.0.mosaic();
                     }
                     current_obj.priority = attrs.2.priority();
                 }
@@ -317,6 +334,7 @@ impl Gpu {
                 ObjType::Affine | ObjType::AffineDoubleSize => self.render_affine_obj(obj, obj_num),
             }
         }
+        self.apply_obj_horizontal_mosaic();
     }
 }
 
