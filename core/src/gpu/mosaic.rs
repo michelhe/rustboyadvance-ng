@@ -30,19 +30,18 @@ impl Gpu {
         if hsize <= 1 {
             return;
         }
-        let y = self.vcount;
         let mut latched = ObjBufferEntry::default();
         let mut count = 0usize;
         for x in 0..DISPLAY_WIDTH {
             if count == 0 {
-                let entry = *self.obj_buffer_get(x, y);
+                let entry = *self.obj_buffer_get(x);
                 latched = if entry.mosaic {
                     entry
                 } else {
                     ObjBufferEntry::default()
                 };
             } else {
-                let cur = self.obj_buffer_get_mut(x, y);
+                let cur = self.obj_buffer_get_mut(x);
                 if cur.mosaic {
                     if latched.mosaic {
                         cur.color = latched.color;
