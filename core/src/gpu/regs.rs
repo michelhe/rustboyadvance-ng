@@ -89,7 +89,7 @@ impl GpuMemoryMappedIO for DisplayControl {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DisplayStatus {
     pub vblank_flag: bool,
     pub hblank_flag: bool,
@@ -98,6 +98,20 @@ pub struct DisplayStatus {
     pub hblank_irq_enable: bool,
     pub vcount_irq_enable: bool,
     pub vcount_setting: usize,
+}
+
+impl Default for DisplayStatus {
+    fn default() -> Self {
+        Self {
+            vblank_flag: false,
+            hblank_flag: false,
+            vcount_flag: true,
+            vblank_irq_enable: false,
+            hblank_irq_enable: false,
+            vcount_irq_enable: false,
+            vcount_setting: 0,
+        }
+    }
 }
 
 impl GpuMemoryMappedIO for DisplayStatus {
