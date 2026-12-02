@@ -198,10 +198,12 @@ impl Gpu {
             let (top_layer, bot_layer) = (top_layer, bot_layer);
             match self.bldcnt.mode {
                 BlendMode::BldAlpha => {
-                    if bot_flags.contains_render_layer(&bot_layer) {
+                    if top_layer.kind != RenderLayerKind::Backdrop
+                        && bot_flags.contains_render_layer(&bot_layer)
+                    {
                         self.do_alpha(top_layer.pixel, bot_layer.pixel)
                     } else {
-                        // alpha blending must have a 2nd target
+                        // alpha blending must have a 2nd target (backdrop cannot blend with itself)
                         top_layer.pixel
                     }
                 }
@@ -219,20 +221,23 @@ impl Gpu {
 
     #[inline]
     fn do_alpha(&self, upper: Rgb15, lower: Rgb15) -> Rgb15 {
-        let eva = self.bldalpha.eva;
-        let evb = self.bldalpha.evb;
+        let eva = self.bldalpha.eva.min(16);
+        let evb = self.bldalpha.evb.min(16);
         upper.blend_with(lower, eva, evb)
     }
 
     #[inline]
     fn do_brighten(&self, c: Rgb15) -> Rgb15 {
-        let evy = self.bldy;
+        let evy = self.bldy.min(16);
         c.blend_with(Rgb15::WHITE, 16 - evy, evy)
     }
 
     #[inline]
     fn do_darken(&self, c: Rgb15) -> Rgb15 {
-        let evy = self.bldy;
-        c.blend_with(Rgb15::BLACK, 16 - evy, evy)
+        let evy = self.bldy.min(16);
+        let r = c.r() - ((c.r() * evy) >> 4);
+        let g = c.g() - ((c.g() * evy) >> 4);
+        let b = c.b() - ((c.b() * evy) >> 4);
+        Rgb15::from_rgb(r, g, b)
     }
 }
