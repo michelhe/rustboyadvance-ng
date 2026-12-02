@@ -86,6 +86,8 @@ pub struct BgAffine {
 pub struct ObjBufferEntry {
     pub(super) window: bool,
     pub(super) alpha: bool,
+    #[serde(default)]
+    pub(super) mosaic: bool,
     pub(super) color: Rgb15,
     pub(super) priority: u16,
 }
@@ -95,6 +97,7 @@ impl Default for ObjBufferEntry {
         ObjBufferEntry {
             window: false,
             alpha: false,
+            mosaic: false,
             color: Rgb15::TRANSPARENT,
             priority: 4,
         }
@@ -290,10 +293,17 @@ impl Gpu {
 
     pub fn get_ref_point(&self, bg: usize) -> Point {
         assert!(bg == 2 || bg == 3);
-        (
-            self.bg_aff[bg - 2].internal_x,
-            self.bg_aff[bg - 2].internal_y,
-        )
+        let aff = &self.bg_aff[bg - 2];
+        let bg_vsize = (self.mosaic.bg_vsize() + 1) as usize;
+        if self.bgcnt[bg].mosaic && bg_vsize > 1 {
+            let rem = (self.vcount % bg_vsize) as i32;
+            (
+                aff.internal_x - rem * (aff.pb as i32),
+                aff.internal_y - rem * (aff.pd as i32),
+            )
+        } else {
+            (aff.internal_x, aff.internal_y)
+        }
     }
 
     pub fn render_scanline(&mut self) {
@@ -315,6 +325,7 @@ impl Gpu {
                 for bg in 0..=3 {
                     if self.dispcnt.enable_bg[bg] {
                         self.render_reg_bg(bg);
+                        self.apply_bg_horizontal_mosaic(bg);
                     }
                 }
                 self.finalize_scanline(0..4);
@@ -322,34 +333,42 @@ impl Gpu {
             1 => {
                 if self.dispcnt.enable_bg[2] {
                     self.render_aff_bg(2);
+                    self.apply_bg_horizontal_mosaic(2);
                 }
                 if self.dispcnt.enable_bg[1] {
                     self.render_reg_bg(1);
+                    self.apply_bg_horizontal_mosaic(1);
                 }
                 if self.dispcnt.enable_bg[0] {
                     self.render_reg_bg(0);
+                    self.apply_bg_horizontal_mosaic(0);
                 }
                 self.finalize_scanline(0..3);
             }
             2 => {
                 if self.dispcnt.enable_bg[3] {
                     self.render_aff_bg(3);
+                    self.apply_bg_horizontal_mosaic(3);
                 }
                 if self.dispcnt.enable_bg[2] {
                     self.render_aff_bg(2);
+                    self.apply_bg_horizontal_mosaic(2);
                 }
                 self.finalize_scanline(2..4);
             }
             3 => {
                 self.render_mode3(2);
+                self.apply_bg_horizontal_mosaic(2);
                 self.finalize_scanline(2..3);
             }
             4 => {
                 self.render_mode4(2);
+                self.apply_bg_horizontal_mosaic(2);
                 self.finalize_scanline(2..3);
             }
             5 => {
                 self.render_mode5(2);
+                self.apply_bg_horizontal_mosaic(2);
                 self.finalize_scanline(2..3);
             }
             6 | 7 => {
@@ -358,7 +377,6 @@ impl Gpu {
             }
             _ => unreachable!(),
         }
-        // self.mosaic_sfx();
     }
 
     /// Clears the gpu obj buffer
