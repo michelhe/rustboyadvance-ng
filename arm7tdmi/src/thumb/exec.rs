@@ -14,14 +14,14 @@ use MemoryAccess::*;
 impl<I: MemoryInterface> Arm7tdmiCore<I> {
     /// Format 1
     /// Execution Time: 1S
-    pub(in super::super) fn exec_thumb_move_shifted_reg<const BS_OP: u8, const IMM: u8>(
+    pub(in super::super) fn exec_thumb_move_shifted_reg<const BS_OP: u8>(
         &mut self,
         insn: u16,
     ) -> CpuAction {
         let rd = (insn & 0b111) as usize;
         let rs = insn.bit_range(3..6) as usize;
 
-        let shift_amount = IMM as u32;
+        let shift_amount = insn.bit_range(6..11) as u32;
         let mut carry = self.cpsr.C();
         let bsop = match BS_OP {
             0 => BarrelShiftOpCode::LSL,
@@ -307,29 +307,27 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
 
     /// Format 9
     /// Execution Time: 1S+1N+1I for LDR, or 2N for STR
-    pub(in super::super) fn exec_thumb_ldr_str_imm_offset<
-        const LOAD: bool,
-        const BYTE: bool,
-        const OFFSET: u8,
-    >(
+    pub(in super::super) fn exec_thumb_ldr_str_imm_offset<const LOAD: bool, const BYTE: bool>(
         &mut self,
         insn: u16,
     ) -> CpuAction {
         let rb = insn.bit_range(3..6) as usize;
-        let addr = self.gpr[rb].wrapping_add(OFFSET as u32);
+        let offset5 = insn.bit_range(6..11) as u32;
+        let offset = if BYTE { offset5 } else { offset5 << 2 };
+        let addr = self.gpr[rb].wrapping_add(offset);
         self.do_exec_thumb_ldr_str::<LOAD, BYTE>(insn, addr)
     }
 
     /// Format 10
     /// Execution Time: 1S+1N+1I for LDR, or 2N for STR
-    pub(in super::super) fn exec_thumb_ldr_str_halfword<const LOAD: bool, const OFFSET: i32>(
+    pub(in super::super) fn exec_thumb_ldr_str_halfword<const LOAD: bool>(
         &mut self,
         insn: u16,
     ) -> CpuAction {
         let rb = insn.bit_range(3..6) as usize;
         let rd = (insn & 0b111) as usize;
-        let base = self.gpr[rb] as i32;
-        let addr = base.wrapping_add(OFFSET) as Addr;
+        let offset = (insn.bit_range(6..11) << 1) as u32;
+        let addr = self.gpr[rb].wrapping_add(offset);
         if LOAD {
             let data = self.ldr_half(addr, NonSeq);
             self.idle_cycle();
