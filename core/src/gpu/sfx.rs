@@ -30,13 +30,13 @@ fn filter_window_backgrounds(
 
 impl Gpu {
     #[allow(unused)]
-    fn layer_to_pixel(&mut self, x: usize, y: usize, layer: &RenderLayer) -> Rgb15 {
+    fn layer_to_pixel(&mut self, x: usize, layer: &RenderLayer) -> Rgb15 {
         match layer.kind {
             RenderLayerKind::Background0 => self.bg_line[0][x],
             RenderLayerKind::Background1 => self.bg_line[1][x],
             RenderLayerKind::Background2 => self.bg_line[2][x],
             RenderLayerKind::Background3 => self.bg_line[3][x],
-            RenderLayerKind::Objects => self.obj_buffer_get(x, y).color,
+            RenderLayerKind::Objects => self.obj_buffer_get(x).color,
             RenderLayerKind::Backdrop => Rgb15(self.palette_ram.read_16(0) & 0x7FFF),
         }
     }
@@ -60,7 +60,7 @@ impl Gpu {
             let win = WindowInfo::new(WindowType::WinNone, WindowFlags::all());
             for (x, pixel) in line.iter_mut().enumerate() {
                 *pixel = self
-                    .finalize_pixel(x, y, &win, &sorted_backgrounds, backdrop_color)
+                    .finalize_pixel(x, &win, &sorted_backgrounds, backdrop_color)
                     .to_rgb24();
             }
         } else {
@@ -74,7 +74,7 @@ impl Gpu {
                         continue;
                     }
                     line[x] = self
-                        .finalize_pixel(x, y, &win, &backgrounds, backdrop_color)
+                        .finalize_pixel(x, &win, &backgrounds, backdrop_color)
                         .to_rgb24();
                     *is_occupied = true;
                     occupied_count += 1;
@@ -91,7 +91,7 @@ impl Gpu {
                         continue;
                     }
                     line[x] = self
-                        .finalize_pixel(x, y, &win, &backgrounds, backdrop_color)
+                        .finalize_pixel(x, &win, &backgrounds, backdrop_color)
                         .to_rgb24();
                     *is_occupied = true;
                     occupied_count += 1;
@@ -101,7 +101,7 @@ impl Gpu {
                 let win_out = WindowInfo::new(WindowType::WinOut, self.winout_flags);
                 let win_out_backgrounds =
                     filter_window_backgrounds(&sorted_backgrounds, win_out.flags);
-                if self.dispcnt.enable_obj_window {
+                if self.dispcnt.enable_obj_window && self.dispcnt.enable_obj {
                     let win_obj = WindowInfo::new(WindowType::WinObj, self.winobj_flags);
                     let win_obj_backgrounds =
                         filter_window_backgrounds(&sorted_backgrounds, win_obj.flags);
@@ -109,28 +109,16 @@ impl Gpu {
                         if *is_occupied {
                             continue;
                         }
-                        let obj_entry = self.obj_buffer_get(x, y);
+                        let obj_entry = self.obj_buffer_get(x);
                         if obj_entry.window {
                             // WinObj
                             line[x] = self
-                                .finalize_pixel(
-                                    x,
-                                    y,
-                                    &win_obj,
-                                    &win_obj_backgrounds,
-                                    backdrop_color,
-                                )
+                                .finalize_pixel(x, &win_obj, &win_obj_backgrounds, backdrop_color)
                                 .to_rgb24();
                         } else {
                             // WinOut
                             line[x] = self
-                                .finalize_pixel(
-                                    x,
-                                    y,
-                                    &win_out,
-                                    &win_out_backgrounds,
-                                    backdrop_color,
-                                )
+                                .finalize_pixel(x, &win_out, &win_out_backgrounds, backdrop_color)
                                 .to_rgb24();
                         }
                     }
@@ -140,7 +128,7 @@ impl Gpu {
                             continue;
                         }
                         line[x] = self
-                            .finalize_pixel(x, y, &win_out, &win_out_backgrounds, backdrop_color)
+                            .finalize_pixel(x, &win_out, &win_out_backgrounds, backdrop_color)
                             .to_rgb24();
                     }
                 }
@@ -155,7 +143,6 @@ impl Gpu {
     fn finalize_pixel(
         &self,
         x: usize,
-        y: usize,
         win: &WindowInfo,
         backgrounds: &[usize],
         backdrop_color: Rgb15,
@@ -181,7 +168,7 @@ impl Gpu {
         drop(it);
 
         // Now that backgrounds are taken care of, we need to check if there is an object pixel that takes priority of one of the layers
-        let obj_entry = self.obj_buffer_get(x, y);
+        let obj_entry = self.obj_buffer_get(x);
         if win.flags.obj_enabled() && self.dispcnt.enable_obj && !obj_entry.color.is_transparent() {
             let obj_layer = RenderLayer::objects(obj_entry.color, obj_entry.priority);
             if obj_layer.priority <= top_layer.priority {
