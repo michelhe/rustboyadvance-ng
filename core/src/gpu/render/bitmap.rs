@@ -17,18 +17,11 @@ impl Gpu {
         let pc = self.bg_aff[bg - 2].pc as i32;
         let ref_point = self.get_ref_point(bg);
 
-        let wraparound = self.bgcnt[bg].affine_wraparound;
-
         for x in 0..DISPLAY_WIDTH {
-            let mut t = utils::transform_bg_point(ref_point, x as i32, pa, pc);
+            let t = utils::transform_bg_point(ref_point, x as i32, pa, pc);
             if !SCREEN_VIEWPORT.contains_point(t) {
-                if wraparound {
-                    t.0 = t.0.rem_euclid(SCREEN_VIEWPORT.w);
-                    t.1 = t.1.rem_euclid(SCREEN_VIEWPORT.h);
-                } else {
-                    self.bg_line[bg][x] = Rgb15::TRANSPARENT;
-                    continue;
-                }
+                self.bg_line[bg][x] = Rgb15::TRANSPARENT;
+                continue;
             }
             let pixel_index = index2d!(u32, t.0, t.1, DISPLAY_WIDTH);
             let pixel_ofs = 2 * pixel_index;
@@ -50,18 +43,11 @@ impl Gpu {
         let pc = self.bg_aff[bg - 2].pc as i32;
         let ref_point = self.get_ref_point(bg);
 
-        let wraparound = self.bgcnt[bg].affine_wraparound;
-
         for x in 0..DISPLAY_WIDTH {
-            let mut t = utils::transform_bg_point(ref_point, x as i32, pa, pc);
+            let t = utils::transform_bg_point(ref_point, x as i32, pa, pc);
             if !SCREEN_VIEWPORT.contains_point(t) {
-                if wraparound {
-                    t.0 = t.0.rem_euclid(SCREEN_VIEWPORT.w);
-                    t.1 = t.1.rem_euclid(SCREEN_VIEWPORT.h);
-                } else {
-                    self.bg_line[bg][x] = Rgb15::TRANSPARENT;
-                    continue;
-                }
+                self.bg_line[bg][x] = Rgb15::TRANSPARENT;
+                continue;
             }
             let bitmap_index = index2d!(u32, t.0, t.1, DISPLAY_WIDTH);
             let bitmap_ofs = page_ofs + (bitmap_index as u32);
@@ -84,18 +70,11 @@ impl Gpu {
         let pc = self.bg_aff[bg - 2].pc as i32;
         let ref_point = self.get_ref_point(bg);
 
-        let wraparound = self.bgcnt[bg].affine_wraparound;
-
         for x in 0..DISPLAY_WIDTH {
-            let mut t = utils::transform_bg_point(ref_point, x as i32, pa, pc);
+            let t = utils::transform_bg_point(ref_point, x as i32, pa, pc);
             if !MODE5_VIEWPORT.contains_point(t) {
-                if wraparound {
-                    t.0 = t.0.rem_euclid(MODE5_VIEWPORT.w);
-                    t.1 = t.1.rem_euclid(MODE5_VIEWPORT.h);
-                } else {
-                    self.bg_line[bg][x] = Rgb15::TRANSPARENT;
-                    continue;
-                }
+                self.bg_line[bg][x] = Rgb15::TRANSPARENT;
+                continue;
             }
             let pixel_ofs = page_ofs + 2 * index2d!(u32, t.0, t.1, MODE5_VIEWPORT.w);
             let color = Rgb15(self.vram.read_16(pixel_ofs) & 0x7FFF);
