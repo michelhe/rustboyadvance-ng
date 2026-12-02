@@ -150,6 +150,8 @@ fn thumb_decode(i: u16) -> (&'static str, String) {
         )
     } else if i & 0xff00 == 0xdf00 {
         ("Swi", String::from("exec_thumb_swi"))
+    } else if i & 0xff00 == 0xde00 {
+        ("Undefined", String::from("thumb_undefined"))
     } else if i & 0xf000 == 0xd000 {
         (
             "BranchConditional",
@@ -276,12 +278,14 @@ fn arm_decode(i: u32) -> (&'static str, String) {
             if let Some(result) = result {
                 result
             } else {
+                let hs = (i & 0b1100000) >> 5;
                 match (i.ibit(25), i.ibit(22), i.ibit(7), i.ibit(4)) {
+                    (0, _, 1, 1) if hs == 0 => ("Undefined", String::from("arm_undefined")),
                     (0, 0, 1, 1) => (
                         "HalfwordDataTransferRegOffset",
                         format!(
                             "exec_arm_ldr_str_hs_reg::<{HS}, {LOAD}, {WRITEBACK}, {PRE_INDEX}, {ADD}>",
-                            HS = (i & 0b1100000) >> 5,
+                            HS = hs,
                             LOAD = i.bit(20),
                             WRITEBACK = i.bit(21),
                             ADD = i.bit(23),
@@ -292,7 +296,7 @@ fn arm_decode(i: u32) -> (&'static str, String) {
                         "HalfwordDataTransferImmediateOffset",
                         format!(
                             "exec_arm_ldr_str_hs_imm::<{HS}, {LOAD}, {WRITEBACK}, {PRE_INDEX}, {ADD}>",
-                            HS = (i & 0b1100000) >> 5,
+                            HS = hs,
                             LOAD = i.bit(20),
                             WRITEBACK = i.bit(21),
                             ADD = i.bit(23),
@@ -302,23 +306,42 @@ fn arm_decode(i: u32) -> (&'static str, String) {
                     _ => {
                         let set_cond_flags = i.bit(20);
                         // PSR Transfers are encoded as a subset of Data Processing,
-                        // with S bit OFF and the encode opcode is one of TEQ,CMN,TST,CMN
+                        // with S bit OFF and the encode opcode is one of TEQ,CMN,TST,CMP
                         let is_op_not_touching_rd = i.bit_range(21..25) & 0b1100 == 0b1000;
                         if !set_cond_flags && is_op_not_touching_rd {
-                            if i.bit(21) {
-                                (
-                                    "MoveToStatus",
-                                    format!(
-                                        "exec_arm_transfer_to_status::<{IMM}, {SPSR_FLAG}>",
-                                        IMM = i.bit(25),
-                                        SPSR_FLAG = i.bit(22)
-                                    ),
-                                )
+                            let imm = i.bit(25);
+                            if imm {
+                                if i.bit(21) {
+                                    (
+                                        "MoveToStatus",
+                                        format!(
+                                            "exec_arm_transfer_to_status::<true, {SPSR_FLAG}>",
+                                            SPSR_FLAG = i.bit(22)
+                                        ),
+                                    )
+                                } else {
+                                    ("Undefined", String::from("arm_undefined"))
+                                }
+                            } else if i.bit_range(4..8) == 0 {
+                                if i.bit(21) {
+                                    (
+                                        "MoveToStatus",
+                                        format!(
+                                            "exec_arm_transfer_to_status::<false, {SPSR_FLAG}>",
+                                            SPSR_FLAG = i.bit(22)
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        "MoveFromStatus",
+                                        format!(
+                                            "exec_arm_mrs::<{SPSR_FLAG}>",
+                                            SPSR_FLAG = i.bit(22)
+                                        ),
+                                    )
+                                }
                             } else {
-                                (
-                                    "MoveFromStatus",
-                                    format!("exec_arm_mrs::<{SPSR_FLAG}>", SPSR_FLAG = i.bit(22)),
-                                )
+                                ("Undefined", String::from("arm_undefined"))
                             }
                         } else {
                             (
