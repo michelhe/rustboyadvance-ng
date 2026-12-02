@@ -233,15 +233,57 @@ pub trait DebugRead: BusIO {
 /// The caller is assumed to handle out of bound accesses,
 /// For performance reasons, this impl trusts that 'addr' is within the array range.
 impl BusIO for Box<[u8]> {
-    #[inline]
+    #[inline(always)]
     fn read_8(&mut self, addr: Addr) -> u8 {
+        debug_assert!((addr as usize) < self.len());
         unsafe { *self.get_unchecked(addr as usize) }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn read_16(&mut self, addr: Addr) -> u16 {
+        let idx = addr as usize;
+        debug_assert!(idx + 2 <= self.len());
+        unsafe {
+            let ptr = self.as_ptr().add(idx) as *const [u8; 2];
+            u16::from_le_bytes(ptr.read_unaligned())
+        }
+    }
+
+    #[inline(always)]
+    fn read_32(&mut self, addr: Addr) -> u32 {
+        let idx = addr as usize;
+        debug_assert!(idx + 4 <= self.len());
+        unsafe {
+            let ptr = self.as_ptr().add(idx) as *const [u8; 4];
+            u32::from_le_bytes(ptr.read_unaligned())
+        }
+    }
+
+    #[inline(always)]
     fn write_8(&mut self, addr: Addr, value: u8) {
+        debug_assert!((addr as usize) < self.len());
         unsafe {
             *self.get_unchecked_mut(addr as usize) = value;
+        }
+    }
+
+    #[inline(always)]
+    fn write_16(&mut self, addr: Addr, value: u16) {
+        let idx = addr as usize;
+        debug_assert!(idx + 2 <= self.len());
+        unsafe {
+            let ptr = self.as_mut_ptr().add(idx) as *mut [u8; 2];
+            ptr.write_unaligned(value.to_le_bytes());
+        }
+    }
+
+    #[inline(always)]
+    fn write_32(&mut self, addr: Addr, value: u32) {
+        let idx = addr as usize;
+        debug_assert!(idx + 4 <= self.len());
+        unsafe {
+            let ptr = self.as_mut_ptr().add(idx) as *mut [u8; 4];
+            ptr.write_unaligned(value.to_le_bytes());
         }
     }
 }
