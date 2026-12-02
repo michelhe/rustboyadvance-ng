@@ -340,6 +340,8 @@ impl Gpu {
     #[inline]
     fn update_vcount(&mut self, value: usize) {
         self.vcount = value;
+        self.win0.update_vcount(value);
+        self.win1.update_vcount(value);
         let vcount_setting = self.dispstat.vcount_setting;
         self.dispstat.vcount_flag = vcount_setting == self.vcount;
 
