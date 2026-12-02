@@ -153,7 +153,10 @@ impl Gpu {
         Gpu {
             interrupt_flags,
             dispcnt: DisplayControl::from(0x80),
-            dispstat: Default::default(),
+            dispstat: DisplayStatus {
+                vcount_flag: true,
+                ..Default::default()
+            },
             bgcnt: Default::default(),
             bg_vofs: [0; 4],
             bg_hofs: [0; 4],
@@ -196,6 +199,17 @@ impl Gpu {
             } else {
                 VRAM_OBJ_TILES_START_TEXT
             };
+        }
+    }
+
+    #[inline]
+    pub fn write_dispstat(&mut self, value: u16) {
+        let old_match_irq = self.dispstat.vcount_flag && self.dispstat.vcount_irq_enable;
+        self.dispstat.write(value);
+        self.dispstat.vcount_flag = self.dispstat.vcount_setting == self.vcount;
+        let new_match_irq = self.dispstat.vcount_flag && self.dispstat.vcount_irq_enable;
+        if !old_match_irq && new_match_irq {
+            interrupt::signal_irq(&self.interrupt_flags, Interrupt::LCD_VCounterMatch);
         }
     }
 
@@ -410,6 +424,9 @@ impl Gpu {
     fn handle_vblank_hblank_end(&mut self) -> FutureGpuEvent {
         if self.vcount < DISPLAY_HEIGHT + VBLANK_LINES - 1 {
             self.update_vcount(self.vcount + 1);
+            if self.vcount == DISPLAY_HEIGHT + VBLANK_LINES - 1 {
+                self.dispstat.vblank_flag = false;
+            }
             self.dispstat.hblank_flag = false;
             (GpuEvent::VBlankHDraw, CYCLES_HDRAW)
         } else {
@@ -570,9 +587,11 @@ mod tests {
         }
 
         for line in 0..68 {
-            println!("line = {}", 160 + line);
+            let vcount = 160 + line;
+            println!("line = {}", vcount);
+            let expected_vblank = vcount < 227;
             assert!(!gpu.dispstat.hblank_flag);
-            assert!(gpu.dispstat.vblank_flag);
+            assert_eq!(gpu.dispstat.vblank_flag, expected_vblank);
             assert_eq!(
                 sched.peek_next(),
                 Some(EventType::Gpu(GpuEvent::VBlankHDraw))
@@ -581,7 +600,7 @@ mod tests {
             update!(CYCLES_HDRAW);
 
             assert!(gpu.dispstat.hblank_flag);
-            assert!(gpu.dispstat.vblank_flag);
+            assert_eq!(gpu.dispstat.vblank_flag, expected_vblank);
             assert_eq!(
                 sched.peek_next(),
                 Some(EventType::Gpu(GpuEvent::VBlankHBlank))
