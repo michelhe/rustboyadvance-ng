@@ -130,10 +130,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         if addr & 0x3 != 0 {
             let rotation = (addr & 0x3) << 3;
             let value = self.load_32(addr & !0x3, access);
-            let mut carry = self.cpsr.C();
-            let v = self.ror(value, rotation, &mut carry, false, false);
-            self.cpsr.set_C(carry);
-            v
+            value.rotate_right(rotation)
         } else {
             self.load_32(addr, access)
         }
@@ -145,10 +142,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         if addr & 0x1 != 0 {
             let rotation = (addr & 0x1) << 3;
             let value = self.load_16(addr & !0x1, access);
-            let mut carry = self.cpsr.C();
-            let v = self.ror(value as u32, rotation, &mut carry, false, false);
-            self.cpsr.set_C(carry);
-            v
+            (value as u32).rotate_right(rotation)
         } else {
             self.load_16(addr, access) as u32
         }
