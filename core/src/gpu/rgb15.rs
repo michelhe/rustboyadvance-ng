@@ -12,14 +12,28 @@ bitfield! {
     pub b, set_b: 14, 10;
 }
 
+const RGB555_TO_RGB24: [u32; 32768] = {
+    let mut lut = [0u32; 32768];
+    let mut i = 0usize;
+    while i < 32768 {
+        let r = (i & 0x1f) as u32;
+        let g = ((i >> 5) & 0x1f) as u32;
+        let b = ((i >> 10) & 0x1f) as u32;
+        lut[i] = (r << 19) | (g << 11) | (b << 3);
+        i += 1;
+    }
+    lut
+};
+
 impl Rgb15 {
     pub const BLACK: Rgb15 = Rgb15(0);
     pub const WHITE: Rgb15 = Rgb15(0x7fff);
     pub const TRANSPARENT: Rgb15 = Rgb15(0x8000);
 
+    #[inline(always)]
     #[must_use]
     pub fn to_rgb24(&self) -> u32 {
-        ((self.r() as u32) << 19) | ((self.g() as u32) << 11) | ((self.b() as u32) << 3)
+        RGB555_TO_RGB24[(self.0 & 0x7fff) as usize]
     }
 
     pub fn from_rgb(r: u16, g: u16, b: u16) -> Rgb15 {
