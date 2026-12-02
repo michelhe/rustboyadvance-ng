@@ -517,40 +517,72 @@ impl Gpu {
     }
 }
 
+#[inline(always)]
+fn vram_offset(addr: Addr) -> Addr {
+    let mut ofs = addr & ((VIDEO_RAM_SIZE as u32) - 1);
+    if ofs >= 0x18000 {
+        ofs -= 0x8000;
+    }
+    ofs
+}
+
 impl BusIO for Gpu {
+    #[inline(always)]
     fn read_8(&mut self, addr: Addr) -> u8 {
         let page = (addr >> 24) as usize;
         match page {
             PAGE_PALRAM => self.palette_ram.read_8(addr & 0x3ff),
-            PAGE_VRAM => {
-                // complicated
-                let mut ofs = addr & ((VIDEO_RAM_SIZE as u32) - 1);
-                if ofs >= 0x18000 {
-                    ofs -= 0x8000;
-                }
-                self.vram.read_8(ofs)
-            }
+            PAGE_VRAM => self.vram.read_8(vram_offset(addr)),
             PAGE_OAM => self.oam.read_8(addr & 0x3ff),
             _ => unreachable!(),
         }
     }
 
+    #[inline(always)]
+    fn read_16(&mut self, addr: Addr) -> u16 {
+        let page = (addr >> 24) as usize;
+        match page {
+            PAGE_PALRAM => self.palette_ram.read_16(addr & 0x3fe),
+            PAGE_VRAM => self.vram.read_16(vram_offset(addr) & !1),
+            PAGE_OAM => self.oam.read_16(addr & 0x3fe),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn read_32(&mut self, addr: Addr) -> u32 {
+        let page = (addr >> 24) as usize;
+        match page {
+            PAGE_PALRAM => self.palette_ram.read_32(addr & 0x3fc),
+            PAGE_VRAM => self.vram.read_32(vram_offset(addr) & !3),
+            PAGE_OAM => self.oam.read_32(addr & 0x3fc),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
     fn write_16(&mut self, addr: Addr, value: u16) {
         let page = (addr >> 24) as usize;
         match page {
             PAGE_PALRAM => self.palette_ram.write_16(addr & 0x3fe, value),
-            PAGE_VRAM => {
-                let mut ofs = addr & ((VIDEO_RAM_SIZE as u32) - 1);
-                if ofs >= 0x18000 {
-                    ofs -= 0x8000;
-                }
-                self.vram.write_16(ofs & !1, value)
-            }
+            PAGE_VRAM => self.vram.write_16(vram_offset(addr) & !1, value),
             PAGE_OAM => self.oam.write_16(addr & 0x3fe, value),
             _ => unreachable!(),
         }
     }
 
+    #[inline(always)]
+    fn write_32(&mut self, addr: Addr, value: u32) {
+        let page = (addr >> 24) as usize;
+        match page {
+            PAGE_PALRAM => self.palette_ram.write_32(addr & 0x3fc, value),
+            PAGE_VRAM => self.vram.write_32(vram_offset(addr) & !3, value),
+            PAGE_OAM => self.oam.write_32(addr & 0x3fc, value),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
     fn write_8(&mut self, addr: Addr, value: u8) {
         fn expand_value(value: u8) -> u16 {
             (value as u16) * 0x101
@@ -560,10 +592,7 @@ impl BusIO for Gpu {
         match page {
             PAGE_PALRAM => self.palette_ram.write_16(addr & 0x3fe, expand_value(value)),
             PAGE_VRAM => {
-                let mut ofs = addr & ((VIDEO_RAM_SIZE as u32) - 1);
-                if ofs >= 0x18000 {
-                    ofs -= 0x8000;
-                }
+                let ofs = vram_offset(addr);
                 if ofs < self.vram_obj_tiles_start {
                     self.vram.write_16(ofs & !1, expand_value(value));
                 }
@@ -579,13 +608,7 @@ impl DebugRead for Gpu {
         let page = (addr >> 24) as usize;
         match page {
             PAGE_PALRAM => self.palette_ram.read_8(addr & 0x3ff),
-            PAGE_VRAM => {
-                let mut ofs = addr & ((VIDEO_RAM_SIZE as u32) - 1);
-                if ofs >= 0x18000 {
-                    ofs -= 0x8000;
-                }
-                self.vram.read_8(ofs)
-            }
+            PAGE_VRAM => self.vram.read_8(vram_offset(addr)),
             PAGE_OAM => self.oam.read_8(addr & 0x3ff),
             _ => unreachable!(),
         }
