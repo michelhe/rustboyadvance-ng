@@ -364,3 +364,22 @@ fn test_rom_gpu_06_obj_addressing() {
         "Test C: 64x64 double-size affine at y=140 must wrap past Y=255 onto y=4 (red)"
     );
 }
+
+#[test]
+fn test_rom_gpu_07_bitmap_nowrap() {
+    let gba = run_regression_rom(
+        "gpu_07_bitmap_nowrap.gba",
+        include_bytes!("../../tests/roms/gpu_07_bitmap_nowrap.gba"),
+        30,
+    );
+    assert_eq!(
+        pixel_at(&gba, 10, 10),
+        0x0000_00F8,
+        "(10, 10) inside Mode 5 160x128 viewport should be blue"
+    );
+    assert_eq!(
+        pixel_at(&gba, 200, 10),
+        0x00F8_0000,
+        "(200, 10) outside Mode 5 viewport must be red backdrop even with BG2CNT bit 13 set"
+    );
+}
