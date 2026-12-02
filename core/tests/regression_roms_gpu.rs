@@ -62,3 +62,17 @@ fn test_rom_gpu_04_mode3_black_mode6() {
         "Mode 3 pixel 0x801F must render red with bit 15 ignored"
     );
 }
+
+#[test]
+fn test_rom_gpu_05_bg_vram_bounds() {
+    let gba = run_regression_rom(
+        "gpu_05_bg_vram_bounds.gba",
+        include_bytes!("../../tests/roms/gpu_05_bg_vram_bounds.gba"),
+        30,
+    );
+    assert_eq!(
+        pixel_at(&gba, 4, 4),
+        0x00F8_0000,
+        "BG tile address >= 0x10000 must be transparent (red backdrop), not read OBJ VRAM"
+    );
+}
