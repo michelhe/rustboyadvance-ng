@@ -59,7 +59,10 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
     pub fn exec_arm_mrs<const SPSR_FLAG: bool>(&mut self, insn: u32) -> CpuAction {
         let rd = insn.bit_range(12..16) as usize;
         let result = if SPSR_FLAG {
-            self.spsr.get()
+            match self.cpsr.mode() {
+                CpuMode::User | CpuMode::System => self.cpsr.get(),
+                _ => self.spsr.get(),
+            }
         } else {
             self.cpsr.get()
         };
@@ -104,22 +107,35 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             mask |= 0xff;
         }
 
-        match self.cpsr.mode() {
+        const CPSR_PRIV_MASK: u32 = 0xF000_00DF;
+        const SPSR_MASK: u32 = 0xF000_00FF;
+
+        let cur_mode = self.cpsr.mode();
+        match cur_mode {
             CpuMode::User => {
-                if SPSR_FLAG {
-                    panic!("User mode can't access SPSR")
+                if !SPSR_FLAG {
+                    let write_mask = mask & RegPSR::FLAG_BITMASK;
+                    self.cpsr
+                        .set((self.cpsr.get() & !write_mask) | (value & write_mask));
                 }
-                self.cpsr.set_flag_bits(value);
             }
             _ => {
                 if SPSR_FLAG {
-                    self.spsr.set(value);
+                    if cur_mode != CpuMode::System {
+                        let write_mask = mask & SPSR_MASK;
+                        self.spsr
+                            .set((self.spsr.get() & !write_mask) | (value & write_mask));
+                    }
                 } else {
-                    let old_mode = self.cpsr.mode();
-                    let new_psr = RegPSR::new((self.cpsr.get() & !mask) | (value & mask));
-                    let new_mode = new_psr.mode();
-                    if old_mode != new_mode {
-                        self.change_mode(old_mode, new_mode);
+                    let write_mask = mask & CPSR_PRIV_MASK;
+                    // On ARM7TDMI, CPSR bit 4 is hardwired to 1.
+                    let new_psr = RegPSR::new(
+                        ((self.cpsr.get() & !write_mask) | (value & write_mask)) | 0x10,
+                    );
+                    if let Some(new_mode) = new_psr.try_mode()
+                        && cur_mode != new_mode
+                    {
+                        self.change_mode(cur_mode, new_mode);
                     }
                     self.cpsr = new_psr;
                 }
@@ -130,19 +146,18 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
     }
 
     fn transfer_spsr_mode(&mut self) {
-        let spsr = self.spsr;
-        // If SPSR has an invalid mode field (e.g., SYS/USR mode where SPSR is
-        // unpredictable and may be zero-initialised), skip the restore entirely.
-        // This matches the ARM7TDMI spec: the behaviour is UNPREDICTABLE in those
-        // modes, so a graceful no-op is acceptable.
-        let spsr_mode = match CpuMode::from_u32(spsr.get() & 0x1f) {
-            Some(m) => m,
-            None => return,
-        };
-        if self.cpsr.mode() != spsr_mode {
-            self.change_mode(self.cpsr.mode(), spsr_mode);
+        let old_mode = self.cpsr.mode();
+        if matches!(old_mode, CpuMode::User | CpuMode::System) {
+            return;
         }
-        self.cpsr = spsr;
+        // On ARM7TDMI, CPSR bit 4 is hardwired to 1.
+        let new_psr = RegPSR::new(self.spsr.get() | 0x10);
+        if let Some(spsr_mode) = new_psr.try_mode()
+            && old_mode != spsr_mode
+        {
+            self.change_mode(old_mode, spsr_mode);
+        }
+        self.cpsr = new_psr;
     }
 
     /// Logical/Arithmetic ALU operations
