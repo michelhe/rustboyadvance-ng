@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 use super::WindowFlags;
-use super::consts::*;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Window {
@@ -14,9 +13,7 @@ pub struct Window {
 
 impl Window {
     pub fn inside(&self, x: usize, y: usize) -> bool {
-        let left = self.left();
-        let right = self.right();
-        self.contains_y(y) && (x >= left && x < right)
+        self.contains_x(x) && self.contains_y(y)
     }
 
     #[inline]
@@ -26,12 +23,7 @@ impl Window {
 
     #[inline]
     pub fn right(&self) -> usize {
-        let left = self.left as usize;
-        let mut right = self.right as usize;
-        if right > DISPLAY_WIDTH || right < left {
-            right = DISPLAY_WIDTH;
-        }
-        right
+        self.right as usize
     }
 
     #[inline]
@@ -41,19 +33,29 @@ impl Window {
 
     #[inline]
     pub fn bottom(&self) -> usize {
-        let top = self.top as usize;
-        let mut bottom = self.bottom as usize;
-        if bottom > DISPLAY_HEIGHT || bottom < top {
-            bottom = DISPLAY_HEIGHT;
+        self.bottom as usize
+    }
+
+    #[inline]
+    pub fn contains_x(&self, x: usize) -> bool {
+        let left = self.left as usize;
+        let right = self.right as usize;
+        if left <= right {
+            x >= left && x < right
+        } else {
+            x >= left || x < right
         }
-        bottom
     }
 
     #[inline]
     pub fn contains_y(&self, y: usize) -> bool {
-        let top = self.top();
-        let bottom = self.bottom();
-        y >= top && y < bottom
+        let top = self.top as usize;
+        let bottom = self.bottom as usize;
+        if top <= bottom {
+            y >= top && y < bottom
+        } else {
+            y >= top || y < bottom
+        }
     }
 }
 
