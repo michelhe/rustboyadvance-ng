@@ -167,3 +167,12 @@ fn test_rom_gpu_09_win_wrap() {
         "(120, 80) outside wrapped WIN0 should be red"
     );
 }
+
+#[test]
+fn test_rom_gpu_10_dispstat() {
+    run_regression_rom(
+        "gpu_10_dispstat.gba",
+        include_bytes!("../../tests/roms/gpu_10_dispstat.gba"),
+        30,
+    );
+}
