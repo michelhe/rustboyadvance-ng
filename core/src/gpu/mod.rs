@@ -330,7 +330,7 @@ impl Gpu {
                         self.render_reg_bg(bg);
                     }
                 }
-                self.finalize_scanline(0, 3);
+                self.finalize_scanline(0..4);
             }
             1 => {
                 if self.is_bg_enabled(2) {
@@ -342,7 +342,7 @@ impl Gpu {
                 if self.is_bg_enabled(0) {
                     self.render_reg_bg(0);
                 }
-                self.finalize_scanline(0, 2);
+                self.finalize_scanline(0..3);
             }
             2 => {
                 if self.is_bg_enabled(3) {
@@ -351,21 +351,25 @@ impl Gpu {
                 if self.is_bg_enabled(2) {
                     self.render_aff_bg(2);
                 }
-                self.finalize_scanline(2, 3);
+                self.finalize_scanline(2..4);
             }
             3 => {
                 self.render_mode3(2);
-                self.finalize_scanline(2, 2);
+                self.finalize_scanline(2..3);
             }
             4 => {
                 self.render_mode4(2);
-                self.finalize_scanline(2, 2);
+                self.finalize_scanline(2..3);
             }
             5 => {
                 self.render_mode5(2);
-                self.finalize_scanline(2, 2);
+                self.finalize_scanline(2..3);
             }
-            _ => panic!("{:?} not supported", self.dispcnt.mode),
+            6 | 7 => {
+                // Prohibited modes display backdrop and OBJs only (no BG layers)
+                self.finalize_scanline(0..0);
+            }
+            _ => unreachable!(),
         }
         // self.mosaic_sfx();
     }
