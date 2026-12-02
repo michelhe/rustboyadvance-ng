@@ -420,7 +420,20 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         let mut result = CpuAction::AdvancePC(NonSeq);
         let rlist = insn.register_list();
         let mut access = MemoryAccess::NonSeq;
-        if POP {
+        if rlist == 0 && !FLAG_R {
+            // Empty register list: R15 loaded/stored (ARMv4T) and SP adjusted by +/-0x40.
+            if POP {
+                let val = self.load_32(self.gpr[REG_SP] & !3, NonSeq);
+                self.gpr[REG_SP] = self.gpr[REG_SP].wrapping_add(0x40);
+                self.idle_cycle();
+                self.pc = val & !1;
+                result = CpuAction::PipelineFlushed;
+                self.reload_pipeline16();
+            } else {
+                self.gpr[REG_SP] = self.gpr[REG_SP].wrapping_sub(0x40);
+                self.store_32(self.gpr[REG_SP] & !3, self.pc + 2, NonSeq);
+            }
+        } else if POP {
             for r in 0..8 {
                 if rlist.bit(r) {
                     pop!(r, access);
@@ -456,10 +469,10 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
     ) -> CpuAction {
         let mut result = CpuAction::AdvancePC(NonSeq);
 
-        let align_preserve = self.gpr[RB] & 3;
-        let mut addr = self.gpr[RB] & !3;
+        let old_base = self.gpr[RB];
+        let align_preserve = old_base & 3;
+        let mut addr = old_base & !3;
         let rlist = insn.register_list();
-        // let mut first = true;
         if rlist != 0 {
             if LOAD {
                 let mut access = NonSeq;
@@ -467,15 +480,16 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                     if rlist.bit(r) {
                         let val = self.load_32(addr, access);
                         access = Seq;
-                        addr += 4;
+                        addr = addr.wrapping_add(4);
                         self.set_reg(r, val);
                     }
                 }
                 self.idle_cycle();
                 if !rlist.bit(RB) {
-                    self.gpr[RB] = addr + align_preserve;
+                    self.gpr[RB] = addr | align_preserve;
                 }
             } else {
+                let final_base = old_base.wrapping_add(rlist.count_ones() * 4);
                 let mut first = true;
                 let mut access = NonSeq;
                 for r in 0..8 {
@@ -483,17 +497,17 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                         let v = if r != RB {
                             self.gpr[r]
                         } else if first {
-                            addr
+                            old_base
                         } else {
-                            addr + (rlist.count_ones() - 1) * 4
+                            final_base
                         };
                         self.store_32(addr, v, access);
                         access = Seq;
-                        addr += 4;
+                        addr = addr.wrapping_add(4);
                         first = false;
                     }
-                    self.gpr[RB] = addr + align_preserve;
                 }
+                self.gpr[RB] = final_base;
             }
         } else {
             // From gbatek.htm: Empty Rlist: R15 loaded/stored (ARMv4 only), and Rb=Rb+40h (ARMv4-v5).
@@ -505,8 +519,8 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             } else {
                 self.store_32(addr, self.pc + 2, NonSeq);
             }
-            addr += 0x40;
-            self.gpr[RB] = addr + align_preserve;
+            addr = addr.wrapping_add(0x40);
+            self.gpr[RB] = addr | align_preserve;
         }
 
         result
