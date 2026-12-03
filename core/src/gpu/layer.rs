@@ -1,5 +1,4 @@
 use num_derive::{FromPrimitive, ToPrimitive};
-use num_traits::FromPrimitive;
 
 use super::*;
 
@@ -13,7 +12,15 @@ pub enum RenderLayerKind {
     Objects = 0b00010000,
 }
 
+const BG_KINDS: [RenderLayerKind; 4] = [
+    RenderLayerKind::Background0,
+    RenderLayerKind::Background1,
+    RenderLayerKind::Background2,
+    RenderLayerKind::Background3,
+];
+
 impl RenderLayerKind {
+    #[inline(always)]
     pub fn get_blend_flag(&self) -> BlendFlags {
         match self {
             RenderLayerKind::Background0 => BlendFlags::BG0,
@@ -34,14 +41,16 @@ pub struct RenderLayer {
 }
 
 impl RenderLayer {
+    #[inline(always)]
     pub fn background(bg: usize, pixel: Rgb15, priority: u16) -> RenderLayer {
         RenderLayer {
-            kind: RenderLayerKind::from_usize(1 << bg).unwrap(),
+            kind: BG_KINDS[bg],
             pixel,
             priority,
         }
     }
 
+    #[inline(always)]
     pub fn objects(pixel: Rgb15, priority: u16) -> RenderLayer {
         RenderLayer {
             kind: RenderLayerKind::Objects,
@@ -50,6 +59,7 @@ impl RenderLayer {
         }
     }
 
+    #[inline(always)]
     pub fn backdrop(pixel: Rgb15) -> RenderLayer {
         RenderLayer {
             kind: RenderLayerKind::Backdrop,
@@ -58,6 +68,7 @@ impl RenderLayer {
         }
     }
 
+    #[inline(always)]
     pub(super) fn is_object(&self) -> bool {
         self.kind == RenderLayerKind::Objects
     }
