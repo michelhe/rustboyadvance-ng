@@ -13,21 +13,21 @@ struct ObjAttrs(Attribute0, Attribute1, Attribute2);
 const AFFINE_FILL: u32 = 2 * 3;
 
 impl ObjAttrs {
-    fn size(&self) -> (i32, i32) {
+    fn size(&self) -> Option<(i32, i32)> {
         match (self.1.size(), self.0.shape()) {
-            (0, 0) /* Square */  => (8, 8),
-            (1, 0) /* Square */  => (16, 16),
-            (2, 0) /* Square */  => (32, 32),
-            (3, 0) /* Square */  => (64, 64),
-            (0, 1) /* Wide */  => (16, 8),
-            (1, 1) /* Wide */  => (32, 8),
-            (2, 1) /* Wide */  => (32, 16),
-            (3, 1) /* Wide */  => (64, 32),
-            (0, 2) /* Tall */  => (8, 16),
-            (1, 2) /* Tall */  => (8, 32),
-            (2, 2) /* Tall */  => (16, 32),
-            (3, 2) /* Tall */  => (32, 64),
-            _ => (8, 8), // according to commit f01016a30b2e8482d06798895ebc674370e81816 in melonDS
+            (0, 0) /* Square */  => Some((8, 8)),
+            (1, 0) /* Square */  => Some((16, 16)),
+            (2, 0) /* Square */  => Some((32, 32)),
+            (3, 0) /* Square */  => Some((64, 64)),
+            (0, 1) /* Wide */    => Some((16, 8)),
+            (1, 1) /* Wide */    => Some((32, 8)),
+            (2, 1) /* Wide */    => Some((32, 16)),
+            (3, 1) /* Wide */    => Some((64, 32)),
+            (0, 2) /* Tall */    => Some((8, 16)),
+            (1, 2) /* Tall */    => Some((8, 32)),
+            (2, 2) /* Tall */    => Some((16, 32)),
+            (3, 2) /* Tall */    => Some((32, 64)),
+            _ => None, // shape == 3 is prohibited and hidden on GBA hardware
         }
     }
     fn x_coord_signed(&self) -> i32 {
@@ -79,7 +79,9 @@ impl Gpu {
         let screen_y = self.vcount as i32;
 
         let ref_x = attrs.x_coord_signed();
-        let (obj_w, obj_h) = attrs.size();
+        let Some((obj_w, obj_h)) = attrs.size() else {
+            return;
+        };
 
         let (bbox_w, bbox_h) = match attrs.0.objtype() {
             ObjType::AffineDoubleSize => (2 * obj_w, 2 * obj_h),
@@ -187,7 +189,9 @@ impl Gpu {
         let screen_y = self.vcount as i32;
 
         let ref_x = attrs.x_coord_signed();
-        let (obj_w, obj_h) = attrs.size();
+        let Some((obj_w, obj_h)) = attrs.size() else {
+            return;
+        };
 
         // Unsigned 8-bit wrapped vertical offset.
         let dy = (screen_y - attrs.0.y_coord() as i32) & 0xFF;

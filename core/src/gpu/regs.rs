@@ -132,6 +132,8 @@ pub struct BgControl {
     pub palette256: bool,
     pub affine_wraparound: bool,
     pub size: u8,
+    #[serde(default)]
+    pub is_affine_capable: bool,
 }
 
 impl GpuMemoryMappedIO for BgControl {
@@ -142,7 +144,7 @@ impl GpuMemoryMappedIO for BgControl {
         self.mosaic = (value >> 6) & 1 != 0;
         self.palette256 = (value >> 7) & 1 != 0;
         self.screen_base_block = (value >> 8) & 0b11111;
-        self.affine_wraparound = (value >> 13) & 1 != 0;
+        self.affine_wraparound = self.is_affine_capable && ((value >> 13) & 1 != 0);
         self.size = ((value >> 14) & 0b11) as u8;
     }
 
@@ -153,7 +155,7 @@ impl GpuMemoryMappedIO for BgControl {
             | u16::from(self.mosaic) << 6
             | u16::from(self.palette256) << 7
             | self.screen_base_block << 8
-            | u16::from(self.affine_wraparound) << 13
+            | u16::from(self.is_affine_capable && self.affine_wraparound) << 13
             | u16::from(self.size) << 14
     }
 }
