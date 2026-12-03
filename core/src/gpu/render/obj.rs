@@ -30,22 +30,18 @@ impl ObjAttrs {
             _ => (8, 8), // according to commit f01016a30b2e8482d06798895ebc674370e81816 in melonDS
         }
     }
-    fn coords(&self) -> (i32, i32) {
-        let mut y = self.0.y_coord() as i16 as i32;
+    fn x_coord_signed(&self) -> i32 {
         let mut x = self.1.x_coord() as i16 as i32;
-        if y >= (DISPLAY_HEIGHT as i32) {
-            y -= 1 << 8;
-        }
         if x >= (DISPLAY_WIDTH as i32) {
             x -= 1 << 9;
         }
-        (x, y)
+        x
     }
-    fn tile_format(&self) -> (usize, PixelFormat) {
+    fn pixel_format(&self) -> PixelFormat {
         if self.0.is_8bpp() {
-            (0x40, PixelFormat::BPP8)
+            PixelFormat::BPP8
         } else {
-            (0x20, PixelFormat::BPP4)
+            PixelFormat::BPP4
         }
     }
     fn affine_index(&self) -> u32 {
@@ -82,8 +78,7 @@ impl Gpu {
     fn render_affine_obj(&mut self, attrs: ObjAttrs, _obj_num: usize) {
         let screen_y = self.vcount as i32;
 
-        let (ref_x, ref_y) = attrs.coords();
-
+        let ref_x = attrs.x_coord_signed();
         let (obj_w, obj_h) = attrs.size();
 
         let (bbox_w, bbox_h) = match attrs.0.objtype() {
@@ -91,8 +86,9 @@ impl Gpu {
             _ => (obj_w, obj_h),
         };
 
-        // skip this obj if not within its vertical bounds.
-        if !(screen_y >= ref_y && screen_y < ref_y + bbox_h) {
+        // Unsigned 8-bit wrapped vertical offset handles 128px double-size sprites wrapping past Y=255.
+        let dy = (screen_y - attrs.0.y_coord() as i32) & 0xFF;
+        if dy >= bbox_h {
             return;
         }
 
@@ -100,12 +96,16 @@ impl Gpu {
             return;
         }
 
-        let tile_base = OVRAM - VRAM_ADDR + 0x20 * (attrs.2.tile() as u32);
-        if tile_base < self.vram_obj_tiles_start {
-            return;
-        }
+        let is_8bpp = attrs.0.is_8bpp();
+        let is_1d = self.dispcnt.obj_character_vram_mapping;
+        let base_tile = if !is_1d && is_8bpp {
+            (attrs.2.tile() & !1) as u32
+        } else {
+            attrs.2.tile() as u32
+        };
+        let tile_step: u32 = if is_8bpp { 2 } else { 1 };
 
-        let (tile_size, pixel_format) = attrs.tile_format();
+        let pixel_format = attrs.pixel_format();
         let palette_bank = match pixel_format {
             PixelFormat::BPP4 => attrs.2.palette(),
             _ => 0u32,
@@ -114,7 +114,7 @@ impl Gpu {
         let tile_array_width = match self.dispcnt.obj_mapping() {
             ObjMapping::OneDimension => obj_w / 8,
             ObjMapping::TwoDimension => {
-                if attrs.0.is_8bpp() {
+                if is_8bpp {
                     16
                 } else {
                     32
@@ -127,7 +127,7 @@ impl Gpu {
         let half_width = bbox_w / 2;
         let half_height = bbox_h / 2;
         let screen_width = DISPLAY_WIDTH as i32;
-        let iy = screen_y - (ref_y + half_height);
+        let iy = dy - half_height;
 
         macro_rules! render_loop {
             ($read_pixel_index_fn:ident) => {
@@ -154,9 +154,14 @@ impl Gpu {
                     if texture_x >= 0 && texture_x < obj_w && texture_y >= 0 && texture_y < obj_h {
                         let tile_x = texture_x % 8;
                         let tile_y = texture_y % 8;
-                        let tile_addr = tile_base
+                        let tile_num = (base_tile
                             + index2d!(u32, texture_x / 8, texture_y / 8, tile_array_width)
-                                * (tile_size as u32);
+                                * tile_step)
+                            & 0x3FF;
+                        let tile_addr = (OVRAM - VRAM_ADDR) + tile_num * 0x20;
+                        if tile_addr < self.vram_obj_tiles_start {
+                            continue;
+                        }
                         let pixel_index =
                             self.$read_pixel_index_fn(tile_addr, tile_x as u32, tile_y as u32);
                         let pixel_color =
@@ -181,11 +186,12 @@ impl Gpu {
     fn render_normal_obj(&mut self, attrs: ObjAttrs, _obj_num: usize) {
         let screen_y = self.vcount as i32;
 
-        let (ref_x, ref_y) = attrs.coords();
+        let ref_x = attrs.x_coord_signed();
         let (obj_w, obj_h) = attrs.size();
 
-        // skip this obj if not within its vertical bounds.
-        if !(screen_y >= ref_y && screen_y < ref_y + obj_h) {
+        // Unsigned 8-bit wrapped vertical offset.
+        let dy = (screen_y - attrs.0.y_coord() as i32) & 0xFF;
+        if dy >= obj_h {
             return;
         }
 
@@ -193,12 +199,16 @@ impl Gpu {
             return;
         }
 
-        let tile_base = OVRAM - VRAM_ADDR + 0x20 * (attrs.2.tile() as u32);
-        if tile_base < self.vram_obj_tiles_start {
-            return;
-        }
+        let is_8bpp = attrs.0.is_8bpp();
+        let is_1d = self.dispcnt.obj_character_vram_mapping;
+        let base_tile = if !is_1d && is_8bpp {
+            (attrs.2.tile() & !1) as u32
+        } else {
+            attrs.2.tile() as u32
+        };
+        let tile_step: u32 = if is_8bpp { 2 } else { 1 };
 
-        let (tile_size, pixel_format) = attrs.tile_format();
+        let pixel_format = attrs.pixel_format();
         let palette_bank = match pixel_format {
             PixelFormat::BPP4 => attrs.2.palette(),
             _ => 0u32,
@@ -207,7 +217,7 @@ impl Gpu {
         let tile_array_width = match self.dispcnt.obj_mapping() {
             ObjMapping::OneDimension => obj_w / 8,
             ObjMapping::TwoDimension => {
-                if attrs.0.is_8bpp() {
+                if is_8bpp {
                     16
                 } else {
                     32
@@ -218,6 +228,12 @@ impl Gpu {
         // render the pixels
         let screen_width = DISPLAY_WIDTH as i32;
         let end_x = ref_x + obj_w;
+        let sprite_y = if attrs.1.v_flip() {
+            obj_h - dy - 1
+        } else {
+            dy
+        };
+        let tile_y = sprite_y % 8;
 
         macro_rules! render_loop {
             ($read_pixel_index_fn:ident) => {
@@ -235,23 +251,20 @@ impl Gpu {
                     {
                         continue;
                     }
-                    let mut sprite_y = screen_y - ref_y;
                     let mut sprite_x = screen_x - ref_x;
-                    sprite_y = if attrs.1.v_flip() {
-                        obj_h - sprite_y - 1
-                    } else {
-                        sprite_y
-                    };
                     sprite_x = if attrs.1.h_flip() {
                         obj_w - sprite_x - 1
                     } else {
                         sprite_x
                     };
                     let tile_x = sprite_x % 8;
-                    let tile_y = sprite_y % 8;
-                    let tile_addr = tile_base
-                        + index2d!(u32, sprite_x / 8, sprite_y / 8, tile_array_width)
-                            * (tile_size as u32);
+                    let tile_num = (base_tile
+                        + index2d!(u32, sprite_x / 8, sprite_y / 8, tile_array_width) * tile_step)
+                        & 0x3FF;
+                    let tile_addr = (OVRAM - VRAM_ADDR) + tile_num * 0x20;
+                    if tile_addr < self.vram_obj_tiles_start {
+                        continue;
+                    }
                     let pixel_index =
                         self.$read_pixel_index_fn(tile_addr, tile_x as u32, tile_y as u32);
                     let pixel_color =
