@@ -17,7 +17,13 @@ impl Gpu {
 
         let (bg_width, bg_height) = self.bgcnt[bg].size_regular();
 
-        let screen_y = self.vcount as u32;
+        let bg_vsize = self.mosaic.bg_vsize() + 1;
+        let screen_y = if self.bgcnt[bg].mosaic && bg_vsize > 1 {
+            let y = self.vcount as u32;
+            y - (y % bg_vsize)
+        } else {
+            self.vcount as u32
+        };
         let mut screen_x = 0;
 
         // calculate the bg coords at the top-left corner, including wraparound
