@@ -104,7 +104,7 @@ jobs:
           cargo build --release -p gba-inspect
           cp target/release/gba-inspect "${{ runner.temp }}/gba-inspect-head"
 
-      - name: Run headless mGBA suite & benchmark (head)
+      - name: Run headless mGBA suite (head)
         run: |
           HEAD_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           python3 scripts/ci_test_suite.py \
@@ -112,7 +112,6 @@ jobs:
             --inspect-bin "${{ runner.temp }}/gba-inspect-head" \
             --suite "$HOME/.cache/rba-test-assets/suite.gba" \
             --bios "$HOME/.cache/rba-test-assets/bios.bin" \
-            --nes-rom external/gba-tests/nes/nes.gba \
             --label "head" \
             --sha "$HEAD_SHA" \
             --cargo-arm7-log "${{ runner.temp }}/cargo-head-arm7.log" \
@@ -140,6 +139,9 @@ jobs:
           }
           trap cleanup EXIT
 
+          # Clear any cached Criterion output from prior runs so baselines are fresh
+          rm -rf "$SHARED_TARGET/criterion"
+
           if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
           fi
@@ -149,6 +151,7 @@ jobs:
           if [ ! -f "$BASE_DIR/tools/gba-inspect/Cargo.toml" ]; then
             echo "::notice::Base commit $BASE_SHA predates tools/gba-inspect; skipping base comparison."
             echo "has_base=false" >> "$GITHUB_OUTPUT"
+            echo "has_base_criterion=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -184,7 +187,6 @@ jobs:
             --inspect-bin "${{ runner.temp }}/gba-inspect-base" \
             --suite "$HOME/.cache/rba-test-assets/suite.gba" \
             --bios "$HOME/.cache/rba-test-assets/bios.bin" \
-            --nes-rom external/gba-tests/nes/nes.gba \
             --label "base" \
             --sha "$BASE_SHA" \
             --cargo-arm7-log "${{ runner.temp }}/cargo-base-arm7.log" \
@@ -195,7 +197,50 @@ jobs:
             --cargo-arm7-doc-rc "$BASE_DOC_RC" \
             --out "${{ runner.temp }}/base.json"
 
+          BASE_CRITERION_OK=false
+          if [ -f "$BASE_DIR/core/benches/performance.rs" ]; then
+            echo "::group::Run Criterion benchmarks (base: $BASE_SHA)"
+            set +e
+            CARGO_TARGET_DIR="$SHARED_TARGET" cargo bench \
+              --manifest-path "$BASE_DIR/Cargo.toml" \
+              -p rustboyadvance-core \
+              --bench performance \
+              -- --save-baseline base --noplot
+            BASE_BENCH_RC=$?
+            set -e
+            echo "::endgroup::"
+            if [ "$BASE_BENCH_RC" -eq 0 ]; then
+              BASE_CRITERION_OK=true
+            else
+              echo "::warning::Base Criterion benchmark exited with code $BASE_BENCH_RC; skipping base perf baseline."
+              rm -rf "$SHARED_TARGET/criterion"
+            fi
+          else
+            echo "::notice::Base commit $BASE_SHA has no core/benches/performance.rs; skipping base Criterion baseline."
+          fi
+
           echo "has_base=true" >> "$GITHUB_OUTPUT"
+          echo "has_base_criterion=$BASE_CRITERION_OK" >> "$GITHUB_OUTPUT"
+
+      - name: Run Criterion benchmarks (head)
+        shell: bash
+        run: |
+          set +e
+          if [ "${{ steps.base.outputs.has_base_criterion }}" = "true" ]; then
+            echo "::group::Run Criterion benchmarks (head vs base)"
+            cargo bench -p rustboyadvance-core --bench performance -- --baseline-lenient base --noplot
+            HEAD_BENCH_RC=$?
+            echo "::endgroup::"
+          else
+            rm -rf target/criterion
+            echo "::group::Run Criterion benchmarks (head standalone)"
+            cargo bench -p rustboyadvance-core --bench performance -- --save-baseline head --noplot
+            HEAD_BENCH_RC=$?
+            echo "::endgroup::"
+          fi
+          if [ "$HEAD_BENCH_RC" -ne 0 ]; then
+            echo "::warning::Head Criterion benchmark exited with code $HEAD_BENCH_RC (informational only; continuing)."
+          fi
 
       - name: Compare base vs head & check for regressions
         id: compare
@@ -203,11 +248,13 @@ jobs:
           if [ "${{ steps.base.outputs.has_base }}" = "true" ] && [ -f "${{ runner.temp }}/base.json" ]; then
             python3 scripts/ci_test_suite.py \
               --compare "${{ runner.temp }}/base.json" "${{ runner.temp }}/head.json" \
+              --criterion-dir target/criterion \
               --markdown-out "${{ runner.temp }}/report.md" \
               --fail-on-regression
           else
             python3 scripts/ci_test_suite.py \
               --report "${{ runner.temp }}/head.json" \
+              --criterion-dir target/criterion \
               --markdown-out "${{ runner.temp }}/report.md"
           fi
 
