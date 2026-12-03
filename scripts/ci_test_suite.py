@@ -861,9 +861,198 @@ def fmt_cargo_cell(entry: dict[str, Any] | None) -> str:
     return f"{p} passed, {f} failed ❌"
 
 
+DEFAULT_CRITERION_NOISE_THRESHOLD = 0.03
+CRITERION_BENCH_ORDER = ("run_60_frames", "nes_60_frames")
+
+
+def _extract_frame_count(bench_name: str) -> int | None:
+    m = re.search(r"(\d+)_frames\b", bench_name)
+    return int(m.group(1)) if m else None
+
+
+def load_criterion_benchmarks(
+    criterion_dir: Path,
+    noise_threshold: float = DEFAULT_CRITERION_NOISE_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Parse Criterion 0.7 JSON estimates from target/criterion into structured rows."""
+    if not criterion_dir.is_dir():
+        return []
+
+    bench_dirs: set[Path] = set()
+    for est_file in criterion_dir.rglob("estimates.json"):
+        run_dir = est_file.parent
+        if run_dir.name in ("new", "head"):
+            bench_dirs.add(run_dir.parent)
+
+    entries: list[dict[str, Any]] = []
+    for bdir in bench_dirs:
+        head_dir = bdir / "new"
+        if not (head_dir / "estimates.json").is_file():
+            head_dir = bdir / "head"
+        if not (head_dir / "estimates.json").is_file():
+            continue
+
+        bench_id = bdir.relative_to(criterion_dir).as_posix()
+        bench_meta_path = head_dir / "benchmark.json"
+        if bench_meta_path.is_file():
+            try:
+                meta = json.loads(bench_meta_path.read_text(encoding="utf-8"))
+                bench_id = meta.get("full_id") or meta.get("title") or bench_id
+            except (OSError, ValueError):
+                pass
+
+        head_est = json.loads((head_dir / "estimates.json").read_text(encoding="utf-8"))
+        head_med = head_est["median"]
+        head_ms = head_med["point_estimate"] / 1e6
+        head_lo_ms = head_med["confidence_interval"]["lower_bound"] / 1e6
+        head_hi_ms = head_med["confidence_interval"]["upper_bound"] / 1e6
+
+        frames = _extract_frame_count(bench_id)
+        head_fps = (frames * 1000.0 / head_ms) if (frames and head_ms > 0) else None
+
+        base_est_path = bdir / "base" / "estimates.json"
+        change_est_path = bdir / "change" / "estimates.json"
+        has_comparison = base_est_path.is_file() and change_est_path.is_file()
+
+        entry: dict[str, Any] = {
+            "name": bench_id,
+            "frames": frames,
+            "head_ms": head_ms,
+            "head_lo_ms": head_lo_ms,
+            "head_hi_ms": head_hi_ms,
+            "head_fps": head_fps,
+            "has_comparison": has_comparison,
+            "base_ms": None,
+            "base_fps": None,
+            "change_point": None,
+            "change_lo": None,
+            "change_hi": None,
+            "fps_change_pct": None,
+            "verdict": "new",
+        }
+
+        if has_comparison:
+            base_est = json.loads(base_est_path.read_text(encoding="utf-8"))
+            change_est = json.loads(change_est_path.read_text(encoding="utf-8"))
+            base_ms = base_est["median"]["point_estimate"] / 1e6
+            base_fps = (frames * 1000.0 / base_ms) if (frames and base_ms > 0) else None
+
+            chg_med = change_est["median"]
+            pt = float(chg_med["point_estimate"])
+            lo = float(chg_med["confidence_interval"]["lower_bound"])
+            hi = float(chg_med["confidence_interval"]["upper_bound"])
+            fps_chg = ((1.0 / (1.0 + pt)) - 1.0) * 100.0 if (1.0 + pt) > 1e-9 else None
+
+            if hi < -noise_threshold:
+                verdict = "improved"
+            elif lo > noise_threshold:
+                verdict = "regressed"
+            else:
+                verdict = "noise"
+
+            entry.update(
+                {
+                    "base_ms": base_ms,
+                    "base_fps": base_fps,
+                    "change_point": pt,
+                    "change_lo": lo,
+                    "change_hi": hi,
+                    "fps_change_pct": fps_chg,
+                    "verdict": verdict,
+                }
+            )
+
+        entries.append(entry)
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, str]:
+        name = item["name"]
+        try:
+            return (CRITERION_BENCH_ORDER.index(name), name)
+        except ValueError:
+            return (len(CRITERION_BENCH_ORDER), name)
+
+    entries.sort(key=_sort_key)
+    return entries
+
+
+def _fmt_ms_fps(ms: float | None, fps: float | None) -> str:
+    if ms is None:
+        return "—"
+    if fps is not None:
+        return f"{ms:.2f} ms ({fps:.1f} FPS)"
+    return f"{ms:.2f} ms"
+
+
+def _fmt_signed_pct(val_pct: float) -> str:
+    sign = "+" if val_pct >= 0 else ""
+    return f"{sign}{val_pct:.1f}%"
+
+
+def render_criterion_section(
+    benchmarks: list[dict[str, Any]],
+    has_base_context: bool,
+    noise_threshold: float,
+) -> list[str]:
+    if not benchmarks:
+        return []
+
+    lines: list[str] = [
+        f"#### Criterion Benchmarks *(informational only — ±{noise_threshold * 100:.0f}% noise threshold, does not fail CI)*"
+    ]
+    any_comparison = has_base_context or any(b["has_comparison"] for b in benchmarks)
+
+    if any_comparison:
+        lines.append("| Benchmark | Base | PR | Change (95% CI) | Verdict |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: |")
+        for b in benchmarks:
+            name_cell = f"`{b['name']}`"
+            pr_cell = _fmt_ms_fps(b["head_ms"], b["head_fps"])
+            if not b["has_comparison"]:
+                lines.append(f"| {name_cell} | — | {pr_cell} | — | 🆕 New |")
+                continue
+
+            base_cell = _fmt_ms_fps(b["base_ms"], b["base_fps"])
+            pt_pct = b["change_point"] * 100.0
+            lo_pct = b["change_lo"] * 100.0
+            hi_pct = b["change_hi"] * 100.0
+            ci_str = f"[{_fmt_signed_pct(lo_pct)} .. {_fmt_signed_pct(hi_pct)}]"
+            if b["fps_change_pct"] is not None:
+                headline_chg = f"{_fmt_signed_pct(pt_pct)} time ({_fmt_signed_pct(b['fps_change_pct'])} FPS)"
+            else:
+                headline_chg = f"{_fmt_signed_pct(pt_pct)} time"
+
+            verdict = b["verdict"]
+            if verdict == "improved":
+                chg_cell = f"**{headline_chg}** {ci_str}"
+                verdict_cell = "🟢 Improved"
+            elif verdict == "regressed":
+                chg_cell = f"**{headline_chg}** {ci_str}"
+                verdict_cell = "🟡 Regressed"
+            else:
+                chg_cell = f"{headline_chg} {ci_str}"
+                verdict_cell = "⚪ Within noise"
+
+            lines.append(
+                f"| {name_cell} | {base_cell} | {pr_cell} | {chg_cell} | {verdict_cell} |"
+            )
+    else:
+        lines.append("| Benchmark | Median (95% CI) | Throughput |")
+        lines.append("| :--- | :---: | :---: |")
+        for b in benchmarks:
+            name_cell = f"`{b['name']}`"
+            med_cell = f"{b['head_ms']:.2f} ms [{b['head_lo_ms']:.2f} .. {b['head_hi_ms']:.2f} ms]"
+            fps_cell = f"{b['head_fps']:.1f} FPS" if b["head_fps"] is not None else "—"
+            lines.append(f"| {name_cell} | {med_cell} | {fps_cell} |")
+
+    lines.append("")
+    return lines
+
+
 def render_comparison(
     base: dict[str, Any] | None,
     head: dict[str, Any],
+    criterion_benchmarks: list[dict[str, Any]] | None = None,
+    criterion_noise_threshold: float = DEFAULT_CRITERION_NOISE_THRESHOLD,
 ) -> tuple[str, list[str]]:
     regressions: list[str] = []
     lines: list[str] = [REPORT_MARKER]
@@ -1113,8 +1302,16 @@ def render_comparison(
     lines.extend(video_rows)
     lines.append("")
 
-    # Throughput benchmark section (informational only)
-    if h_nes is not None:
+    # Criterion statistical benchmarks (preferred) or legacy single-run nes.gba fallback
+    if criterion_benchmarks:
+        lines.extend(
+            render_criterion_section(
+                criterion_benchmarks,
+                has_base_context=(base is not None),
+                noise_threshold=criterion_noise_threshold,
+            )
+        )
+    elif h_nes is not None:
         lines.append("#### Throughput Benchmark *(informational only — runner jitter does not fail CI)*")
         if base is not None and b_nes is not None:
             lines.append("| Benchmark | Base | PR | Delta |")
@@ -1180,7 +1377,17 @@ def compare_command(args: argparse.Namespace) -> int:
     if base_arg.lower() != "none" and Path(base_arg).is_file():
         base_data = json.loads(Path(base_arg).read_text(encoding="utf-8"))
 
-    md, regressions = render_comparison(base_data, head_data)
+    criterion_benchmarks = (
+        load_criterion_benchmarks(Path(args.criterion_dir), args.criterion_noise_threshold)
+        if args.criterion_dir
+        else None
+    )
+    md, regressions = render_comparison(
+        base_data,
+        head_data,
+        criterion_benchmarks=criterion_benchmarks,
+        criterion_noise_threshold=args.criterion_noise_threshold,
+    )
     if args.markdown_out:
         out_p = Path(args.markdown_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1199,7 +1406,17 @@ def compare_command(args: argparse.Namespace) -> int:
 
 def report_command(args: argparse.Namespace) -> int:
     head_data = json.loads(Path(args.report).read_text(encoding="utf-8"))
-    md, regressions = render_comparison(None, head_data)
+    criterion_benchmarks = (
+        load_criterion_benchmarks(Path(args.criterion_dir), args.criterion_noise_threshold)
+        if args.criterion_dir
+        else None
+    )
+    md, regressions = render_comparison(
+        None,
+        head_data,
+        criterion_benchmarks=criterion_benchmarks,
+        criterion_noise_threshold=args.criterion_noise_threshold,
+    )
     if args.markdown_out:
         out_p = Path(args.markdown_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1268,6 +1485,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cargo-arm7-doc-rc", type=int, default=None, help="Exit code of arm7tdmi doctest.")
 
     # Compare / report options
+    p.add_argument(
+        "--criterion-dir",
+        help="Path to Criterion output directory (e.g. target/criterion) for statistical benchmark table.",
+    )
+    p.add_argument(
+        "--criterion-noise-threshold",
+        type=float,
+        default=DEFAULT_CRITERION_NOISE_THRESHOLD,
+        help="Fractional Criterion noise threshold for Improved/Regressed verdicts (default: 0.03).",
+    )
     p.add_argument("--markdown-out", help="Output path for generated Markdown report.")
     p.add_argument(
         "--fail-on-regression",
