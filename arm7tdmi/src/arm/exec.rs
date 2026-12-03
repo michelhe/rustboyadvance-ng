@@ -1,7 +1,7 @@
 use bit::BitIndex;
 
 use crate::{
-    Arm7tdmiCore, CpuAction, CpuMode, CpuState,
+    Arm7tdmiCore, CpuAction, CpuMode, CpuState, Exception,
     alu::*,
     memory::{MemoryAccess, MemoryInterface},
     psr::RegPSR,
@@ -14,12 +14,9 @@ use super::ArmDecodeHelper;
 use super::*;
 
 impl<I: MemoryInterface> Arm7tdmiCore<I> {
-    pub fn arm_undefined(&mut self, insn: u32) -> CpuAction {
-        panic!(
-            "executing undefined arm instruction {:08x} at @{:08x}",
-            insn,
-            self.pc_arm()
-        )
+    pub fn arm_undefined(&mut self, _insn: u32) -> CpuAction {
+        self.exception(Exception::UndefinedInstruction, self.pc.wrapping_sub(4));
+        CpuAction::PipelineFlushed
     }
 
     /// Branch and Branch with Link (B, BL)
@@ -424,7 +421,10 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         let effective_addr = (addr as i32).wrapping_add(offset as i32) as Addr;
         addr = if PRE_INDEX { effective_addr } else { addr };
 
-        let transfer_type = ArmHalfwordTransferType::from_u8(HS).unwrap();
+        let transfer_type = match ArmHalfwordTransferType::from_u8(HS) {
+            Some(t) => t,
+            None => return self.arm_undefined(insn),
+        };
 
         if LOAD {
             let data = match transfer_type {

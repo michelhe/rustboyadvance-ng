@@ -87,7 +87,7 @@ impl From<u32> for ArmFormat {
             BranchExchange
         } else if (0x0E00_0000 & raw) == 0x0A00_0000 {
             BranchLink
-        } else if (0x0E00_0010 & raw) == 0x0600_0000 {
+        } else if (0x0E00_0010 & raw) == 0x0600_0010 {
             Undefined
         } else if (0x0FB0_0FF0 & raw) == 0x0100_0090 {
             SingleDataSwap
@@ -97,12 +97,16 @@ impl From<u32> for ArmFormat {
             MultiplyLong
         } else if (0x0FBF_0FFF & raw) == 0x010F_0000 {
             MoveFromStatus
-        } else if (0x0FBF_FFF0 & raw) == 0x0129_F000 {
-            MoveToStatus
-        } else if (0x0DBF_F000 & raw) == 0x0128_F000 {
+        } else if (0x0DBF_F000 & raw) == 0x0128_F000
+            && (raw.bit(25) || (raw & 0x0000_0FF0) == 0)
+        {
             MoveToFlags
+        } else if (0x0FB0_FFF0 & raw) == 0x0120_F000 || (0x0FB0_F000 & raw) == 0x0320_F000 {
+            MoveToStatus
         } else if (0x0C00_0000 & raw) == 0x0400_0000 {
             SingleDataTransfer
+        } else if (0x0E00_0090 & raw) == 0x0000_0090 && (raw & 0x60) == 0 {
+            Undefined
         } else if (0x0E40_0F90 & raw) == 0x0000_0090 {
             HalfwordDataTransferRegOffset
         } else if (0x0E40_0090 & raw) == 0x0040_0090 {
