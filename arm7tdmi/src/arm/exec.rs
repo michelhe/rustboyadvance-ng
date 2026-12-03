@@ -662,7 +662,6 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             self.cpsr.set_N((result as i32) < 0);
             self.cpsr.set_Z(result == 0);
             self.cpsr.set_C(false);
-            self.cpsr.set_V(false);
         }
 
         CpuAction::AdvancePC(Seq)
