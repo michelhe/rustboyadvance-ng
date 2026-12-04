@@ -555,16 +555,28 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                         }
                         let val = self.load_32(addr, access);
                         access = Seq;
-                        self.set_reg(r, val);
                         if r == REG_PC {
+                            if !full {
+                                addr = addr.wrapping_add(4);
+                            }
+                            if writeback {
+                                self.set_reg(base_reg, addr);
+                                writeback = false;
+                            }
                             if psr_transfer {
                                 self.transfer_spsr_mode();
                             }
-                            self.reload_pipeline32();
+                            self.set_reg(REG_PC, val);
+                            match self.cpsr.state() {
+                                CpuState::ARM => self.reload_pipeline32(),
+                                CpuState::THUMB => self.reload_pipeline16(),
+                            }
                             result = CpuAction::PipelineFlushed;
-                        }
-                        if !full {
-                            addr = addr.wrapping_add(4);
+                        } else {
+                            self.set_reg(r, val);
+                            if !full {
+                                addr = addr.wrapping_add(4);
+                            }
                         }
                     }
                 }
