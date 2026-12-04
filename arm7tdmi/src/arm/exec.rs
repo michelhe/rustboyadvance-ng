@@ -511,7 +511,11 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             false
         };
 
-        let old_mode = self.cpsr.mode();
+        let old_mode = if FLAG_S {
+            self.cpsr.mode()
+        } else {
+            CpuMode::User
+        };
         let psr_transfer = FLAG_S & LOAD & rlist.bit(REG_PC);
 
         let rlist_count = rlist.count_ones();
