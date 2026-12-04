@@ -501,18 +501,9 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         let ascending = ADD;
         let mut writeback = WRITEBACK;
         let base_reg = insn.bit_range(16..20) as usize;
-        let mut base_addr = self.get_reg(base_reg);
+        let old_base = self.get_reg(base_reg);
 
         let rlist = insn.register_list();
-
-        if FLAG_S {
-            match self.cpsr.mode() {
-                CpuMode::User | CpuMode::System => {
-                    panic!("LDM/STM with S bit in unprivileged mode")
-                }
-                _ => {}
-            };
-        }
 
         let user_bank_transfer = if FLAG_S {
             if LOAD { !rlist.bit(REG_PC) } else { true }
@@ -521,26 +512,30 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         };
 
         let old_mode = self.cpsr.mode();
-        if user_bank_transfer {
-            self.change_mode(old_mode, CpuMode::User);
-        }
-
         let psr_transfer = FLAG_S & LOAD & rlist.bit(REG_PC);
 
         let rlist_count = rlist.count_ones();
-
-        let old_base = base_addr;
-
-        if rlist != 0 && !ascending {
-            base_addr = base_addr.wrapping_sub(rlist_count * 4);
-            if writeback {
-                self.set_reg(base_reg, base_addr);
-                writeback = false;
+        let writeback_addr = if rlist != 0 {
+            if ascending {
+                old_base.wrapping_add(rlist_count * 4)
+            } else {
+                old_base.wrapping_sub(rlist_count * 4)
             }
+        } else if ascending {
+            old_base.wrapping_add(0x40)
+        } else {
+            old_base.wrapping_sub(0x40)
+        };
+
+        let mut addr = old_base;
+        if rlist != 0 && !ascending {
+            addr = writeback_addr;
             full = !full;
         }
 
-        let mut addr = base_addr;
+        if user_bank_transfer {
+            self.change_mode(old_mode, CpuMode::User);
+        }
 
         if rlist != 0 {
             if LOAD {
@@ -556,11 +551,8 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                         let val = self.load_32(addr, access);
                         access = Seq;
                         if r == REG_PC {
-                            if !full {
-                                addr = addr.wrapping_add(4);
-                            }
                             if writeback {
-                                self.set_reg(base_reg, addr);
+                                self.set_reg(base_reg, writeback_addr);
                                 writeback = false;
                             }
                             if psr_transfer {
@@ -582,25 +574,24 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                 }
                 self.idle_cycle();
             } else {
+                let base_is_user_bank = !user_bank_transfer
+                    || base_reg < 8
+                    || (base_reg < 13 && old_mode != CpuMode::Fiq)
+                    || matches!(old_mode, CpuMode::User | CpuMode::System);
                 let mut first = true;
                 let mut access = NonSeq;
                 for r in 0..16 {
                     if rlist.bit(r) {
-                        let val = if r != base_reg {
+                        let val = if r != base_reg || !base_is_user_bank {
                             if r == REG_PC {
                                 self.pc_arm() + 12
                             } else {
                                 self.get_reg(r)
                             }
-                        } else if first {
+                        } else if first || !WRITEBACK {
                             old_base
                         } else {
-                            let x = rlist_count * 4;
-                            if ascending {
-                                old_base + x
-                            } else {
-                                old_base - x
-                            }
+                            writeback_addr
                         };
 
                         if full {
@@ -618,26 +609,22 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                 }
             }
         } else {
+            let transfer_addr = match (ascending, full) {
+                (false, false) => addr.wrapping_sub(0x3c),
+                (false, true) => addr.wrapping_sub(0x40),
+                (true, false) => addr,
+                (true, true) => addr.wrapping_add(4),
+            };
             if LOAD {
-                let val = self.ldr_word(addr, NonSeq);
+                let val = self.load_32(transfer_addr & !3, NonSeq);
+                self.idle_cycle();
                 self.set_reg(REG_PC, val & !3);
                 self.reload_pipeline32();
                 result = CpuAction::PipelineFlushed;
             } else {
                 // block data store with empty rlist
-                let addr = match (ascending, full) {
-                    (false, false) => addr.wrapping_sub(0x3c),
-                    (false, true) => addr.wrapping_sub(0x40),
-                    (true, false) => addr,
-                    (true, true) => addr.wrapping_add(4),
-                };
-                self.store_aligned_32(addr, self.pc + 4, NonSeq);
+                self.store_aligned_32(transfer_addr, self.pc + 4, NonSeq);
             }
-            addr = if ascending {
-                addr.wrapping_add(0x40)
-            } else {
-                addr.wrapping_sub(0x40)
-            };
         }
 
         if user_bank_transfer {
@@ -645,7 +632,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         }
 
         if writeback {
-            self.set_reg(base_reg, addr);
+            self.set_reg(base_reg, writeback_addr);
         }
 
         result
