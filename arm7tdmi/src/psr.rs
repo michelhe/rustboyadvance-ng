@@ -66,8 +66,12 @@ impl RegPSR {
         self.raw.set_bit(5, state.into());
     }
 
+    pub fn try_mode(&self) -> Option<CpuMode> {
+        CpuMode::from_u32(self.raw.bit_range(0..5))
+    }
+
     pub fn mode(&self) -> CpuMode {
-        CpuMode::from_u32(self.raw.bit_range(0..5)).unwrap()
+        self.try_mode().unwrap_or(CpuMode::User)
     }
 
     pub fn set_mode(&mut self, mode: CpuMode) {
