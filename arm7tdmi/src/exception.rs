@@ -21,10 +21,10 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         use Exception::*;
         let (new_mode, irq_disable, fiq_disable) = match e {
             Reset => (CpuMode::Supervisor, true, true),
-            UndefinedInstruction => (CpuMode::Undefined, false, false),
+            UndefinedInstruction => (CpuMode::Undefined, true, false),
             SoftwareInterrupt => (CpuMode::Supervisor, true, false),
-            DataAbort => (CpuMode::Abort, false, false),
-            PrefatchAbort => (CpuMode::Abort, false, false),
+            DataAbort => (CpuMode::Abort, true, false),
+            PrefatchAbort => (CpuMode::Abort, true, false),
             Reserved => panic!("Cpu reserved exception"),
             Irq => (CpuMode::Irq, true, false),
             Fiq => (CpuMode::Fiq, true, true),
@@ -37,10 +37,10 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             }
         }
 
-        let new_bank = new_mode.bank_index();
-        self.banks.spsr_bank[new_bank] = self.cpsr;
-        self.banks.gpr_banked_r14[new_bank] = lr;
-        self.change_mode(self.cpsr.mode(), new_mode);
+        let old_cpsr = self.cpsr;
+        self.change_mode(old_cpsr.mode(), new_mode);
+        self.spsr = old_cpsr;
+        self.gpr[14] = lr;
 
         // Set appropriate CPSR bits
         self.cpsr.set_state(CpuState::ARM);
