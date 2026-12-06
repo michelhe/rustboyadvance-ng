@@ -163,6 +163,8 @@ jobs:
           fi
 
           echo "::group::Build gba-inspect (base: $BASE_SHA)"
+          CARGO_TARGET_DIR="$SHARED_TARGET" cargo clean --release --manifest-path "$BASE_DIR/Cargo.toml" \
+            -p rustboyadvance-core -p arm7tdmi -p rustboyadvance-utils -p gba-inspect
           CARGO_TARGET_DIR="$SHARED_TARGET" cargo build --release --manifest-path "$BASE_DIR/Cargo.toml" -p gba-inspect
           cp "$SHARED_TARGET/release/gba-inspect" "${{ runner.temp }}/gba-inspect-base"
           echo "::endgroup::"
@@ -226,6 +228,9 @@ jobs:
         shell: bash
         run: |
           set +e
+          # Clean workspace crate release artifacts so head never links against
+          # base-worktree's newer-mtime .rlib files in the shared target/ dir.
+          cargo clean --release -p rustboyadvance-core -p arm7tdmi -p rustboyadvance-utils
           if [ "${{ steps.base.outputs.has_base_criterion }}" = "true" ]; then
             echo "::group::Run Criterion benchmarks (head vs base)"
             cargo bench -p rustboyadvance-core --bench performance -- --baseline-lenient base --noplot
