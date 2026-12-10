@@ -396,6 +396,13 @@ impl Gpu {
 
     #[inline]
     fn handle_hdraw_end<D: DmaNotifer>(&mut self, dma_notifier: &mut D) -> FutureGpuEvent {
+        self.render_scanline();
+        // update BG2/3 reference points at the end of HDraw
+        for i in 0..2 {
+            self.bg_aff[i].internal_x += self.bg_aff[i].pb as i32;
+            self.bg_aff[i].internal_y += self.bg_aff[i].pd as i32;
+        }
+
         self.dispstat.hblank_flag = true;
         if self.dispstat.hblank_irq_enable {
             interrupt::signal_irq(&self.interrupt_flags, Interrupt::LCD_HBlank);
@@ -412,12 +419,6 @@ impl Gpu {
         if self.vcount < DISPLAY_HEIGHT {
             self.dispstat.hblank_flag = false;
             self.step_bg_enabled_state();
-            self.render_scanline();
-            // update BG2/3 reference points on the end of a scanline
-            for i in 0..2 {
-                self.bg_aff[i].internal_x += self.bg_aff[i].pb as i32;
-                self.bg_aff[i].internal_y += self.bg_aff[i].pd as i32;
-            }
 
             (GpuEvent::HDraw, CYCLES_HDRAW)
         } else {
@@ -465,7 +466,6 @@ impl Gpu {
             self.update_vcount(0);
             self.dispstat.vblank_flag = false;
             self.dispstat.hblank_flag = false;
-            self.render_scanline();
             (GpuEvent::HDraw, CYCLES_HDRAW)
         }
     }
