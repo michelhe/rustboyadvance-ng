@@ -48,7 +48,7 @@ impl Gpu {
         // filter out disabled backgrounds and sort by priority
         // the backgrounds are sorted once for the entire scanline
         let mut sorted_backgrounds: ArrayVec<usize, 4> = (bg_start..=bg_end)
-            .filter(|bg| self.dispcnt.enable_bg[*bg])
+            .filter(|bg| self.is_bg_enabled(*bg))
             .collect();
         sorted_backgrounds.sort_by_key(|bg| (self.bgcnt[*bg].priority, *bg));
 

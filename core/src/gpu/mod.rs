@@ -53,6 +53,9 @@ pub mod consts {
 
     pub(super) const VRAM_OBJ_TILES_START_TEXT: u32 = 0x1_0000;
     pub(super) const VRAM_OBJ_TILES_START_BITMAP: u32 = 0x1_4000;
+
+    /// Number of scanline steps for a mid-frame BG enable warm-up to complete.
+    pub(super) const BG_ENABLED_MAX: i8 = 4;
 }
 pub use self::consts::*;
 
@@ -112,6 +115,8 @@ pub struct Gpu {
     pub vcount: usize, // VCOUNT
     pub dispcnt: DisplayControl,
     pub dispstat: DisplayStatus,
+    #[serde(default)]
+    bg_enabled_state: [i8; 4],
 
     pub bgcnt: [BgControl; 4],
     pub bg_vofs: [u16; 4],
@@ -154,6 +159,7 @@ impl Gpu {
             interrupt_flags,
             dispcnt: DisplayControl::from(0x80),
             dispstat: Default::default(),
+            bg_enabled_state: [0; 4],
             bgcnt: Default::default(),
             bg_vofs: [0; 4],
             bg_hofs: [0; 4],
@@ -185,6 +191,20 @@ impl Gpu {
     }
 
     #[inline]
+    pub fn is_bg_enabled(&self, bg: usize) -> bool {
+        self.bg_enabled_state[bg] == BG_ENABLED_MAX
+    }
+
+    #[inline]
+    fn step_bg_enabled_state(&mut self) {
+        for state in &mut self.bg_enabled_state {
+            if *state != 0 && *state < BG_ENABLED_MAX {
+                *state += 1;
+            }
+        }
+    }
+
+    #[inline]
     pub fn write_dispcnt(&mut self, value: u16) {
         let old_mode = self.dispcnt.mode;
         self.dispcnt.write(value);
@@ -196,6 +216,30 @@ impl Gpu {
             } else {
                 VRAM_OBJ_TILES_START_TEXT
             };
+        }
+
+        let immediate =
+            self.vcount >= DISPLAY_HEIGHT || (self.vcount == 0 && !self.dispstat.hblank_flag);
+        for bg in 0..4 {
+            let active = self.dispcnt.enable_bg[bg];
+            let was = self.bg_enabled_state[bg];
+            if !active {
+                if immediate || (was > 0 && was < BG_ENABLED_MAX) {
+                    self.bg_enabled_state[bg] = 0;
+                } else if was == BG_ENABLED_MAX {
+                    self.bg_enabled_state[bg] = -2;
+                }
+            } else if was == 0 {
+                if immediate {
+                    self.bg_enabled_state[bg] = BG_ENABLED_MAX;
+                } else if self.dispcnt.mode > 2 {
+                    self.bg_enabled_state[bg] = 2;
+                } else {
+                    self.bg_enabled_state[bg] = 1;
+                }
+            } else if was < 0 {
+                self.bg_enabled_state[bg] = BG_ENABLED_MAX;
+            }
         }
     }
 
@@ -282,29 +326,29 @@ impl Gpu {
         match self.dispcnt.mode {
             0 => {
                 for bg in 0..=3 {
-                    if self.dispcnt.enable_bg[bg] {
+                    if self.is_bg_enabled(bg) {
                         self.render_reg_bg(bg);
                     }
                 }
                 self.finalize_scanline(0, 3);
             }
             1 => {
-                if self.dispcnt.enable_bg[2] {
+                if self.is_bg_enabled(2) {
                     self.render_aff_bg(2);
                 }
-                if self.dispcnt.enable_bg[1] {
+                if self.is_bg_enabled(1) {
                     self.render_reg_bg(1);
                 }
-                if self.dispcnt.enable_bg[0] {
+                if self.is_bg_enabled(0) {
                     self.render_reg_bg(0);
                 }
                 self.finalize_scanline(0, 2);
             }
             2 => {
-                if self.dispcnt.enable_bg[3] {
+                if self.is_bg_enabled(3) {
                     self.render_aff_bg(3);
                 }
-                if self.dispcnt.enable_bg[2] {
+                if self.is_bg_enabled(2) {
                     self.render_aff_bg(2);
                 }
                 self.finalize_scanline(2, 3);
@@ -367,6 +411,7 @@ impl Gpu {
 
         if self.vcount < DISPLAY_HEIGHT {
             self.dispstat.hblank_flag = false;
+            self.step_bg_enabled_state();
             self.render_scanline();
             // update BG2/3 reference points on the end of a scanline
             for i in 0..2 {
@@ -376,6 +421,13 @@ impl Gpu {
 
             (GpuEvent::HDraw, CYCLES_HDRAW)
         } else {
+            for state in &mut self.bg_enabled_state {
+                if *state > 0 {
+                    *state = BG_ENABLED_MAX;
+                } else {
+                    *state = 0;
+                }
+            }
             // latch BG2/3 reference points on vblank
             for i in 0..2 {
                 self.bg_aff[i].internal_x = self.bg_aff[i].x;
