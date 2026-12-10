@@ -92,7 +92,7 @@ impl Gpu {
                 let win = WindowInfo::new(WindowType::Win1, self.win1.flags);
                 let backgrounds = filter_window_backgrounds(&sorted_backgrounds, win.flags);
                 for (x, is_occupied) in occupied.iter_mut().enumerate() {
-                    if *is_occupied || !self.win0.contains_x(x) {
+                    if *is_occupied || !self.win1.contains_x(x) {
                         continue;
                     }
                     output[x] = self
