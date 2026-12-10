@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 use super::WindowFlags;
-use super::consts::*;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Window {
@@ -10,13 +9,12 @@ pub struct Window {
     pub top: u8,
     pub bottom: u8,
     pub flags: WindowFlags,
+    pub in_window_y: bool,
 }
 
 impl Window {
     pub fn inside(&self, x: usize, y: usize) -> bool {
-        let left = self.left();
-        let right = self.right();
-        self.contains_y(y) && (x >= left && x < right)
+        self.contains_x(x) && self.contains_y(y)
     }
 
     #[inline]
@@ -26,12 +24,7 @@ impl Window {
 
     #[inline]
     pub fn right(&self) -> usize {
-        let left = self.left as usize;
-        let mut right = self.right as usize;
-        if right > DISPLAY_WIDTH || right < left {
-            right = DISPLAY_WIDTH;
-        }
-        right
+        self.right as usize
     }
 
     #[inline]
@@ -41,19 +34,39 @@ impl Window {
 
     #[inline]
     pub fn bottom(&self) -> usize {
-        let top = self.top as usize;
-        let mut bottom = self.bottom as usize;
-        if bottom > DISPLAY_HEIGHT || bottom < top {
-            bottom = DISPLAY_HEIGHT;
+        self.bottom as usize
+    }
+
+    #[inline]
+    pub fn update_vcount(&mut self, vcount: usize) {
+        if vcount == self.top as usize {
+            self.in_window_y = true;
         }
-        bottom
+        if vcount == self.bottom as usize {
+            self.in_window_y = false;
+        }
+    }
+
+    #[inline]
+    pub fn contains_x(&self, x: usize) -> bool {
+        let left = self.left as usize;
+        let right = self.right as usize;
+        if left <= right {
+            x >= left && x < right
+        } else {
+            x >= left || x < right
+        }
     }
 
     #[inline]
     pub fn contains_y(&self, y: usize) -> bool {
-        let top = self.top();
-        let bottom = self.bottom();
-        y >= top && y < bottom
+        let top = self.top as usize;
+        let bottom = self.bottom as usize;
+        if top <= bottom {
+            y >= top && y < bottom
+        } else {
+            y >= top || y < bottom
+        }
     }
 }
 
