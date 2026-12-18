@@ -122,5 +122,5 @@ TODO - instructions
 - [NanoboyAdvance](https://github.com/fleroviux/NanoboyAdvance)
     A GameBoy Advance emulator written in C++17 by a nice person called fleroviux.
     I've used this for debugging.
-- [Eggvance gba-suite](https://github.com/jsmolka/gba-suite)
-    Incredible test suite for the arm7tdmi interpreter that I'm using, written by Julian Smolka.
+- [jsmolka/gba-tests](https://github.com/jsmolka/gba-tests)
+    Incredible GBA test suite written by Julian Smolka (successor to Eggvance gba-suite).

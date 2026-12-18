@@ -7,7 +7,7 @@ Uses 100% open-source test assets:
   - mGBA Test Suite (suite.gba, MPL-2.0): https://s3.amazonaws.com/mgba/suite-latest.zip
   - Cult-of-GBA Replacement BIOS (bios.bin, MIT):
     https://raw.githubusercontent.com/Cult-of-GBA/BIOS/61158c3ca38e5742425c65ae3d7080c02f59df57/bios.bin
-  - jsmolka/gba-tests (submodule): external/gba-tests/nes/nes.gba
+  - jsmolka/gba-tests (submodule): external/gba-tests/
 """
 
 from __future__ import annotations
@@ -71,6 +71,24 @@ MGBA_VIDEO_SUBTESTS: list[tuple[int, str]] = [
     (5, "OAM Update Delay"),
     (6, "Window offscreen reset"),
 ]
+
+# jsmolka/gba-tests ROMs:
+# (display_name, relative_rom_path, result_register, optional_dump_mem_spec)
+GBA_TESTS_ROMS: list[tuple[str, str, int, str | None]] = [
+    ("arm", "arm/arm.gba", 12, None),
+    ("thumb", "thumb/thumb.gba", 7, None),
+    ("memory", "memory/memory.gba", 12, None),
+    ("nes", "nes/nes.gba", 12, "0x06014000:0x800"),
+    ("bios", "bios/bios.gba", 12, None),
+    ("unsafe", "unsafe/unsafe.gba", 12, None),
+    ("save/sram", "save/sram.gba", 12, None),
+    ("save/flash64", "save/flash64.gba", 12, None),
+    ("save/flash128", "save/flash128.gba", 12, None),
+    ("save/none", "save/none.gba", 12, None),
+]
+
+GBA_TESTS_ARM_IDLE = 0xEAFFFFFE
+GBA_TESTS_THUMB_IDLE = 0xE7FE
 
 DISPLAY_WIDTH = 240
 DISPLAY_HEIGHT = 160
@@ -487,6 +505,192 @@ def run_mgba_video_subtest(
         }
 
 
+def gba_test_section(name: str, test_num: int) -> str | None:
+    if test_num <= 0:
+        return None
+    if name == "arm":
+        if test_num < 50:
+            return "conditions"
+        if test_num < 100:
+            return "branches"
+        if test_num < 150:
+            return "flags"
+        if test_num < 200:
+            return "shifts"
+        if test_num < 250:
+            return "data_processing"
+        if test_num < 300:
+            return "psr_transfer"
+        if test_num < 350:
+            return "multiply"
+        if test_num < 400:
+            return "single_transfer"
+        if test_num < 450:
+            return "halfword_transfer"
+        if test_num < 500:
+            return "data_swap"
+        return "block_transfer"
+    if name == "thumb":
+        if test_num < 50:
+            return "logical"
+        if test_num < 100:
+            return "shifts"
+        if test_num < 150:
+            return "arithmetic"
+        if test_num < 200:
+            return "branches"
+        return "memory"
+    if name == "memory":
+        return "mirrors" if test_num < 50 else "video_strb"
+    return None
+
+
+def parse_hex_dump_map(stdout: str) -> dict[int, int]:
+    """Parse `--dump-mem` hex dump lines into an address -> byte dictionary."""
+    mem: dict[int, int] = {}
+    for line in stdout.splitlines():
+        m = re.match(r"^0x([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)\|", line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        for i, tok in enumerate(m.group(2).split()):
+            mem[addr + i] = int(tok, 16)
+    return mem
+
+
+def check_gba_test_idle(
+    exec_pc: int,
+    in_thumb: bool,
+    rom_bytes: bytes,
+    dumped_mem: dict[int, int],
+) -> bool:
+    """Verify the opcode at exec_pc is the self-branch idle loop (ARM or Thumb)."""
+    width = 2 if in_thumb else 4
+    expected = GBA_TESTS_THUMB_IDLE if in_thumb else GBA_TESTS_ARM_IDLE
+
+    if 0x08000000 <= exec_pc and (exec_pc - 0x08000000 + width) <= len(rom_bytes):
+        off = exec_pc - 0x08000000
+        raw = rom_bytes[off : off + width]
+        opcode = int.from_bytes(raw, "little")
+        return opcode == expected
+
+    if all((exec_pc + i) in dumped_mem for i in range(width)):
+        raw = bytes(dumped_mem[exec_pc + i] for i in range(width))
+        opcode = int.from_bytes(raw, "little")
+        return opcode == expected
+
+    return False
+
+
+def run_gba_test_rom(
+    inspect_bin: Path,
+    bios_path: Path,
+    rom_path: Path,
+    name: str,
+    result_reg: int,
+    dump_mem_spec: str | None,
+) -> tuple[str, dict[str, Any]]:
+    if not rom_path.is_file():
+        return name, {
+            "status": "error",
+            "passed": False,
+            "failed_test": None,
+            "section": None,
+            "elapsed_ms": 0.0,
+            "error": f"ROM not found: {rom_path}",
+        }
+
+    rom_bytes = rom_path.read_bytes()
+    last_exec_pc: int | None = None
+    elapsed_ms = 0.0
+
+    for frames in (60, 300):
+        cmd = [
+            str(inspect_bin),
+            "--bios",
+            str(bios_path),
+            "--rom",
+            str(rom_path),
+            "--skip-bios",
+            "--frames",
+            str(frames),
+            "--summary-every",
+            "0",
+            "--dump-state",
+        ]
+        if dump_mem_spec:
+            cmd.extend(["--dump-mem", dump_mem_spec])
+
+        t0 = time.perf_counter()
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=SUBPROCESS_TIMEOUT_SECS,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return name, {
+                "status": "timeout",
+                "passed": False,
+                "failed_test": None,
+                "section": None,
+                "elapsed_ms": elapsed_ms,
+                "error": f"subprocess timed out after {SUBPROCESS_TIMEOUT_SECS}s",
+            }
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if res.returncode != 0:
+            return name, {
+                "status": "panic",
+                "passed": False,
+                "failed_test": None,
+                "section": None,
+                "returncode": res.returncode,
+                "elapsed_ms": elapsed_ms,
+                "error": extract_panic_summary(res.stdout, res.stderr),
+            }
+
+        m_exec = re.search(r"\(exec=0x([0-9a-fA-F]{8})\)", res.stdout)
+        m_thumb = re.search(r"\bthumb=([01])\b", res.stdout)
+        m_reg = re.search(rf"\br{result_reg}=([0-9a-fA-F]{{8}})\b", res.stdout)
+        if not (m_exec and m_thumb and m_reg):
+            return name, {
+                "status": "error",
+                "passed": False,
+                "failed_test": None,
+                "section": None,
+                "elapsed_ms": elapsed_ms,
+                "error": "could not parse CPU state from gba-inspect output",
+            }
+
+        exec_pc = int(m_exec.group(1), 16)
+        last_exec_pc = exec_pc
+        in_thumb = m_thumb.group(1) == "1"
+        dumped_mem = parse_hex_dump_map(res.stdout) if dump_mem_spec else {}
+
+        if check_gba_test_idle(exec_pc, in_thumb, rom_bytes, dumped_mem):
+            failed_test = int(m_reg.group(1), 16)
+            return name, {
+                "status": "ok",
+                "passed": failed_test == 0,
+                "failed_test": failed_test,
+                "section": gba_test_section(name, failed_test),
+                "elapsed_ms": elapsed_ms,
+            }
+
+    pc_str = f"0x{last_exec_pc:08x}" if last_exec_pc is not None else "unknown"
+    return name, {
+        "status": "timeout",
+        "passed": False,
+        "failed_test": None,
+        "section": None,
+        "elapsed_ms": elapsed_ms,
+        "error": f"did not reach idle loop within 300 frames (exec={pc_str})",
+    }
+
+
 def run_nes_benchmark(
     inspect_bin: Path,
     bios_path: Path,
@@ -628,7 +832,7 @@ def collect_cargo_results(
         doc_secs = [s for s in parsed["sections"] if s["kind"] == "doctest"]
 
         ok = (core_rc == 0) if core_rc is not None else (parsed["failed"] == 0)
-        out["core_unit_and_gba_tests"] = {
+        out["core_unit_tests"] = {
             "status": "ok" if (ok and sum(s["failed"] for s in unit_secs) == 0) else "fail",
             "passed": sum(s["passed"] for s in unit_secs),
             "failed": sum(s["failed"] for s in unit_secs),
@@ -692,6 +896,7 @@ def run_suite_command(args: argparse.Namespace) -> int:
     inspect_bin = Path(args.inspect_bin)
     suite_path = Path(args.suite)
     bios_path = Path(args.bios)
+    gba_tests_dir = Path(args.gba_tests_dir) if args.gba_tests_dir else None
     nes_rom = Path(args.nes_rom) if args.nes_rom else None
     out_path = Path(args.out)
 
@@ -699,6 +904,9 @@ def run_suite_command(args: argparse.Namespace) -> int:
         if not p.is_file():
             print(f"error: --{label} not found: {p}", file=sys.stderr)
             return 2
+    if gba_tests_dir is not None and not gba_tests_dir.is_dir():
+        print(f"error: --gba-tests-dir not found: {gba_tests_dir}", file=sys.stderr)
+        return 2
     if nes_rom is not None and not nes_rom.is_file():
         print(f"error: --nes-rom not found: {nes_rom}", file=sys.stderr)
         return 2
@@ -706,9 +914,10 @@ def run_suite_command(args: argparse.Namespace) -> int:
     t_start = time.perf_counter()
     jobs = max(1, args.jobs)
 
-    # 1. Run all 13 mGBA suites + 7 Video subtests in parallel
+    # 1. Run all 13 mGBA suites + 7 Video subtests + jsmolka/gba-tests in parallel
     mgba_results: dict[str, dict[str, Any]] = {}
     video_results: dict[str, dict[str, Any]] = {}
+    gba_tests_results: dict[str, dict[str, Any]] = {}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         suite_futs = [
@@ -719,16 +928,40 @@ def run_suite_command(args: argparse.Namespace) -> int:
             pool.submit(run_mgba_video_subtest, inspect_bin, bios_path, suite_path, vidx, vname)
             for vidx, vname in MGBA_VIDEO_SUBTESTS
         ]
+        gba_test_futs = (
+            [
+                pool.submit(
+                    run_gba_test_rom,
+                    inspect_bin,
+                    bios_path,
+                    gba_tests_dir / rel_path,
+                    gname,
+                    reg,
+                    dump_spec,
+                )
+                for gname, rel_path, reg, dump_spec in GBA_TESTS_ROMS
+            ]
+            if gba_tests_dir is not None
+            else []
+        )
         for fut in suite_futs:
             name, res = fut.result()
             mgba_results[name] = res
         for fut in video_futs:
             name, res = fut.result()
             video_results[name] = res
+        for fut in gba_test_futs:
+            name, res = fut.result()
+            gba_tests_results[name] = res
 
     # Preserve canonical ordering
     mgba_ordered = {name: mgba_results[name] for _, name, _ in MGBA_SUITES}
     video_ordered = {name: video_results[name] for _, name in MGBA_VIDEO_SUBTESTS}
+    gba_tests_ordered = (
+        {name: gba_tests_results[name] for name, _, _, _ in GBA_TESTS_ROMS}
+        if gba_tests_dir is not None
+        else None
+    )
 
     # 2. Run nes.gba throughput benchmark serially to avoid CPU contention
     nes_bench = None
@@ -770,17 +1003,32 @@ def run_suite_command(args: argparse.Namespace) -> int:
         1 for r in video_ordered.values() if r.get("status") == "ok" and r.get("exact_match")
     )
 
+    gba_tests_totals = None
+    if gba_tests_ordered is not None:
+        gba_tests_totals = {
+            "passed": sum(
+                1 for r in gba_tests_ordered.values() if r.get("status") == "ok" and r.get("passed")
+            ),
+            "total": len(gba_tests_ordered),
+        }
+
+    assets_meta: dict[str, Any] = {
+        "bios": f"Cult-of-GBA/BIOS@{BIOS_COMMIT[:10]} (MIT)",
+        "bios_sha256": sha256_file(bios_path),
+        "suite": "mgba-emu/suite (MPL-2.0)",
+        "suite_sha256": sha256_file(suite_path),
+    }
+    if gba_tests_ordered is not None:
+        assets_meta["gba_tests"] = "jsmolka/gba-tests"
+
     payload: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "label": args.label or "run",
         "sha": args.sha or "",
         "elapsed_total_s": round(time.perf_counter() - t_start, 2),
-        "assets": {
-            "bios": f"Cult-of-GBA/BIOS@{BIOS_COMMIT[:10]} (MIT)",
-            "bios_sha256": sha256_file(bios_path),
-            "suite": "mgba-emu/suite (MPL-2.0)",
-            "suite_sha256": sha256_file(suite_path),
-        },
+        "assets": assets_meta,
+        "gba_tests": gba_tests_ordered,
+        "gba_tests_totals": gba_tests_totals,
         "mgba_suites": mgba_ordered,
         "mgba_totals": {
             "passed": total_passed,
@@ -801,8 +1049,13 @@ def run_suite_command(args: argparse.Namespace) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
+    gba_tests_summary = ""
+    if gba_tests_totals is not None:
+        gba_tests_summary = (
+            f"gba-tests: {gba_tests_totals['passed']}/{gba_tests_totals['total']} passed, "
+        )
     print(
-        f"[{payload['label']}] mGBA: {total_passed}/{total_tests} "
+        f"[{payload['label']}] {gba_tests_summary}mGBA: {total_passed}/{total_tests} "
         f"({payload['mgba_totals']['suites_ok']}/{payload['mgba_totals']['suites_total']} suites ok), "
         f"Video: {exact_video_count}/{len(video_ordered)} exact ({total_video_diff} px diff), "
         f"time={payload['elapsed_total_s']}s",
@@ -841,6 +1094,25 @@ def fmt_video_cell(entry: dict[str, Any] | None) -> str:
         if diff == 0:
             return "0 px diff ✅"
         return f"{diff:,} px diff"
+    if status == "panic":
+        return "💥 PANIC"
+    if status == "timeout":
+        return "⏱️ TIMEOUT"
+    return f"⚠️ {status}"
+
+
+def fmt_gba_test_cell(entry: dict[str, Any] | None) -> str:
+    if not entry:
+        return "—"
+    status = entry.get("status")
+    if status == "ok":
+        if entry.get("passed"):
+            return "PASS ✅"
+        n = entry.get("failed_test")
+        sec = entry.get("section")
+        if sec:
+            return f"Failed test {n} ({sec}) ❌"
+        return f"Failed test {n} ❌"
     if status == "panic":
         return "💥 PANIC"
     if status == "timeout":
@@ -1183,21 +1455,123 @@ def render_comparison(
     else:
         video_rows.append(f"| **Total** | **{h_v_exact}/{h_v_total} exact ({h_v_px:,} px)** |")
 
+    # --- Evaluate jsmolka/gba-tests ---
+    h_gba_tests = head.get("gba_tests") or {}
+    b_gba_tests = (base.get("gba_tests") or {}) if base else {}
+    gba_test_names = list(h_gba_tests.keys())
+    if b_gba_tests:
+        for k in b_gba_tests.keys():
+            if k not in gba_test_names:
+                gba_test_names.append(k)
+
+    gba_test_rows: list[str] = []
+    gba_tests_net_delta = 0
+    if gba_test_names:
+        for name in gba_test_names:
+            b = b_gba_tests.get(name) if b_gba_tests else None
+            h = h_gba_tests.get(name)
+            if base is None or not b_gba_tests:
+                gba_test_rows.append(f"| `{name}` | {fmt_gba_test_cell(h)} |")
+                continue
+
+            b_ok = b is not None and b.get("status") == "ok"
+            h_ok = h is not None and h.get("status") == "ok"
+            if b_ok and h_ok:
+                b_pass = bool(b.get("passed"))
+                h_pass = bool(h.get("passed"))
+                if b_pass and h_pass:
+                    delta_s = "—"
+                elif not b_pass and h_pass:
+                    delta_s = "**FIXED** 🟢"
+                elif b_pass and not h_pass:
+                    delta_s = "**REGRESSED** 🔴"
+                    sec = f" ({h['section']})" if h.get("section") else ""
+                    regressions.append(
+                        f"gba-tests `{name}`: PASS → Failed test {h.get('failed_test')}{sec}"
+                    )
+                else:
+                    b_n = b.get("failed_test") or 0
+                    h_n = h.get("failed_test") or 0
+                    if h_n > b_n:
+                        delta_s = f"**test {b_n} → {h_n}** 🟢"
+                    elif h_n < b_n:
+                        delta_s = f"**test {b_n} → {h_n}** 🔴"
+                        regressions.append(
+                            f"gba-tests `{name}`: Failed test {b_n} → Failed test {h_n}"
+                        )
+                    else:
+                        delta_s = "—"
+            elif b_ok and not h_ok:
+                st = (h or {}).get("status", "missing").upper()
+                delta_s = f"**{st}** 🔴"
+                regressions.append(f"gba-tests `{name}`: {fmt_gba_test_cell(b)} → {st}")
+            elif not b_ok and h_ok:
+                delta_s = "**FIXED** 🟢" if h.get("passed") else "**RECOVERED** 🟢"
+            else:
+                delta_s = "—"
+
+            gba_test_rows.append(
+                f"| `{name}` | {fmt_gba_test_cell(b)} | {fmt_gba_test_cell(h)} | {delta_s} |"
+            )
+
+        h_gt_tot = head.get("gba_tests_totals") or {
+            "passed": sum(
+                1 for r in h_gba_tests.values() if r.get("status") == "ok" and r.get("passed")
+            ),
+            "total": len(h_gba_tests),
+        }
+        h_gt_p, h_gt_t = h_gt_tot["passed"], h_gt_tot["total"]
+        if base is not None and b_gba_tests:
+            b_gt_tot = base.get("gba_tests_totals") or {
+                "passed": sum(
+                    1 for r in b_gba_tests.values() if r.get("status") == "ok" and r.get("passed")
+                ),
+                "total": len(b_gba_tests),
+            }
+            b_gt_p, b_gt_t = b_gt_tot["passed"], b_gt_tot["total"]
+            gba_tests_net_delta = h_gt_p - b_gt_p
+            if gba_tests_net_delta > 0:
+                gt_delta_s = f"**+{gba_tests_net_delta}** 🟢"
+            elif gba_tests_net_delta < 0:
+                gt_delta_s = f"**{gba_tests_net_delta}** 🔴"
+            else:
+                gt_delta_s = "**0**"
+            gba_test_rows.append(
+                f"| **Total** | **{b_gt_p}/{b_gt_t} passed** | **{h_gt_p}/{h_gt_t} passed** | {gt_delta_s} |"
+            )
+        else:
+            gba_test_rows.append(f"| **Total** | **{h_gt_p}/{h_gt_t} passed** |")
+
     # --- Evaluate Cargo tests ---
     cargo_rows: list[str] = []
     h_cargo = head.get("cargo_tests") or {}
     b_cargo = (base.get("cargo_tests") or {}) if base else {}
     cargo_labels = [
-        ("arm7tdmi_tests", "`arm7tdmi` (`--lib --tests`)", False),
-        ("core_unit_and_gba_tests", "`rustboyadvance-core` unit & `gba-tests`", False),
-        ("regression_roms", "`rustboyadvance-core` C regression ROMs", False),
-        ("core_doctests", "`rustboyadvance-core` doctests", False),
-        ("arm7tdmi_doctests", "`arm7tdmi` doctests *(informational)*", True),
+        ("arm7tdmi_tests", "`arm7tdmi` (`--lib --tests`)", False, ()),
+        (
+            "core_unit_tests",
+            "`rustboyadvance-core` unit tests",
+            False,
+            ("core_unit_and_gba_tests",),
+        ),
+        ("regression_roms", "`rustboyadvance-core` C regression ROMs", False, ()),
+        ("core_doctests", "`rustboyadvance-core` doctests", False, ()),
+        ("arm7tdmi_doctests", "`arm7tdmi` doctests *(informational)*", True, ()),
     ]
     if h_cargo:
-        for key, label, is_info in cargo_labels:
+        for key, label, is_info, aliases in cargo_labels:
             he = h_cargo.get(key)
+            if he is None:
+                for alias in aliases:
+                    if alias in h_cargo:
+                        he = h_cargo[alias]
+                        break
             be = b_cargo.get(key) if b_cargo else None
+            if be is None and b_cargo:
+                for alias in aliases:
+                    if alias in b_cargo:
+                        be = b_cargo[alias]
+                        break
             if he is None and be is None:
                 continue
             if not is_info and he and (he.get("status") != "ok" or he.get("failed", 0) > 0):
@@ -1235,6 +1609,8 @@ def render_comparison(
         parts: list[str] = []
         tot_delta = h_tot_p - base["mgba_totals"]["passed"]
         v_px_delta = h_v_px - base["video_totals"]["total_diff_pixels"]
+        if gba_tests_net_delta > 0:
+            parts.append(f"+{gba_tests_net_delta} gba-tests")
         if tot_delta > 0:
             parts.append(f"+{tot_delta} mGBA tests")
         if v_px_delta < 0:
@@ -1244,7 +1620,11 @@ def render_comparison(
         else:
             headline = f"### ✅ Automated Test Suite — No regressions ({h_tot_p}/{h_tot_t} mGBA tests)"
     else:
-        headline = f"### ✅ Automated Test Suite — {h_tot_p}/{h_tot_t} mGBA tests, {h_v_exact}/{h_v_total} video exact"
+        gt_part = ""
+        if h_gba_tests:
+            h_gt_tot = head.get("gba_tests_totals") or {}
+            gt_part = f"{h_gt_tot.get('passed', 0)}/{h_gt_tot.get('total', len(h_gba_tests))} gba-tests, "
+        headline = f"### ✅ Automated Test Suite — {gt_part}{h_tot_p}/{h_tot_t} mGBA tests, {h_v_exact}/{h_v_total} video exact"
 
     lines.append(headline)
     lines.append("")
@@ -1257,7 +1637,10 @@ def render_comparison(
     elif head_sha:
         meta_parts.append(f"**Commit:** `{head_sha}` *(base comparison unavailable)*")
     meta_parts.append(f"**BIOS:** `{head['assets']['bios']}`")
-    meta_parts.append(f"**ROM:** `{head['assets']['suite']}`")
+    if head["assets"].get("gba_tests"):
+        meta_parts.append(f"**Suites:** `{head['assets']['gba_tests']}`, `{head['assets']['suite']}`")
+    else:
+        meta_parts.append(f"**ROM:** `{head['assets']['suite']}`")
     lines.append(" · ".join(meta_parts))
     lines.append("")
 
@@ -1278,6 +1661,18 @@ def render_comparison(
             lines.append("| Suite | Result |")
             lines.append("| :--- | :---: |")
         lines.extend(cargo_rows)
+        lines.append("")
+
+    # jsmolka/gba-tests table
+    if gba_test_rows:
+        lines.append("#### jsmolka/gba-tests")
+        if base is not None and b_gba_tests:
+            lines.append("| ROM | Base | PR | Delta |")
+            lines.append("| :--- | :---: | :---: | :---: |")
+        else:
+            lines.append("| ROM | Result |")
+            lines.append("| :--- | :---: |")
+        lines.extend(gba_test_rows)
         lines.append("")
 
     # mGBA Test Suite table
@@ -1352,6 +1747,9 @@ def render_comparison(
 
     # Surface panic/timeout diagnostics if any suite failed
     diag_lines: list[str] = []
+    for name, entry in (head.get("gba_tests") or {}).items():
+        if entry.get("status") != "ok":
+            diag_lines.append(f"- **gba-tests `{name}`** ({entry.get('status')}): `{entry.get('error', '')}`")
     for name, entry in head.get("mgba_suites", {}).items():
         if entry.get("status") != "ok":
             diag_lines.append(f"- **mGBA `{name}`** ({entry.get('status')}): `{entry.get('error', '')}`")
@@ -1462,6 +1860,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--inspect-bin", help="Path to gba-inspect binary.")
     p.add_argument("--suite", help="Path to mGBA suite.gba ROM.")
     p.add_argument("--bios", help="Path to open-source GBA BIOS binary.")
+    p.add_argument("--gba-tests-dir", help="Path to external/gba-tests directory (jsmolka/gba-tests).")
     p.add_argument("--nes-rom", help="Path to external/gba-tests/nes/nes.gba ROM.")
     p.add_argument("--nes-frames", type=int, default=1200, help="Frames for nes.gba throughput check.")
     p.add_argument("--out", help="Output JSON path for --run.")

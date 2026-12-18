@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   test-suite:
-    name: Cargo & mGBA Test Suite
+    name: Cargo, gba-tests & mGBA Test Suite
     runs-on: ubuntu-latest
 
     steps:
@@ -104,7 +104,7 @@ jobs:
           cargo build --release -p gba-inspect
           cp target/release/gba-inspect "${{ runner.temp }}/gba-inspect-head"
 
-      - name: Run headless mGBA suite (head)
+      - name: Run headless mGBA & gba-tests suites (head)
         run: |
           HEAD_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           python3 scripts/ci_test_suite.py \
@@ -112,6 +112,7 @@ jobs:
             --inspect-bin "${{ runner.temp }}/gba-inspect-head" \
             --suite "$HOME/.cache/rba-test-assets/suite.gba" \
             --bios "$HOME/.cache/rba-test-assets/bios.bin" \
+            --gba-tests-dir external/gba-tests \
             --label "head" \
             --sha "$HEAD_SHA" \
             --cargo-arm7-log "${{ runner.temp }}/cargo-head-arm7.log" \
@@ -189,6 +190,7 @@ jobs:
             --inspect-bin "${{ runner.temp }}/gba-inspect-base" \
             --suite "$HOME/.cache/rba-test-assets/suite.gba" \
             --bios "$HOME/.cache/rba-test-assets/bios.bin" \
+            --gba-tests-dir external/gba-tests \
             --label "base" \
             --sha "$BASE_SHA" \
             --cargo-arm7-log "${{ runner.temp }}/cargo-base-arm7.log" \
