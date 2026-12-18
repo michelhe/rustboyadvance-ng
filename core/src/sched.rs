@@ -19,10 +19,6 @@ pub enum GpuEvent {
 #[repr(u32)]
 #[derive(Serialize, Deserialize, Debug, PartialOrd, PartialEq, Eq, Copy, Clone)]
 pub enum ApuEvent {
-    Psg1Generate,
-    Psg2Generate,
-    Psg3Generate,
-    Psg4Generate,
     Sample,
 }
 
@@ -247,20 +243,18 @@ mod test {
     }
 
     const BIT_GPU_VBLANKHDRAW: u32 = 1 << 0;
-    const BIT_APU_PSG1GENERATE: u32 = 1 << 1;
-    const BIT_APU_PSG2GENERATE: u32 = 1 << 2;
-    const BIT_APU_PSG3GENERATE: u32 = 1 << 3;
-    const BIT_APU_PSG4GENERATE: u32 = 1 << 4;
-    const BIT_APU_SAMPLE: u32 = 1 << 5;
+    const BIT_DMA_CH0: u32 = 1 << 1;
+    const BIT_DMA_CH1: u32 = 1 << 2;
+    const BIT_TIMER0: u32 = 1 << 3;
+    const BIT_APU_SAMPLE: u32 = 1 << 4;
 
     #[inline]
     fn get_event_bit(e: EventType) -> u32 {
         match e {
             EventType::Gpu(GpuEvent::VBlankHDraw) => BIT_GPU_VBLANKHDRAW,
-            EventType::Apu(ApuEvent::Psg1Generate) => BIT_APU_PSG1GENERATE,
-            EventType::Apu(ApuEvent::Psg2Generate) => BIT_APU_PSG2GENERATE,
-            EventType::Apu(ApuEvent::Psg3Generate) => BIT_APU_PSG3GENERATE,
-            EventType::Apu(ApuEvent::Psg4Generate) => BIT_APU_PSG4GENERATE,
+            EventType::DmaActivateChannel(0) => BIT_DMA_CH0,
+            EventType::DmaActivateChannel(1) => BIT_DMA_CH1,
+            EventType::TimerOverflow(0) => BIT_TIMER0,
             EventType::Apu(ApuEvent::Sample) => BIT_APU_SAMPLE,
             _ => unimplemented!("unsupported event for this test"),
         }
@@ -292,20 +286,18 @@ mod test {
             .schedule((EventType::Gpu(GpuEvent::VBlankHDraw), 240));
         holder
             .sched
-            .schedule((EventType::Apu(ApuEvent::Psg1Generate), 60));
+            .schedule((EventType::DmaActivateChannel(0), 60));
         holder
             .sched
             .schedule((EventType::Apu(ApuEvent::Sample), 512));
         holder
             .sched
-            .schedule((EventType::Apu(ApuEvent::Psg2Generate), 13));
-        holder
-            .sched
-            .schedule((EventType::Apu(ApuEvent::Psg4Generate), 72));
+            .schedule((EventType::DmaActivateChannel(1), 13));
+        holder.sched.schedule((EventType::TimerOverflow(0), 72));
 
         assert_eq!(
             sched.events.pop(),
-            Some(Event::new(EventType::Apu(ApuEvent::Psg2Generate), 13))
+            Some(Event::new(EventType::DmaActivateChannel(1), 13))
         );
     }
 
@@ -323,16 +315,14 @@ mod test {
             .schedule((EventType::Gpu(GpuEvent::VBlankHDraw), 240));
         holder
             .sched
-            .schedule((EventType::Apu(ApuEvent::Psg1Generate), 60));
+            .schedule((EventType::DmaActivateChannel(0), 60));
         holder
             .sched
             .schedule((EventType::Apu(ApuEvent::Sample), 512));
         holder
             .sched
-            .schedule((EventType::Apu(ApuEvent::Psg2Generate), 13));
-        holder
-            .sched
-            .schedule((EventType::Apu(ApuEvent::Psg4Generate), 72));
+            .schedule((EventType::DmaActivateChannel(1), 13));
+        holder.sched.schedule((EventType::TimerOverflow(0), 72));
 
         println!("all events");
         for e in sched.events.iter() {
@@ -359,9 +349,9 @@ mod test {
         run_for!(100);
 
         println!("{:?}", *sched);
-        assert!(holder.is_event_done(EventType::Apu(ApuEvent::Psg1Generate)));
-        assert!(holder.is_event_done(EventType::Apu(ApuEvent::Psg2Generate)));
-        assert!(holder.is_event_done(EventType::Apu(ApuEvent::Psg4Generate)));
+        assert!(holder.is_event_done(EventType::DmaActivateChannel(0)));
+        assert!(holder.is_event_done(EventType::DmaActivateChannel(1)));
+        assert!(holder.is_event_done(EventType::TimerOverflow(0)));
         assert!(!holder.is_event_done(EventType::Apu(ApuEvent::Sample)));
         assert!(!holder.is_event_done(EventType::Gpu(GpuEvent::VBlankHDraw)));
 

@@ -28,7 +28,7 @@ WebAssembly Demo: https://michelhe.github.io/rustboyadvance-ng/ [![Deploy](https
 ![Pokemon Emerald](media/screenshot1.png)
 
 ## Emulation Todo:
-* CGB audio (4 wave generator channels)
+* ~~CGB audio (4 wave generator channels)~~ Implemented (PSG channels 1-4)
 
 # Build and usage (Desktop Application)
 
