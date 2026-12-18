@@ -162,6 +162,10 @@ impl IoDevices {
     }
 
     pub fn read_8(&mut self, addr: Addr, sched: &Scheduler) -> u8 {
+        let io_addr = addr + IO_BASE;
+        if (SOUND_BASE..=SOUND_END).contains(&io_addr) {
+            return self.sound.read_8(io_addr);
+        }
         let t = self.read_16(addr & !1, sched);
         if addr & 1 != 0 {
             (t >> 8) as u8
@@ -314,21 +318,18 @@ impl IoDevices {
     }
 
     pub fn write_8(&mut self, addr: Addr, value: u8, sched: &mut Scheduler) {
-        match addr + IO_BASE {
-            /* FIFO_A */
-            0x0400_00A0..=0x0400_00A3 => self.sound.write_fifo(0, value as i8),
-            /* FIFO_B */
-            0x0400_00A4..=0x0400_00A7 => self.sound.write_fifo(1, value as i8),
-            _ => {
-                let t = self.read_16(addr & !1, sched);
-                let t = if addr & 1 != 0 {
-                    (t & 0xff) | (value as u16) << 8
-                } else {
-                    (t & 0xff00) | (value as u16)
-                };
-                self.write_16(addr & !1, t, sched);
-            }
+        let io_addr = addr + IO_BASE;
+        if (SOUND_BASE..=SOUND_END).contains(&io_addr) {
+            self.sound.write_8(io_addr, value);
+            return;
         }
+        let t = self.read_16(addr & !1, sched);
+        let t = if addr & 1 != 0 {
+            (t & 0xff) | (value as u16) << 8
+        } else {
+            (t & 0xff00) | (value as u16)
+        };
+        self.write_16(addr & !1, t, sched);
     }
 }
 
@@ -415,7 +416,7 @@ pub mod consts {
     pub const REG_WAVE_RAM: Addr = 0x0400_0090;     //              Channel 3 Wave Pattern RAM (2 banks!!)
     pub const REG_FIFO_A: Addr = 0x0400_00A0;       //  4    W      Channel A FIFO, Data 0-3
     pub const REG_FIFO_B: Addr = 0x0400_00A4;       //  4    W      Channel B FIFO, Data 0-3
-    pub const SOUND_END: Addr = REG_FIFO_B+4;
+    pub const SOUND_END: Addr = REG_FIFO_B + 3;
     pub const DMA_BASE: Addr = REG_DMA0SAD;
     pub const REG_DMA0SAD: Addr = 0x0400_00B0;      //  4    W      DMA 0 Source Address
     pub const REG_DMA0DAD: Addr = 0x0400_00B4;      //  4    W      DMA 0 Destination Address
