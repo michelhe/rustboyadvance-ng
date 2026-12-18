@@ -352,12 +352,12 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         }
     }
 
-    pub(super) fn get_required_multipiler_array_cycles(&self, rs: u32) -> usize {
-        if rs & 0xff == rs {
+    pub(super) fn get_required_multipiler_array_cycles(&self, rs: u32, signed: bool) -> usize {
+        if (rs & 0xffff_ff00) == 0 || (signed && (rs & 0xffff_ff00) == 0xffff_ff00) {
             1
-        } else if rs & 0xffff == rs {
+        } else if (rs & 0xffff_0000) == 0 || (signed && (rs & 0xffff_0000) == 0xffff_0000) {
             2
-        } else if rs & 0xffffff == rs {
+        } else if (rs & 0xff00_0000) == 0 || (signed && (rs & 0xff00_0000) == 0xff00_0000) {
             3
         } else {
             4
@@ -475,7 +475,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                     .unwrap_or_else(|| unsafe { std::hint::unreachable_unchecked() });
                 if cond != ArmCond::AL && !self.check_arm_cond(cond) {
                     self.advance_arm();
-                    self.next_fetch_access = MemoryAccess::NonSeq;
+                    self.next_fetch_access = MemoryAccess::Seq;
                     return;
                 }
                 match self.step_arm_exec(insn) {
