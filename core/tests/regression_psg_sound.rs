@@ -186,6 +186,7 @@ fn test_rom_psg_sound_registers_and_audio_signals() {
     assert_eq!(channel_rms(s1, 1), 0.0, "Segment 1 Right must be silent");
 
     // Segment 2: Ch2 Square 25% duty, ~879.68 Hz, RIGHT ONLY.
+    // After the DC-blocking HPF settles, Left decays near zero and Right DC mean is near zero.
     let s2 = seg_slice(2);
     let (s2_freq, _) = dominant_freq_hz(s2, 1, 400.0, 1600.0, 2.0);
     assert!(
@@ -193,10 +194,21 @@ fn test_rom_psg_sound_registers_and_audio_signals() {
         "Segment 2 Ch2 Right expected ~880 Hz, got {:.1} Hz",
         s2_freq
     );
-    assert_eq!(channel_rms(s2, 0), 0.0, "Segment 2 Left must be silent");
+    let s2_tail = &s2[s2.len() / 2..];
+    assert!(
+        channel_rms(s2_tail, 0) < 20.0,
+        "Segment 2 Left must be silent (got rms {:.1})",
+        channel_rms(s2_tail, 0)
+    );
     assert!(
         channel_rms(s2, 1) > 5000.0,
         "Segment 2 Right should be loud"
+    );
+    let s2_r_mean: f64 = s2_tail.iter().map(|s| s[1] as f64).sum::<f64>() / s2_tail.len() as f64;
+    assert!(
+        s2_r_mean.abs() < 150.0,
+        "Segment 2 25% duty DC offset should be removed by HPF, got mean {:.1}",
+        s2_r_mean
     );
 
     // Segment 3: Ch1 Upward Sweep (128 Hz -> ~350 Hz), L+R.
@@ -210,9 +222,10 @@ fn test_rom_psg_sound_registers_and_audio_signals() {
         s3_early_hz,
         s3_late_hz
     );
+    let s3_tail = &s3[s3.len() / 2..];
     assert!(
-        (channel_rms(s3, 0) - channel_rms(s3, 1)).abs() < 1.0,
-        "Segment 3 L and R should match"
+        (channel_rms(s3_tail, 0) - channel_rms(s3_tail, 1)).abs() < 5.0,
+        "Segment 3 L and R should match after HPF settles"
     );
 
     // Segment 4: Ch2 Envelope Decay (vol 15 -> 0), L+R.
@@ -255,16 +268,17 @@ fn test_rom_psg_sound_registers_and_audio_signals() {
         "Segment 6 L and R should match"
     );
 
-    // Segment 7: Master Sound Enable OFF (exact silence).
+    // Segment 7: Master Sound Enable OFF (decays cleanly to silence through HPF).
     let s7 = seg_slice(7);
-    assert_eq!(
-        channel_rms(s7, 0),
-        0.0,
-        "Segment 7 Left must be silent when MSE=0"
+    let s7_tail = &s7[s7.len() / 2..];
+    assert!(
+        channel_rms(s7_tail, 0) < 5.0,
+        "Segment 7 Left must decay to silence when MSE=0 (got {:.1})",
+        channel_rms(s7_tail, 0)
     );
-    assert_eq!(
-        channel_rms(s7, 1),
-        0.0,
-        "Segment 7 Right must be silent when MSE=0"
+    assert!(
+        channel_rms(s7_tail, 1) < 5.0,
+        "Segment 7 Right must decay to silence when MSE=0 (got {:.1})",
+        channel_rms(s7_tail, 1)
     );
 }
