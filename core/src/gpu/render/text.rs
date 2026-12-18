@@ -112,6 +112,8 @@ impl Gpu {
         assert!(bg == 2 || bg == 3);
 
         let texture_size = 128 << self.bgcnt[bg].size;
+        let mask = texture_size - 1;
+        let tiles_per_row = (texture_size as u32) >> 3;
         let viewport = ViewPort::new(texture_size, texture_size);
 
         let ref_point = self.get_ref_point(bg);
@@ -128,15 +130,16 @@ impl Gpu {
 
             if !viewport.contains_point(t) {
                 if wraparound {
-                    t.0 = t.0.rem_euclid(texture_size);
-                    t.1 = t.1.rem_euclid(texture_size);
+                    t.0 &= mask;
+                    t.1 &= mask;
                 } else {
                     self.bg_line[bg][screen_x as usize] = Rgb15::TRANSPARENT;
                     continue;
                 }
             }
-            let map_addr =
-                (screen_block + index2d!(u32, t.0 / 8, t.1 / 8, texture_size / 8)) & 0xFFFF;
+            let tx = t.0 as u32;
+            let ty = t.1 as u32;
+            let map_addr = (screen_block + index2d!(u32, tx >> 3, ty >> 3, tiles_per_row)) & 0xFFFF;
             let tile_index = self.vram.read_8(map_addr) as u32;
             let tile_addr = char_block + tile_index * 0x40;
             if tile_addr >= 0x10000 {
@@ -144,12 +147,7 @@ impl Gpu {
                 continue;
             }
 
-            let pixel_index = self.read_pixel_index(
-                tile_addr,
-                (t.0 % 8) as u32,
-                (t.1 % 8) as u32,
-                PixelFormat::BPP8,
-            ) as u32;
+            let pixel_index = self.read_pixel_index_bpp8(tile_addr, tx & 7, ty & 7) as u32;
             let color = self.get_palette_color(pixel_index, 0, 0);
             self.bg_line[bg][screen_x as usize] = color;
         }

@@ -107,6 +107,14 @@ impl Default for ObjBufferEntry {
     }
 }
 
+fn default_obj_buffer() -> [ObjBufferEntry; DISPLAY_WIDTH] {
+    [ObjBufferEntry::default(); DISPLAY_WIDTH]
+}
+
+fn default_bg_line() -> [[Rgb15; DISPLAY_WIDTH]; 4] {
+    [[Rgb15::TRANSPARENT; DISPLAY_WIDTH]; 4]
+}
+
 #[derive(Serialize, Deserialize, Clone, DebugStub)]
 pub struct Gpu {
     interrupt_flags: SharedInterruptFlags,
@@ -137,9 +145,11 @@ pub struct Gpu {
     pub vram: Box<[u8]>,
     pub oam: Box<[u8]>,
     pub(super) vram_obj_tiles_start: u32,
-    pub(super) obj_buffer: Box<[ObjBufferEntry]>,
+    #[serde(skip, default = "default_obj_buffer")]
+    pub(super) obj_buffer: [ObjBufferEntry; DISPLAY_WIDTH],
     pub(super) frame_buffer: Box<[u32]>,
-    pub(super) bg_line: [Box<[Rgb15]>; 4],
+    #[serde(skip, default = "default_bg_line")]
+    pub(super) bg_line: [[Rgb15; DISPLAY_WIDTH]; 4],
 }
 
 impl InterruptConnect for Gpu {
@@ -153,10 +163,6 @@ type FutureGpuEvent = (GpuEvent, usize);
 impl Gpu {
     pub fn new(sched: &mut Scheduler, interrupt_flags: SharedInterruptFlags) -> Gpu {
         sched.schedule((EventType::Gpu(GpuEvent::HDraw), CYCLES_HDRAW));
-
-        fn alloc_scanline_buffer() -> Box<[Rgb15]> {
-            vec![Rgb15::TRANSPARENT; DISPLAY_WIDTH].into_boxed_slice()
-        }
 
         Gpu {
             interrupt_flags,
@@ -181,14 +187,9 @@ impl Gpu {
             palette_ram: vec![0; PALETTE_RAM_SIZE].into_boxed_slice(),
             vram: vec![0; VIDEO_RAM_SIZE].into_boxed_slice(),
             oam: vec![0; OAM_SIZE].into_boxed_slice(),
-            obj_buffer: vec![Default::default(); DISPLAY_WIDTH * DISPLAY_HEIGHT].into_boxed_slice(),
+            obj_buffer: default_obj_buffer(),
             frame_buffer: vec![0; DISPLAY_WIDTH * DISPLAY_HEIGHT].into_boxed_slice(),
-            bg_line: [
-                alloc_scanline_buffer(),
-                alloc_scanline_buffer(),
-                alloc_scanline_buffer(),
-                alloc_scanline_buffer(),
-            ],
+            bg_line: default_bg_line(),
             vram_obj_tiles_start: VRAM_OBJ_TILES_START_TEXT,
         }
     }
@@ -305,14 +306,14 @@ impl Gpu {
         Rgb15(value & 0x7FFF)
     }
 
-    #[inline]
-    pub(super) fn obj_buffer_get(&self, x: usize, y: usize) -> &ObjBufferEntry {
-        &self.obj_buffer[index2d!(x, y, DISPLAY_WIDTH)]
+    #[inline(always)]
+    pub(super) fn obj_buffer_get(&self, x: usize) -> &ObjBufferEntry {
+        &self.obj_buffer[x]
     }
 
-    #[inline]
-    pub(super) fn obj_buffer_get_mut(&mut self, x: usize, y: usize) -> &mut ObjBufferEntry {
-        &mut self.obj_buffer[index2d!(x, y, DISPLAY_WIDTH)]
+    #[inline(always)]
+    pub(super) fn obj_buffer_get_mut(&mut self, x: usize) -> &mut ObjBufferEntry {
+        &mut self.obj_buffer[x]
     }
 
     pub fn get_ref_point(&self, bg: usize) -> Point {
@@ -403,11 +404,9 @@ impl Gpu {
         }
     }
 
-    /// Clears the gpu obj buffer
+    /// Clears the gpu obj scanline buffer
     pub fn obj_buffer_reset(&mut self) {
-        for x in self.obj_buffer.iter_mut() {
-            *x = Default::default();
-        }
+        self.obj_buffer.fill(ObjBufferEntry::default());
     }
 
     pub fn get_frame_buffer(&self) -> &[u32] {
@@ -475,8 +474,6 @@ impl Gpu {
             };
 
             dma_notifier.notify(TIMING_VBLANK);
-
-            self.obj_buffer_reset();
 
             (GpuEvent::VBlankHDraw, CYCLES_HDRAW)
         }
