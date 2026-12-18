@@ -10,7 +10,7 @@ pub mod interface;
 pub use interface::{AudioInterface, DynAudioInterface, StereoSample};
 
 mod dsp;
-use dsp::{CosineResampler, Resampler};
+use dsp::{CosineResampler, DcBlocker, Resampler};
 
 mod psg;
 use psg::Psg;
@@ -81,12 +81,14 @@ pub struct SoundController {
     dma_sound: [DmaSoundChannel; 2],
 
     resampler: CosineResampler,
+    dc_blocker: DcBlocker,
     output_buffer: Vec<StereoSample<f32>>,
 }
 
 impl SoundController {
     pub fn new(sched: &mut Scheduler, audio_device_sample_rate: f32) -> SoundController {
         let resampler = CosineResampler::new(32768_f32, audio_device_sample_rate);
+        let dc_blocker = DcBlocker::new(audio_device_sample_rate);
         let cycles_per_sample = 512;
         sched.schedule((EventType::Apu(ApuEvent::Sample), cycles_per_sample));
         SoundController {
@@ -103,6 +105,7 @@ impl SoundController {
             scheduled_sample_cycles: cycles_per_sample,
             dma_sound: [Default::default(), Default::default()],
             resampler,
+            dc_blocker,
             output_buffer: Vec::with_capacity(1024),
         }
     }
@@ -317,11 +320,10 @@ impl SoundController {
         }
     }
 
+    /// Advance PSG by `elapsed` cycles and compute the raw GBA stereo mixer output
+    /// after `SOUNDBIAS` 10-bit clamping and re-centering around `bias` (prior to resampling/HPF).
     #[inline]
-    fn on_sample(&mut self, audio_device: &mut DynAudioInterface) -> FutureEvent {
-        let elapsed = self.scheduled_sample_cycles;
-        self.scheduled_sample_cycles = self.cycles_per_sample;
-
+    fn mix_stereo_sample(&mut self, elapsed: usize) -> StereoSample<f32> {
         let mut sample = [0f32, 0f32];
 
         if self.mse {
@@ -366,9 +368,21 @@ impl SoundController {
             }
         }
 
+        sample
+    }
+
+    #[inline]
+    fn on_sample(&mut self, audio_device: &mut DynAudioInterface) -> FutureEvent {
+        let elapsed = self.scheduled_sample_cycles;
+        self.scheduled_sample_cycles = self.cycles_per_sample;
+
+        let sample = self.mix_stereo_sample(elapsed);
+
         self.resampler.feed(&sample, &mut self.output_buffer);
 
-        self.output_buffer.drain(..).for_each(|[left, right]| {
+        let dc_blocker = &mut self.dc_blocker;
+        self.output_buffer.drain(..).for_each(|raw| {
+            let [left, right] = dc_blocker.process(raw);
             audio_device.push_sample(&[
                 ((left.round() as i32) * SAMPLE_GAIN).clamp(i16::MIN as i32, i16::MAX as i32)
                     as i16,
@@ -668,18 +682,22 @@ mod tests {
 
     #[test]
     fn psg_volume_ratios_and_bipolar_symmetry() {
-        let peak_for_ratio = |ratio: u16| -> (i16, i16) {
-            let samples = run_sound_controller(
-                |sc| {
-                    sc.handle_write(REG_SOUNDCNT_L, 0x1177); // Ch1 L+R, master vol 7
-                    sc.handle_write(REG_SOUNDCNT_H, ratio);
-                    sc.handle_write(REG_SOUND1CNT_H, 0xF080); // vol=15, 50% duty
-                    sc.handle_write(REG_SOUND1CNT_X, 0x8780); // freq=1920 (step=2048 cycles)
-                },
-                128,
-            );
-            let max = samples.iter().map(|s| s[0]).max().unwrap();
-            let min = samples.iter().map(|s| s[0]).min().unwrap();
+        let peak_for_ratio = |ratio: u16| -> (i32, i32) {
+            let mut sched = Scheduler::new();
+            let mut sc = SoundController::new(&mut sched, 32768.0);
+            sc.handle_write(REG_SOUNDCNT_X, 0x0080);
+            sc.handle_write(REG_SOUNDCNT_L, 0x1177); // Ch1 L+R, master vol 7
+            sc.handle_write(REG_SOUNDCNT_H, ratio);
+            sc.handle_write(REG_SOUND1CNT_H, 0xF080); // vol=15, 50% duty
+            sc.handle_write(REG_SOUND1CNT_X, 0x8780); // freq=1920 (step=2048 cycles)
+
+            let mut max = i32::MIN;
+            let mut min = i32::MAX;
+            for _ in 0..128 {
+                let s = sc.mix_stereo_sample(512)[0].round() as i32;
+                max = max.max(s);
+                min = min.min(s);
+            }
             (max, min)
         };
 
@@ -688,34 +706,37 @@ mod tests {
         let (max_100, min_100) = peak_for_ratio(2);
         let (max_prohib, min_prohib) = peak_for_ratio(3);
 
-        // Ch1 vol=15, master=7 (*8): 100% => ±120 * 63 = ±7560; 50% => ±3780; 25% => ±1890.
-        assert_eq!((max_100, min_100), (7560, -7560));
-        assert_eq!((max_50, min_50), (3780, -3780));
-        assert_eq!((max_25, min_25), (1890, -1890));
+        // Ch1 vol=15, master=7 (*8): 100% => +-120; 50% => +-60; 25% => +-30.
+        assert_eq!((max_100, min_100), (120, -120));
+        assert_eq!((max_50, min_50), (60, -60));
+        assert_eq!((max_25, min_25), (30, -30));
         // Hardware treats prohibited ratio 3 as 25%.
         assert_eq!((max_prohib, min_prohib), (max_25, min_25));
     }
 
     #[test]
     fn dma_plus_psg_mixing_and_soundbias_clamping_never_overflows() {
-        let samples = run_sound_controller(
-            |sc| {
-                // Enable PSG Ch1 (100%, vol 15, master 7 => ±120) + DMA A (100%, value=+100 => +400).
-                sc.handle_write(REG_SOUNDCNT_L, 0x1177);
-                sc.handle_write(REG_SOUNDCNT_H, 0x0306); // PSG 100%, DMA A 100% L+R
-                sc.handle_write(REG_SOUND1CNT_H, 0xF080);
-                sc.handle_write(REG_SOUND1CNT_X, 0x8780);
-                sc.dma_sound[0].value = 100; // +400 on L & R
-            },
-            128,
-        );
+        let mut sched = Scheduler::new();
+        let mut sc = SoundController::new(&mut sched, 32768.0);
+        sc.handle_write(REG_SOUNDCNT_X, 0x0080);
+        // Enable PSG Ch1 (100%, vol 15, master 7 => +-120) + DMA A (100%, value=+100 => +400).
+        sc.handle_write(REG_SOUNDCNT_L, 0x1177);
+        sc.handle_write(REG_SOUNDCNT_H, 0x0306); // PSG 100%, DMA A 100% L+R
+        sc.handle_write(REG_SOUND1CNT_H, 0xF080);
+        sc.handle_write(REG_SOUND1CNT_X, 0x8780);
+        sc.dma_sound[0].value = 100; // +400 on L & R
 
-        // +400 + 120 = +520 -> clamped at 0x3FF - 0x200 = +511 -> 511 * 63 = 32193.
-        // +400 - 120 = +280 -> 280 * 63 = 17640.
-        let max = samples.iter().map(|s| s[0]).max().unwrap();
-        let min = samples.iter().map(|s| s[0]).min().unwrap();
-        assert_eq!(max, 511 * 63);
-        assert_eq!(min, 280 * 63);
+        // +400 + 120 = +520 -> clamped at 0x3FF - 0x200 = +511.
+        // +400 - 120 = +280.
+        let mut max = i32::MIN;
+        let mut min = i32::MAX;
+        for _ in 0..128 {
+            let s = sc.mix_stereo_sample(512)[0].round() as i32;
+            max = max.max(s);
+            min = min.min(s);
+        }
+        assert_eq!(max, 511);
+        assert_eq!(min, 280);
 
         // Extreme SOUNDBIAS = 0x0000 with max positive DMA + PSG must saturate cleanly, never panic.
         let extreme = run_sound_controller(
