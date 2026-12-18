@@ -5,6 +5,7 @@ use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::rc::Rc;
 
 use clap::Parser;
 use flate2::Compression;
@@ -12,6 +13,7 @@ use flate2::write::ZlibEncoder;
 use rustboyadvance_core::inspect::{TraceRing, format_hex_dump};
 use rustboyadvance_core::keypad::{KEYINPUT_ALL_RELEASED, Keys};
 use rustboyadvance_core::prelude::*;
+use rustboyadvance_core::sound::StereoSample;
 
 thread_local! {
     static LAST_PANIC_LOCATION: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -90,6 +92,80 @@ struct Cli {
     /// Optional save file path (.sav)
     #[arg(long)]
     sav: Option<PathBuf>,
+
+    /// Capture stereo 16-bit PCM audio output to a WAV file
+    #[arg(long)]
+    dump_wav: Option<PathBuf>,
+
+    /// Sample rate in Hz for --dump-wav (default: 32768, native GBA rate)
+    #[arg(long, default_value_t = 32768)]
+    wav_rate: i32,
+}
+
+struct WavCaptureAudio {
+    sample_rate: i32,
+    samples: Rc<RefCell<Vec<i16>>>,
+}
+
+impl WavCaptureAudio {
+    fn create(sample_rate: i32) -> (DynAudioInterface, Rc<RefCell<Vec<i16>>>) {
+        let samples = Rc::new(RefCell::new(Vec::with_capacity(sample_rate as usize * 4)));
+        (
+            Box::new(Self {
+                sample_rate,
+                samples: Rc::clone(&samples),
+            }),
+            samples,
+        )
+    }
+}
+
+impl AudioInterface for WavCaptureAudio {
+    fn get_sample_rate(&self) -> i32 {
+        self.sample_rate
+    }
+
+    fn push_sample(&mut self, sample: &StereoSample<i16>) {
+        let mut buf = self.samples.borrow_mut();
+        buf.push(sample[0]);
+        buf.push(sample[1]);
+    }
+}
+
+fn write_wav_stereo_i16(path: &Path, sample_rate: u32, interleaved: &[i16]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create dir {:?}: {}", parent, e))?;
+    }
+
+    let num_channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let byte_rate: u32 = sample_rate * num_channels as u32 * (bits_per_sample as u32 / 8);
+    let block_align: u16 = num_channels * (bits_per_sample / 8);
+    let data_bytes: u32 = (interleaved.len() * 2) as u32;
+    let riff_size: u32 = 36 + data_bytes;
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&num_channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in interleaved {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+
+    fs::write(path, &out).map_err(|e| format!("failed to write {:?}: {}", path, e))
 }
 
 #[derive(Debug, Clone)]
@@ -124,9 +200,9 @@ fn parse_inputs(specs: &[String]) -> Result<Vec<InputEvent>, String> {
             if item.is_empty() {
                 continue;
             }
-            let (range_part, keys_part) = item
-                .split_once(':')
-                .ok_or_else(|| format!("invalid --input item '{}', expected START-END:KEYS", item))?;
+            let (range_part, keys_part) = item.split_once(':').ok_or_else(|| {
+                format!("invalid --input item '{}', expected START-END:KEYS", item)
+            })?;
             let (start, end) = if let Some((s, e)) = range_part.split_once('-') {
                 let start: usize = s
                     .trim()
@@ -356,7 +432,18 @@ fn main() {
     let title = gamepak.header.game_title.clone();
     let code = gamepak.header.game_code.clone();
 
-    let mut gba = GameBoyAdvance::new(bios.into_boxed_slice(), gamepak, NullAudio::new());
+    let (audio_iface, captured_wav) = if args.dump_wav.is_some() {
+        if args.wav_rate <= 0 {
+            eprintln!("error: --wav-rate must be positive");
+            process::exit(1);
+        }
+        let (iface, buf) = WavCaptureAudio::create(args.wav_rate);
+        (iface, Some(buf))
+    } else {
+        (NullAudio::new() as DynAudioInterface, None)
+    };
+
+    let mut gba = GameBoyAdvance::new(bios.into_boxed_slice(), gamepak, audio_iface);
     if args.skip_bios {
         gba.skip_bios();
     }
@@ -404,20 +491,21 @@ fn main() {
 
             if use_trace_step {
                 let record_trace = args.trace_on_panic > 0;
-                let stopped = gba.frame_with_trace(&mut overshoot, |gba_ref, cycle, pc, thumb, opcode| {
-                    if record_trace {
-                        let entry = gba_ref.capture_trace_entry(f, cycle, pc, thumb, opcode);
-                        trace_ring.push(entry);
-                    }
-                    if let Some(target) = stop_pc {
-                        let mask = if thumb { !1u32 } else { !3u32 };
-                        if (pc & mask) == (target & mask) {
-                            hit_stop_pc = Some((f, cycle, pc));
-                            return true;
+                let stopped =
+                    gba.frame_with_trace(&mut overshoot, |gba_ref, cycle, pc, thumb, opcode| {
+                        if record_trace {
+                            let entry = gba_ref.capture_trace_entry(f, cycle, pc, thumb, opcode);
+                            trace_ring.push(entry);
                         }
-                    }
-                    false
-                });
+                        if let Some(target) = stop_pc {
+                            let mask = if thumb { !1u32 } else { !3u32 };
+                            if (pc & mask) == (target & mask) {
+                                hit_stop_pc = Some((f, cycle, pc));
+                                return true;
+                            }
+                        }
+                        false
+                    });
                 if stopped {
                     break;
                 }
@@ -470,6 +558,21 @@ fn main() {
                 }
                 dump_optional_diagnostics(&mut gba, true, args.dump_oam, &mem_specs);
                 process::exit(0);
+            }
+            if let (Some(wav_path), Some(buf)) = (&args.dump_wav, &captured_wav) {
+                let samples = buf.borrow();
+                write_wav_stereo_i16(wav_path, args.wav_rate as u32, &samples).unwrap_or_else(
+                    |e| {
+                        eprintln!("error: {}", e);
+                        process::exit(1);
+                    },
+                );
+                println!(
+                    "wav file={} rate={}Hz frames={}",
+                    wav_path.display(),
+                    args.wav_rate,
+                    samples.len() / 2
+                );
             }
             dump_optional_diagnostics(&mut gba, args.dump_state, args.dump_oam, &mem_specs);
         }
