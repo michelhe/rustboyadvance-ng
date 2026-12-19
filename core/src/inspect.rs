@@ -1,5 +1,6 @@
 //! Headless inspection, tracing, and state-dump helpers for `GameBoyAdvance`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -9,6 +10,7 @@ use arm7tdmi::memory::DebugRead;
 use arm7tdmi::thumb::ThumbInstruction;
 use arm7tdmi::{CpuMode, CpuState};
 use num::FromPrimitive;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::gba::{BusMaster, GameBoyAdvance};
@@ -22,6 +24,114 @@ use crate::iodev::consts::{
     SOUND_BASE, SOUND_END,
 };
 use crate::sched::EventType;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CpuFlagsDump {
+    #[serde(rename = "N")]
+    pub n: bool,
+    #[serde(rename = "Z")]
+    pub z: bool,
+    #[serde(rename = "C")]
+    pub c: bool,
+    #[serde(rename = "V")]
+    pub v: bool,
+    #[serde(rename = "I")]
+    pub i: bool,
+    #[serde(rename = "F")]
+    pub f: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CpuRegistersDump {
+    pub r0: String,
+    pub r1: String,
+    pub r2: String,
+    pub r3: String,
+    pub r4: String,
+    pub r5: String,
+    pub r6: String,
+    pub r7: String,
+    pub r8: String,
+    pub r9: String,
+    pub r10: String,
+    pub r11: String,
+    pub r12: String,
+    pub r13: String,
+    pub r14: String,
+    pub r15: String,
+    pub exec_pc: String,
+    pub cpsr: String,
+    pub spsr: String,
+    pub mode: String,
+    pub state: &'static str,
+    pub thumb: bool,
+    pub flags: CpuFlagsDump,
+    pub scheduler_timestamp: usize,
+    pub haltcnt: String,
+    pub ie: String,
+    #[serde(rename = "if")]
+    pub irq_flags: String,
+    pub ime: bool,
+    pub keyinput: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub struct PpuRegistersDump {
+    pub dispcnt: String,
+    pub dispstat: String,
+    pub vcount: usize,
+    pub bg0cnt: String,
+    pub bg1cnt: String,
+    pub bg2cnt: String,
+    pub bg3cnt: String,
+    pub bg0hofs: u16,
+    pub bg0vofs: u16,
+    pub bg1hofs: u16,
+    pub bg1vofs: u16,
+    pub bg2hofs: u16,
+    pub bg2vofs: u16,
+    pub bg3hofs: u16,
+    pub bg3vofs: u16,
+    pub bg2pa: i16,
+    pub bg2pb: i16,
+    pub bg2pc: i16,
+    pub bg2pd: i16,
+    pub bg2x: i32,
+    pub bg2y: i32,
+    pub bg3pa: i16,
+    pub bg3pb: i16,
+    pub bg3pc: i16,
+    pub bg3pd: i16,
+    pub bg3x: i32,
+    pub bg3y: i32,
+    pub win0h: String,
+    pub win1h: String,
+    pub win0v: String,
+    pub win1v: String,
+    pub winin: String,
+    pub winout: String,
+    pub mosaic: String,
+    pub bldcnt: String,
+    pub bldalpha: String,
+    pub bldy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApuRegistersDump {
+    pub registers: BTreeMap<&'static str, String>,
+    pub mmio_halfwords: BTreeMap<String, String>,
+}
+
+#[inline]
+fn hex16(val: u16) -> String {
+    format!("0x{val:04x}")
+}
+
+#[inline]
+fn hex32(val: u32) -> String {
+    format!("0x{val:08x}")
+}
 
 #[derive(Clone, Debug)]
 pub struct TraceEntry {
@@ -645,51 +755,60 @@ impl GameBoyAdvance {
         hex
     }
 
-    /// Dump CPU registers (`r0..r15`, `cpsr`, `spsr`, mode, thumb/arm state) as JSON.
-    pub fn dump_cpu_registers_json(&self) -> String {
+    /// Capture structured CPU registers (`r0..r15`, `cpsr`, `spsr`, mode, thumb/arm state).
+    pub fn dump_cpu_registers(&self) -> CpuRegistersDump {
         let cpu = &self.cpu;
         let cpsr = cpu.cpsr.get();
         let spsr = cpu.spsr.get();
         let thumb = cpu.cpsr.state() == CpuState::THUMB;
-        let mode_str = format_cpu_mode_safe(cpsr);
-        let mut out = String::with_capacity(1024);
-        let _ = writeln!(out, "{{");
-        for (i, reg) in cpu.gpr.iter().enumerate() {
-            let _ = writeln!(out, "  \"r{}\": \"0x{:08x}\",", i, reg);
+        CpuRegistersDump {
+            r0: hex32(cpu.gpr[0]),
+            r1: hex32(cpu.gpr[1]),
+            r2: hex32(cpu.gpr[2]),
+            r3: hex32(cpu.gpr[3]),
+            r4: hex32(cpu.gpr[4]),
+            r5: hex32(cpu.gpr[5]),
+            r6: hex32(cpu.gpr[6]),
+            r7: hex32(cpu.gpr[7]),
+            r8: hex32(cpu.gpr[8]),
+            r9: hex32(cpu.gpr[9]),
+            r10: hex32(cpu.gpr[10]),
+            r11: hex32(cpu.gpr[11]),
+            r12: hex32(cpu.gpr[12]),
+            r13: hex32(cpu.gpr[13]),
+            r14: hex32(cpu.gpr[14]),
+            r15: hex32(cpu.pc),
+            exec_pc: hex32(self.current_pc()),
+            cpsr: hex32(cpsr),
+            spsr: hex32(spsr),
+            mode: format_cpu_mode_safe(cpsr),
+            state: if thumb { "THUMB" } else { "ARM" },
+            thumb,
+            flags: CpuFlagsDump {
+                n: cpu.cpsr.N(),
+                z: cpu.cpsr.Z(),
+                c: cpu.cpsr.C(),
+                v: cpu.cpsr.V(),
+                i: cpu.cpsr.irq_disabled(),
+                f: cpu.cpsr.fiq_disabled(),
+            },
+            scheduler_timestamp: self.scheduler.timestamp(),
+            haltcnt: format!("{:?}", self.io_devs.haltcnt),
+            ie: hex16(self.io_devs.intc.interrupt_enable.0),
+            irq_flags: hex16(self.io_devs.intc.interrupt_flags.get().value()),
+            ime: self.io_devs.intc.interrupt_master_enable,
+            keyinput: hex16(self.io_devs.keyinput),
         }
-        let _ = writeln!(out, "  \"r15\": \"0x{:08x}\",", cpu.pc);
-        let _ = writeln!(out, "  \"exec_pc\": \"0x{:08x}\",", self.current_pc());
-        let _ = writeln!(out, "  \"cpsr\": \"0x{:08x}\",", cpsr);
-        let _ = writeln!(out, "  \"spsr\": \"0x{:08x}\",", spsr);
-        let _ = writeln!(out, "  \"mode\": \"{}\",", mode_str);
-        let _ = writeln!(out, "  \"state\": \"{}\",", if thumb { "THUMB" } else { "ARM" });
-        let _ = writeln!(out, "  \"thumb\": {},", thumb);
-        let _ = writeln!(
-            out,
-            "  \"flags\": {{\"N\": {}, \"Z\": {}, \"C\": {}, \"V\": {}, \"I\": {}, \"F\": {}}},",
-            cpu.cpsr.N(),
-            cpu.cpsr.Z(),
-            cpu.cpsr.C(),
-            cpu.cpsr.V(),
-            cpu.cpsr.irq_disabled(),
-            cpu.cpsr.fiq_disabled(),
-        );
-        let _ = writeln!(out, "  \"scheduler_timestamp\": {},", self.scheduler.timestamp());
-        let _ = writeln!(out, "  \"haltcnt\": \"{:?}\",", self.io_devs.haltcnt);
-        let _ = writeln!(out, "  \"ie\": \"0x{:04x}\",", self.io_devs.intc.interrupt_enable.0);
-        let _ = writeln!(
-            out,
-            "  \"if\": \"0x{:04x}\",",
-            self.io_devs.intc.interrupt_flags.get().value()
-        );
-        let _ = writeln!(out, "  \"ime\": {},", self.io_devs.intc.interrupt_master_enable);
-        let _ = writeln!(out, "  \"keyinput\": \"0x{:04x}\"", self.io_devs.keyinput);
-        let _ = write!(out, "}}");
-        out
     }
 
-    /// Dump PPU registers (`DISPCNT`, `DISPSTAT`, `VCOUNT`, BG/WIN/BLD/MOSAIC) as JSON.
-    pub fn dump_ppu_registers_json(&self) -> String {
+    /// Dump CPU registers (`r0..r15`, `cpsr`, `spsr`, mode, thumb/arm state) as JSON.
+    pub fn dump_cpu_registers_json(&self) -> String {
+        serde_json::to_string_pretty(&self.dump_cpu_registers())
+            .expect("CPU register dump serialization cannot fail")
+    }
+
+    /// Capture structured PPU registers (`DISPCNT`, `DISPSTAT`, `VCOUNT`, BG/WIN/BLD/MOSAIC).
+    pub fn dump_ppu_registers(&self) -> PpuRegistersDump {
         let gpu = &self.io_devs.gpu;
         let win0h = ((gpu.win0.left as u16) << 8) | (gpu.win0.right as u16);
         let win0v = ((gpu.win0.top as u16) << 8) | (gpu.win0.bottom as u16);
@@ -698,52 +817,56 @@ impl GameBoyAdvance {
         let winin = (gpu.win1.flags.bits() << 8) | gpu.win0.flags.bits();
         let winout = (gpu.winobj_flags.bits() << 8) | gpu.winout_flags.bits();
 
-        let mut out = String::with_capacity(1024);
-        let _ = writeln!(out, "{{");
-        let _ = writeln!(out, "  \"DISPCNT\": \"0x{:04x}\",", gpu.dispcnt.read());
-        let _ = writeln!(out, "  \"DISPSTAT\": \"0x{:04x}\",", gpu.dispstat.read());
-        let _ = writeln!(out, "  \"VCOUNT\": {},", gpu.vcount);
-        let _ = writeln!(out, "  \"BG0CNT\": \"0x{:04x}\",", gpu.bgcnt[0].read());
-        let _ = writeln!(out, "  \"BG1CNT\": \"0x{:04x}\",", gpu.bgcnt[1].read());
-        let _ = writeln!(out, "  \"BG2CNT\": \"0x{:04x}\",", gpu.bgcnt[2].read());
-        let _ = writeln!(out, "  \"BG3CNT\": \"0x{:04x}\",", gpu.bgcnt[3].read());
-        let _ = writeln!(out, "  \"BG0HOFS\": {},", gpu.bg_hofs[0]);
-        let _ = writeln!(out, "  \"BG0VOFS\": {},", gpu.bg_vofs[0]);
-        let _ = writeln!(out, "  \"BG1HOFS\": {},", gpu.bg_hofs[1]);
-        let _ = writeln!(out, "  \"BG1VOFS\": {},", gpu.bg_vofs[1]);
-        let _ = writeln!(out, "  \"BG2HOFS\": {},", gpu.bg_hofs[2]);
-        let _ = writeln!(out, "  \"BG2VOFS\": {},", gpu.bg_vofs[2]);
-        let _ = writeln!(out, "  \"BG3HOFS\": {},", gpu.bg_hofs[3]);
-        let _ = writeln!(out, "  \"BG3VOFS\": {},", gpu.bg_vofs[3]);
-        let _ = writeln!(out, "  \"BG2PA\": {},", gpu.bg_aff[0].pa);
-        let _ = writeln!(out, "  \"BG2PB\": {},", gpu.bg_aff[0].pb);
-        let _ = writeln!(out, "  \"BG2PC\": {},", gpu.bg_aff[0].pc);
-        let _ = writeln!(out, "  \"BG2PD\": {},", gpu.bg_aff[0].pd);
-        let _ = writeln!(out, "  \"BG2X\": {},", gpu.bg_aff[0].x);
-        let _ = writeln!(out, "  \"BG2Y\": {},", gpu.bg_aff[0].y);
-        let _ = writeln!(out, "  \"BG3PA\": {},", gpu.bg_aff[1].pa);
-        let _ = writeln!(out, "  \"BG3PB\": {},", gpu.bg_aff[1].pb);
-        let _ = writeln!(out, "  \"BG3PC\": {},", gpu.bg_aff[1].pc);
-        let _ = writeln!(out, "  \"BG3PD\": {},", gpu.bg_aff[1].pd);
-        let _ = writeln!(out, "  \"BG3X\": {},", gpu.bg_aff[1].x);
-        let _ = writeln!(out, "  \"BG3Y\": {},", gpu.bg_aff[1].y);
-        let _ = writeln!(out, "  \"WIN0H\": \"0x{:04x}\",", win0h);
-        let _ = writeln!(out, "  \"WIN1H\": \"0x{:04x}\",", win1h);
-        let _ = writeln!(out, "  \"WIN0V\": \"0x{:04x}\",", win0v);
-        let _ = writeln!(out, "  \"WIN1V\": \"0x{:04x}\",", win1v);
-        let _ = writeln!(out, "  \"WININ\": \"0x{:04x}\",", winin);
-        let _ = writeln!(out, "  \"WINOUT\": \"0x{:04x}\",", winout);
-        let _ = writeln!(out, "  \"MOSAIC\": \"0x{:04x}\",", gpu.mosaic.0);
-        let _ = writeln!(out, "  \"BLDCNT\": \"0x{:04x}\",", gpu.bldcnt.read());
-        let _ = writeln!(out, "  \"BLDALPHA\": \"0x{:04x}\",", gpu.bldalpha.read());
-        let _ = writeln!(out, "  \"BLDY\": \"0x{:04x}\"", gpu.bldy);
-        let _ = write!(out, "}}");
-        out
+        PpuRegistersDump {
+            dispcnt: hex16(gpu.dispcnt.read()),
+            dispstat: hex16(gpu.dispstat.read()),
+            vcount: gpu.vcount,
+            bg0cnt: hex16(gpu.bgcnt[0].read()),
+            bg1cnt: hex16(gpu.bgcnt[1].read()),
+            bg2cnt: hex16(gpu.bgcnt[2].read()),
+            bg3cnt: hex16(gpu.bgcnt[3].read()),
+            bg0hofs: gpu.bg_hofs[0],
+            bg0vofs: gpu.bg_vofs[0],
+            bg1hofs: gpu.bg_hofs[1],
+            bg1vofs: gpu.bg_vofs[1],
+            bg2hofs: gpu.bg_hofs[2],
+            bg2vofs: gpu.bg_vofs[2],
+            bg3hofs: gpu.bg_hofs[3],
+            bg3vofs: gpu.bg_vofs[3],
+            bg2pa: gpu.bg_aff[0].pa,
+            bg2pb: gpu.bg_aff[0].pb,
+            bg2pc: gpu.bg_aff[0].pc,
+            bg2pd: gpu.bg_aff[0].pd,
+            bg2x: gpu.bg_aff[0].x,
+            bg2y: gpu.bg_aff[0].y,
+            bg3pa: gpu.bg_aff[1].pa,
+            bg3pb: gpu.bg_aff[1].pb,
+            bg3pc: gpu.bg_aff[1].pc,
+            bg3pd: gpu.bg_aff[1].pd,
+            bg3x: gpu.bg_aff[1].x,
+            bg3y: gpu.bg_aff[1].y,
+            win0h: hex16(win0h),
+            win1h: hex16(win1h),
+            win0v: hex16(win0v),
+            win1v: hex16(win1v),
+            winin: hex16(winin),
+            winout: hex16(winout),
+            mosaic: hex16(gpu.mosaic.0),
+            bldcnt: hex16(gpu.bldcnt.read()),
+            bldalpha: hex16(gpu.bldalpha.read()),
+            bldy: hex16(gpu.bldy),
+        }
     }
 
-    /// Dump APU MMIO registers (`0x04000060..=0x040000A7`) via existing sound MMIO reads
-    /// without modifying `core/src/sound/*`.
-    pub fn dump_apu_registers_json(&self) -> String {
+    /// Dump PPU registers (`DISPCNT`, `DISPSTAT`, `VCOUNT`, BG/WIN/BLD/MOSAIC) as JSON.
+    pub fn dump_ppu_registers_json(&self) -> String {
+        serde_json::to_string_pretty(&self.dump_ppu_registers())
+            .expect("PPU register dump serialization cannot fail")
+    }
+
+    /// Capture structured APU MMIO registers (`0x04000060..=0x040000A7`) via existing sound MMIO
+    /// reads without modifying `core/src/sound/*`.
+    pub fn dump_apu_registers(&self) -> ApuRegistersDump {
         let sound = &self.io_devs.sound;
         let named: [(&str, u32); 17] = [
             ("SOUND1CNT_L", REG_SOUND1CNT_L),
@@ -765,44 +888,37 @@ impl GameBoyAdvance {
             ("FIFO_B", REG_FIFO_B),
         ];
 
-        let mut out = String::with_capacity(1024);
-        let _ = writeln!(out, "{{");
-        let _ = writeln!(out, "  \"registers\": {{");
-        for (i, (name, addr)) in named.iter().enumerate() {
-            let comma = if i + 1 < named.len() { "," } else { "" };
-            let _ = writeln!(
-                out,
-                "    \"{}\": \"0x{:04x}\"{}",
-                name,
-                sound.handle_read(*addr),
-                comma
-            );
+        let registers = named
+            .into_iter()
+            .map(|(name, addr)| (name, hex16(sound.handle_read(addr))))
+            .collect();
+        let mmio_halfwords = (SOUND_BASE..SOUND_END)
+            .step_by(2)
+            .map(|addr| (hex32(addr), hex16(sound.handle_read(addr))))
+            .collect();
+
+        ApuRegistersDump {
+            registers,
+            mmio_halfwords,
         }
-        let _ = writeln!(out, "  }},");
-        let _ = writeln!(out, "  \"mmio_halfwords\": {{");
-        let mut addr = SOUND_BASE;
-        while addr < SOUND_END {
-            let next = addr + 2;
-            let comma = if next < SOUND_END { "," } else { "" };
-            let _ = writeln!(
-                out,
-                "    \"0x{:08x}\": \"0x{:04x}\"{}",
-                addr,
-                sound.handle_read(addr),
-                comma
-            );
-            addr = next;
-        }
-        let _ = writeln!(out, "  }}");
-        let _ = write!(out, "}}");
-        out
+    }
+
+    /// Dump APU MMIO registers (`0x04000060..=0x040000A7`) as JSON.
+    pub fn dump_apu_registers_json(&self) -> String {
+        serde_json::to_string_pretty(&self.dump_apu_registers())
+            .expect("APU register dump serialization cannot fail")
     }
 }
 
 /// Format bytes as a compact 16-bytes-per-line hex + ASCII dump.
 pub fn format_hex_dump(base_addr: u32, data: &[u8]) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "=== MEM 0x{:08x} ({} bytes) ===", base_addr, data.len());
+    let _ = writeln!(
+        out,
+        "=== MEM 0x{:08x} ({} bytes) ===",
+        base_addr,
+        data.len()
+    );
     for (row, chunk) in data.chunks(16).enumerate() {
         let row_addr = base_addr.wrapping_add((row * 16) as u32);
         let _ = write!(out, "0x{:08x}: ", row_addr);

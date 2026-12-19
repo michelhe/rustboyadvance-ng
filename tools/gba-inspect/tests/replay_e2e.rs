@@ -58,8 +58,8 @@ fn build_e2e_test_rom() -> Vec<u8> {
     rom[0xBD] = chk.wrapping_sub(0x19);
 
     let mut code = vec![
-        arm_mov_imm(4, 0x04, 4), // r4 = 0x0400_0000
-        arm_mov_imm(5, 0x06, 4), // r5 = 0x0600_0000
+        arm_mov_imm(4, 0x04, 4),      // r4 = 0x0400_0000
+        arm_mov_imm(5, 0x06, 4),      // r5 = 0x0600_0000
         arm_orr_imm(10, 4, 0x01, 12), // r10 = 0x0400_0100
         // DISPCNT = 0x0403
         arm_mov_imm(0, 0x03, 0),
@@ -96,10 +96,7 @@ fn build_e2e_test_rom() -> Vec<u8> {
 
 #[test]
 fn test_gba_inspect_cli_deterministic_replay_end_to_end() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "rba_gba_inspect_e2e_{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("rba_gba_inspect_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).expect("create temp dir");
 
@@ -139,21 +136,15 @@ fn test_gba_inspect_cli_deterministic_replay_end_to_end() {
     }
     let expected_sha256 = gba.framebuffer_sha256_hex();
 
-    let runs_json = runs
-        .iter()
-        .map(|(m, c)| format!("[{}, {}]", m, c))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let inputs_json = format!(
-        r#"{{
-  "version": 1,
-  "format": "rle-pressed-mask",
-  "startFrame": 20,
-  "frameCount": 60,
-  "runs": [{}]
-}}"#,
-        runs_json
-    );
+    let runs_json: Vec<[usize; 2]> = runs.iter().map(|&(m, c)| [m as usize, c]).collect();
+    let inputs_json = serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "format": "rle-pressed-mask",
+        "startFrame": 20,
+        "frameCount": 60,
+        "runs": runs_json,
+    }))
+    .expect("serialize inputs.json");
     fs::write(&inputs_path, inputs_json).expect("write inputs.json");
 
     let bin = env!("CARGO_BIN_EXE_gba-inspect");

@@ -161,10 +161,13 @@ fn load_replay_inputs(path: &Path) -> Result<Vec<u16>, String> {
     Err("inputs.json must contain either 'runs' or 'frames'".to_string())
 }
 
-fn load_bios_bytes(bios_arg: Option<&PathBuf>, allow_zero_fallback: bool) -> Result<Box<[u8]>, String> {
+fn load_bios_bytes(
+    bios_arg: Option<&PathBuf>,
+    allow_zero_fallback: bool,
+) -> Result<Box<[u8]>, String> {
     if let Some(path) = bios_arg {
-        let bytes = read_bin_file(path)
-            .map_err(|e| format!("failed to read BIOS {:?}: {}", path, e))?;
+        let bytes =
+            read_bin_file(path).map_err(|e| format!("failed to read BIOS {:?}: {}", path, e))?;
         return Ok(bytes.into_boxed_slice());
     }
 
@@ -210,9 +213,9 @@ fn parse_inputs(specs: &[String]) -> Result<Vec<InputEvent>, String> {
             if item.is_empty() {
                 continue;
             }
-            let (range_part, keys_part) = item
-                .split_once(':')
-                .ok_or_else(|| format!("invalid --input item '{}', expected START-END:KEYS", item))?;
+            let (range_part, keys_part) = item.split_once(':').ok_or_else(|| {
+                format!("invalid --input item '{}', expected START-END:KEYS", item)
+            })?;
             let (start, end) = if let Some((s, e)) = range_part.split_once('-') {
                 let start: usize = s
                     .trim()
@@ -541,20 +544,21 @@ fn main() {
 
             if use_trace_step {
                 let record_trace = args.trace_on_panic > 0;
-                let stopped = gba.frame_with_trace(&mut overshoot, |gba_ref, cycle, pc, thumb, opcode| {
-                    if record_trace {
-                        let entry = gba_ref.capture_trace_entry(f, cycle, pc, thumb, opcode);
-                        trace_ring.push(entry);
-                    }
-                    if let Some(target) = stop_pc {
-                        let mask = if thumb { !1u32 } else { !3u32 };
-                        if (pc & mask) == (target & mask) {
-                            hit_stop_pc = Some((f, cycle, pc));
-                            return true;
+                let stopped =
+                    gba.frame_with_trace(&mut overshoot, |gba_ref, cycle, pc, thumb, opcode| {
+                        if record_trace {
+                            let entry = gba_ref.capture_trace_entry(f, cycle, pc, thumb, opcode);
+                            trace_ring.push(entry);
                         }
-                    }
-                    false
-                });
+                        if let Some(target) = stop_pc {
+                            let mask = if thumb { !1u32 } else { !3u32 };
+                            if (pc & mask) == (target & mask) {
+                                hit_stop_pc = Some((f, cycle, pc));
+                                return true;
+                            }
+                        }
+                        false
+                    });
                 if stopped {
                     break;
                 }

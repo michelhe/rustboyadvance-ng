@@ -2446,6 +2446,7 @@ dependencies = [
  "rustboyadvance-utils",
  "rustyline",
  "serde",
+ "serde_json",
  "sha2",
  "smart-default",
  "time",

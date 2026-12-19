@@ -10,6 +10,7 @@ arm7tdmi = { path = '../arm7tdmi' }
 rustboyadvance-utils = { path = "../utils" }
 cfg-if = "1.0.0"
 serde = { version = "1.0.104", features = ["derive", "rc"] }
+serde_json = "1.0"
 bincode = { version = "2.0.1", features = ["serde", "derive"]}
 byteorder = "1"
 num = "0.4.3"

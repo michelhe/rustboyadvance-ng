@@ -101,7 +101,7 @@ fn build_synthetic_test_rom() -> Vec<u8> {
         arm_mov_imm(0, 0x33, 0),
         arm_strh_imm(0, 4, 0x80),
         // Start Timer 0: TM0CNT_L (0x04000100) = 0x0000, TM0CNT_H (0x04000102) = 0x0080
-        arm_add_imm(10, 4, 0x00), // r10 = 0x04000000
+        arm_add_imm(10, 4, 0x00),      // r10 = 0x04000000
         arm_orr_imm(10, 10, 0x01, 12), // r10 = 0x04000100
         arm_mov_imm(0, 0x00, 0),
         arm_strh_imm(0, 10, 0x00),
@@ -135,9 +135,7 @@ fn build_synthetic_test_rom() -> Vec<u8> {
     code.push(arm_str_imm(8, 6, 0));
     code.push(arm_str_imm(8, 7, 0));
 
-    // Write 16 halfwords to IWRAM[0x100..0x120] and DMA3 them to VRAM
-    code.push(arm_add_imm(11, 6, 0x100 & 0xff)); // r11 = IWRAM + 0x00 (re-init below)
-    code.pop();
+    // Write 32 pixels (64 bytes) to IWRAM[0x100..0x140] and DMA3 them to VRAM
     code.push(arm_orr_imm(11, 6, 0x01, 12)); // r11 = 0x0300_0100
     code.push(arm_mov_imm(3, 0, 0)); // i = 0
     let fill_loop = code.len();
@@ -223,14 +221,14 @@ fn test_deterministic_replay_matches_framebuffer_hash_and_full_state() {
     for f in 0..120u16 {
         let mask = match f % 9 {
             0 => 0,
-            1 => 1 << 0,            // A
-            2 => 1 << 4,            // Right
+            1 => 1 << 0,              // A
+            2 => 1 << 4,              // Right
             3 => (1 << 4) | (1 << 0), // Right + A
-            4 => 1 << 6,            // Up
-            5 => 1 << 1,            // B
+            4 => 1 << 6,              // Up
+            5 => 1 << 1,              // B
             6 => (1 << 7) | (1 << 8), // Down + R
-            7 => 1 << 3,            // Start
-            _ => 1 << 9,            // L
+            7 => 1 << 3,              // Start
+            _ => 1 << 9,              // L
         };
         recorded_inputs.push(mask);
         apply_pressed_mask(&mut live, mask);
@@ -342,26 +340,31 @@ fn test_register_and_memory_dumps() {
         gba.frame();
     }
 
-    let cpu_json = gba.dump_cpu_registers_json();
-    assert!(cpu_json.contains("\"r0\":"));
-    assert!(cpu_json.contains("\"r15\":"));
-    assert!(cpu_json.contains("\"cpsr\":"));
-    assert!(cpu_json.contains("\"spsr\":"));
-    assert!(cpu_json.contains("\"mode\":"));
-    assert!(cpu_json.contains("\"state\": \"ARM\""));
+    let cpu: serde_json::Value =
+        serde_json::from_str(&gba.dump_cpu_registers_json()).expect("valid CPU JSON");
+    assert!(cpu.get("r0").is_some());
+    assert!(cpu.get("r15").is_some());
+    assert!(cpu.get("cpsr").is_some());
+    assert!(cpu.get("spsr").is_some());
+    assert!(cpu.get("mode").is_some());
+    assert_eq!(cpu["state"], "ARM");
+    assert_eq!(cpu["thumb"], false);
+    assert!(cpu["flags"].is_object());
 
-    let ppu_json = gba.dump_ppu_registers_json();
-    assert!(ppu_json.contains("\"DISPCNT\": \"0x0403\""));
-    assert!(ppu_json.contains("\"DISPSTAT\":"));
-    assert!(ppu_json.contains("\"VCOUNT\":"));
-    assert!(ppu_json.contains("\"BLDCNT\":"));
-    assert!(ppu_json.contains("\"WININ\":"));
+    let ppu: serde_json::Value =
+        serde_json::from_str(&gba.dump_ppu_registers_json()).expect("valid PPU JSON");
+    assert_eq!(ppu["DISPCNT"], "0x0403");
+    assert!(ppu.get("DISPSTAT").is_some());
+    assert!(ppu.get("VCOUNT").is_some());
+    assert!(ppu.get("BLDCNT").is_some());
+    assert!(ppu.get("WININ").is_some());
 
-    let apu_json = gba.dump_apu_registers_json();
-    assert!(apu_json.contains("\"SOUNDCNT_L\": \"0x0033\""));
-    assert!(apu_json.contains("\"SOUNDCNT_X\": \"0x0080\""));
-    assert!(apu_json.contains("\"0x04000060\":"));
-    assert!(apu_json.contains("\"0x040000a6\":"));
+    let apu: serde_json::Value =
+        serde_json::from_str(&gba.dump_apu_registers_json()).expect("valid APU JSON");
+    assert_eq!(apu["registers"]["SOUNDCNT_L"], "0x0033");
+    assert_eq!(apu["registers"]["SOUNDCNT_X"], "0x0080");
+    assert!(apu["mmio_halfwords"].get("0x04000060").is_some());
+    assert!(apu["mmio_halfwords"].get("0x040000a6").is_some());
 
     assert_eq!(gba.get_iwram().len(), 32 * 1024);
     assert_eq!(gba.get_ewram().len(), 256 * 1024);
