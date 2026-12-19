@@ -33,6 +33,12 @@ impl From<String> for BackupType {
     }
 }
 
+pub const RTC_FOOTER_SIZE: usize = 16;
+
+pub(crate) fn is_uniform_padding(slice: &[u8]) -> bool {
+    slice.iter().all(|&b| b == 0xff) || slice.iter().all(|&b| b == 0x00)
+}
+
 pub trait BackupMemoryInterface: Sized + fmt::Debug {
     fn write(&mut self, offset: usize, value: u8);
     fn read(&self, offset: usize) -> u8;

@@ -201,8 +201,58 @@ impl Flash {
         self.memory.bytes()
     }
 
-    pub fn load_bytes(&mut self, data: &[u8]) {
-        self.memory.load_bytes(data);
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn load_bytes(&mut self, data: &[u8]) -> crate::GBAResult<()> {
+        let expected = self.size;
+        let label = if expected == 64 * 1024 {
+            "Flash 64 KB"
+        } else {
+            "Flash 128 KB"
+        };
+
+        if data.is_empty() {
+            return Err(crate::GBAError::CartridgeLoadError(format!(
+                "save file is empty (0 bytes); expected {} bytes ({})",
+                expected, label
+            )));
+        }
+
+        let normalized: &[u8] = if data.len() == expected
+            || data.len() == expected + super::RTC_FOOTER_SIZE
+        {
+            &data[..expected]
+        } else if expected == 64 * 1024
+            && (data.len() == 128 * 1024
+                || data.len() == 128 * 1024 + super::RTC_FOOTER_SIZE)
+        {
+            let upper_bank = &data[expected..128 * 1024];
+            if super::is_uniform_padding(upper_bank) {
+                &data[..expected]
+            } else {
+                return Err(crate::GBAError::CartridgeLoadError(format!(
+                    "invalid {} save size: {} bytes with non-empty upper 64 KB bank (expected {} bytes)",
+                    label,
+                    data.len(),
+                    expected
+                )));
+            }
+        } else {
+            return Err(crate::GBAError::CartridgeLoadError(format!(
+                "invalid {} save size: {} bytes (expected {} bytes)",
+                label,
+                data.len(),
+                expected
+            )));
+        };
+
+        self.memory.load_bytes(normalized);
+        self.bank = 0;
+        self.mode = FlashMode::Initial;
+        self.reset_sequence();
+        Ok(())
     }
 
     pub fn is_dirty(&self) -> bool {

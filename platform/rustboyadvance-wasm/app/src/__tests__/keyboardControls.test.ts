@@ -1,0 +1,110 @@
+import { describe, expect, it, vi } from 'vitest';
+import { GBA_KEY_BIT } from '../gbaKeys';
+import { KeyboardControls } from '../keyboardControls';
+
+function makeKeyEvent(
+  type: 'keydown' | 'keyup',
+  init: {
+    code?: string;
+    key?: string;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+  },
+): Event {
+  const ev = new Event(type, { cancelable: true }) as Event & Record<string, unknown>;
+  ev.code = init.code ?? '';
+  ev.key = init.key ?? '';
+  ev.metaKey = init.metaKey ?? false;
+  ev.ctrlKey = init.ctrlKey ?? false;
+  ev.altKey = init.altKey ?? false;
+  return ev;
+}
+
+describe('KeyboardControls stuck-key regression coverage', () => {
+  it('tracks physical event.code so Shift/CapsLock changing event.key cannot strand a key', () => {
+    const target = new EventTarget();
+    const kb = new KeyboardControls(target, { isActive: () => true });
+
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyW', key: 'w' }));
+    expect(kb.getMask()).toBe(GBA_KEY_BIT.Up);
+
+    // Shift pressed before releasing W changes event.key to 'W', but event.code stays 'KeyW'
+    target.dispatchEvent(makeKeyEvent('keyup', { code: 'KeyW', key: 'W' }));
+    expect(kb.getMask()).toBe(0);
+    kb.destroy();
+  });
+
+  it('keeps direction held when two physical keys map to the same direction and only one releases', () => {
+    const target = new EventTarget();
+    const kb = new KeyboardControls(target, { isActive: () => true });
+
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'ArrowUp', key: 'ArrowUp' }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyW', key: 'w' }));
+    expect(kb.getMask()).toBe(GBA_KEY_BIT.Up);
+
+    target.dispatchEvent(makeKeyEvent('keyup', { code: 'KeyW', key: 'w' }));
+    expect(kb.getMask()).toBe(GBA_KEY_BIT.Up);
+
+    target.dispatchEvent(makeKeyEvent('keyup', { code: 'ArrowUp', key: 'ArrowUp' }));
+    expect(kb.getMask()).toBe(0);
+    kb.destroy();
+  });
+
+  it('clears held arrows when Meta/Cmd is pressed so macOS Safari swallowed keyups cannot stick', () => {
+    const target = new EventTarget();
+    const onReleaseAll = vi.fn();
+    const kb = new KeyboardControls(target, { isActive: () => true, onReleaseAll });
+
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'ArrowRight', key: 'ArrowRight' }));
+    expect(kb.getMask()).toBe(GBA_KEY_BIT.Right);
+
+    // User presses Cmd (e.g. Cmd+Tab or Cmd+Left); macOS may swallow ArrowRight keyup
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'MetaLeft', key: 'Meta', metaKey: true }));
+    expect(kb.getMask()).toBe(0);
+    expect(onReleaseAll).toHaveBeenCalledTimes(1);
+
+    // Cmd/Ctrl/Alt + Arrow shortcuts never latch a GBA direction
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'ArrowLeft', key: 'ArrowLeft', metaKey: true }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'ArrowRight', key: 'ArrowRight', ctrlKey: true }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'ArrowDown', key: 'ArrowDown', altKey: true }));
+    expect(kb.getMask()).toBe(0);
+    kb.destroy();
+  });
+
+  it('still releases held keys on keyup after modal opens and on blur/visibility clearAll', () => {
+    const target = new EventTarget();
+    let active = true;
+    const kb = new KeyboardControls(target, { isActive: () => active });
+
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'ArrowLeft', key: 'ArrowLeft' }));
+    expect(kb.getMask()).toBe(GBA_KEY_BIT.Left);
+
+    // Modal opens (isActive becomes false) before keyup arrives
+    active = false;
+    target.dispatchEvent(makeKeyEvent('keyup', { code: 'ArrowLeft', key: 'ArrowLeft' }));
+    expect(kb.getMask()).toBe(0);
+
+    // Blur / visibilitychange / pagehide clearAll drops all held keys
+    active = true;
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'ArrowDown', key: 'ArrowDown' }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyX', key: 'x' }));
+    expect(kb.getMask()).toBe(GBA_KEY_BIT.Down | GBA_KEY_BIT.A);
+
+    kb.clearAll();
+    expect(kb.getMask()).toBe(0);
+    kb.destroy();
+  });
+
+  it('falls back to event.key when iOS/iPadOS keyboard omits event.code', () => {
+    const target = new EventTarget();
+    const kb = new KeyboardControls(target, { isActive: () => true });
+
+    target.dispatchEvent(makeKeyEvent('keydown', { code: '', key: 'ArrowUp' }));
+    expect(kb.getMask()).toBe(GBA_KEY_BIT.Up);
+
+    target.dispatchEvent(makeKeyEvent('keyup', { code: '', key: 'ArrowUp' }));
+    expect(kb.getMask()).toBe(0);
+    kb.destroy();
+  });
+});
