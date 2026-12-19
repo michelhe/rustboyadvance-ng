@@ -1,17 +1,15 @@
-use rustboyadvance_utils::Consumer;
-use rustboyadvance_utils::Observer;
-use rustboyadvance_utils::audio::SampleConsumer;
-use wasm_bindgen::Clamped;
-use wasm_bindgen::prelude::*;
-
-use js_sys::Float32Array;
-
-use web_sys::CanvasRenderingContext2d;
-
+use bit::BitIndex;
+use js_sys::{Float32Array, Uint8Array};
 use rustboyadvance_core::keypad as gba_keypad;
 use rustboyadvance_core::prelude::*;
+use rustboyadvance_utils::audio::SampleConsumer;
+use rustboyadvance_utils::{Consumer, Observer};
+use wasm_bindgen::Clamped;
+use wasm_bindgen::prelude::*;
+use web_sys::CanvasRenderingContext2d;
 
-use bit::BitIndex;
+const BIOS_SIZE_BYTES: usize = 0x4000;
+const DEFAULT_SAMPLE_RATE: u32 = 44_100;
 
 #[wasm_bindgen]
 pub struct Emulator {
@@ -21,33 +19,45 @@ pub struct Emulator {
 }
 
 fn translate_frame_to_u8(input_fb: &[u32], out_fb: &mut [u8]) {
-    // TODO optimize
-    for i in 0..input_fb.len() {
-        let color = input_fb[i];
-        out_fb[4 * i + 0] = ((color >> 16) & 0xff) as u8;
-        out_fb[4 * i + 1] = ((color >> 8) & 0xff) as u8;
-        out_fb[4 * i + 2] = (color & 0xff) as u8;
-        out_fb[4 * i + 3] = 255;
+    let (chunks, _) = out_fb.as_chunks_mut::<4>();
+    for (pixel, out) in input_fb.iter().zip(chunks.iter_mut()) {
+        out[0] = ((pixel >> 16) & 0xff) as u8;
+        out[1] = ((pixel >> 8) & 0xff) as u8;
+        out[2] = (pixel & 0xff) as u8;
+        out[3] = 255;
     }
 }
 
 fn convert_sample(s: i16) -> f32 {
-    (s as f32) / 32767_f32
+    (s as f32) / 32768.0
 }
 
 #[wasm_bindgen]
 impl Emulator {
     #[wasm_bindgen(constructor)]
-    pub fn new(bios: &[u8], rom: &[u8]) -> Result<Emulator, JsValue> {
-        let audio_ctx = web_sys::AudioContext::new()?;
+    pub fn new(bios: &[u8], rom: &[u8], sample_rate: u32) -> Result<Emulator, JsValue> {
+        if bios.len() != BIOS_SIZE_BYTES {
+            return Err(JsValue::from_str(&format!(
+                "invalid BIOS size: {} bytes (expected {} bytes)",
+                bios.len(),
+                BIOS_SIZE_BYTES
+            )));
+        }
+
+        let rate = if sample_rate == 0 {
+            DEFAULT_SAMPLE_RATE
+        } else {
+            sample_rate
+        };
+
         let (audio_device, audio_consumer) =
-            SimpleAudioInterface::create_channel(audio_ctx.sample_rate() as i32, None);
+            SimpleAudioInterface::create_channel(rate as i32, None);
 
         let gamepak = GamepakBuilder::new()
             .take_buffer(rom.to_vec().into_boxed_slice())
             .without_backup_to_file()
             .build()
-            .unwrap();
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
         let gba = GameBoyAdvance::new(bios.to_vec().into_boxed_slice(), gamepak, audio_device);
 
@@ -62,14 +72,48 @@ impl Emulator {
         self.gba.skip_bios();
     }
 
-    pub fn run_frame(&mut self, ctx: &CanvasRenderingContext2d) -> Result<(), JsValue> {
+    pub fn soft_reset(&mut self) {
+        self.gba.soft_reset();
+    }
+
+    pub fn get_game_title(&self) -> String {
+        self.gba
+            .get_game_title()
+            .trim_end_matches('\0')
+            .trim()
+            .to_string()
+    }
+
+    pub fn get_game_code(&self) -> String {
+        self.gba
+            .get_game_code()
+            .trim_end_matches('\0')
+            .trim()
+            .to_string()
+    }
+
+    pub fn step_frame(&mut self) {
         self.gba.frame();
+    }
+
+    pub fn render_frame(&mut self, ctx: &CanvasRenderingContext2d) -> Result<(), JsValue> {
         let mut frame = self.frame.take().unwrap();
         translate_frame_to_u8(self.gba.get_frame_buffer(), &mut frame);
-        let data =
-            web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&mut frame), 240, 160)?;
+        let result =
+            web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&frame), 240, 160)
+                .and_then(|data| ctx.put_image_data(&data, 0.0, 0.0));
         self.frame.replace(frame);
-        ctx.put_image_data(&data, 0.0, 0.0)
+        result
+    }
+
+    pub fn run_frame(&mut self, ctx: &CanvasRenderingContext2d) -> Result<(), JsValue> {
+        self.step_frame();
+        self.render_frame(ctx)
+    }
+
+    /// Sets all GBA buttons at once. Bit `k` = 1 means pressed (matches `gba_keypad::Keys`).
+    pub fn set_pressed_keys(&mut self, pressed_mask: u16) {
+        *self.gba.get_key_state_mut() = (!pressed_mask) & gba_keypad::KEYINPUT_ALL_RELEASED;
     }
 
     fn map_key(event_key: &str) -> Option<gba_keypad::Keys> {
@@ -80,10 +124,10 @@ impl Emulator {
             "ArrowDown" => Some(gba_keypad::Keys::Down),
             "ArrowLeft" => Some(gba_keypad::Keys::Left),
             "ArrowRight" => Some(gba_keypad::Keys::Right),
-            "z" => Some(gba_keypad::Keys::ButtonB),
-            "x" => Some(gba_keypad::Keys::ButtonA),
-            "a" => Some(gba_keypad::Keys::ButtonL),
-            "s" => Some(gba_keypad::Keys::ButtonR),
+            "z" | "Z" => Some(gba_keypad::Keys::ButtonB),
+            "x" | "X" => Some(gba_keypad::Keys::ButtonA),
+            "a" | "A" => Some(gba_keypad::Keys::ButtonL),
+            "s" | "S" => Some(gba_keypad::Keys::ButtonR),
             _ => None,
         }
     }
@@ -102,18 +146,60 @@ impl Emulator {
         }
     }
 
-    pub fn test_fps(&mut self) {
-        use rustboyadvance_utils::FpsCounter;
+    pub fn has_backup(&self) -> bool {
+        self.gba.has_backup()
+    }
 
-        let mut fps_counter = FpsCounter::default();
+    pub fn is_backup_dirty(&self) -> bool {
+        self.gba.is_backup_dirty()
+    }
 
-        self.gba.skip_bios();
-        for _ in 0..6000 {
-            self.gba.frame();
-            if let Some(fps) = fps_counter.tick() {
-                info!("FPS: {}", fps);
-            }
+    pub fn clear_backup_dirty(&mut self) {
+        self.gba.clear_backup_dirty();
+    }
+
+    pub fn export_backup(&self) -> Option<Uint8Array> {
+        self.gba
+            .export_backup()
+            .map(|bytes| Uint8Array::from(bytes.as_slice()))
+    }
+
+    pub fn import_backup(&mut self, data: &[u8]) -> Result<(), JsValue> {
+        self.gba
+            .import_backup(data)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn save_state(&self) -> Result<Uint8Array, JsValue> {
+        let bytes = self
+            .gba
+            .save_state()
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(Uint8Array::from(bytes.as_slice()))
+    }
+
+    pub fn restore_state(
+        &mut self,
+        state_data: &[u8],
+        backup_data: Option<Vec<u8>>,
+    ) -> Result<(), JsValue> {
+        let previous_backup = if backup_data.is_none() {
+            self.gba.export_backup()
+        } else {
+            None
+        };
+
+        self.gba
+            .restore_state(state_data)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+        if let Some(bytes) = backup_data.or(previous_backup) {
+            self.gba
+                .import_backup(&bytes)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
         }
+
+        Ok(())
     }
 
     pub fn collect_audio_samples(&mut self) -> Result<Float32Array, JsValue> {
@@ -123,5 +209,9 @@ impl Emulator {
         }
 
         Ok(Float32Array::from(samples.as_slice()))
+    }
+
+    pub fn discard_audio_samples(&mut self) {
+        while self.audio_consumer.try_pop().is_some() {}
     }
 }

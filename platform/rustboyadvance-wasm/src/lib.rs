@@ -1,5 +1,6 @@
 mod utils;
 
+use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
 
 #[macro_use]
@@ -11,18 +12,13 @@ use rustboyadvance_core::cartridge;
 
 pub mod emulator;
 
-// When the `wee_alloc` feature is enabled, use `wee_alloc` as the global
-// allocator.
-#[cfg(feature = "wee_alloc")]
-#[global_allocator]
-static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
-
 #[wasm_bindgen]
 pub fn init() {
     utils::set_panic_hook();
 
-    log::set_logger(&DEFAULT_LOGGER).unwrap();
-    log::set_max_level(log::LevelFilter::Info);
+    if log::set_logger(&DEFAULT_LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
 
     info!("Initialized wasm module");
 }
@@ -36,24 +32,35 @@ pub struct RomInfo {
 #[wasm_bindgen]
 impl RomInfo {
     pub fn get_game_code(&self) -> String {
-        self.game_code.to_string()
+        self.game_code.clone()
     }
 
     pub fn get_game_title(&self) -> String {
-        self.game_title.to_string()
+        self.game_title.clone()
     }
 }
 
 impl From<cartridge::header::CartridgeHeader> for RomInfo {
     fn from(header: cartridge::header::CartridgeHeader) -> RomInfo {
         RomInfo {
-            game_code: header.game_code,
-            game_title: header.game_title,
+            game_code: header.game_code.trim_end_matches('\0').trim().to_string(),
+            game_title: header.game_title.trim_end_matches('\0').trim().to_string(),
         }
     }
 }
 
 #[wasm_bindgen]
-pub fn parse_rom_header(rom_bin: &[u8]) -> RomInfo {
-    cartridge::header::parse(rom_bin).unwrap().into()
+pub fn parse_rom_header(rom_bin: &[u8]) -> Result<RomInfo, JsValue> {
+    let extracted = cartridge::loader::extract_rom_bytes(rom_bin)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let header = cartridge::header::parse(&extracted)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(header.into())
+}
+
+#[wasm_bindgen]
+pub fn extract_rom(rom_bin: &[u8]) -> Result<Uint8Array, JsValue> {
+    let extracted = cartridge::loader::extract_rom_bytes(rom_bin)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(Uint8Array::from(extracted.as_slice()))
 }

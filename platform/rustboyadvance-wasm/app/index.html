@@ -1,163 +1,356 @@
-<!-- Created with wasm-pack :) -->
 <!DOCTYPE html>
-<html>
-
+<html lang="en">
 <head>
-    <meta charset="utf-8">
-    <link rel="apple-touch-icon" sizes="57x57" href="assets/apple-touch-icon-57x57.png">
-    <link rel="apple-touch-icon" sizes="60x60" href="assets/apple-touch-icon-60x60.png">
-    <link rel="apple-touch-icon" sizes="72x72" href="assets/apple-touch-icon-72x72.png">
-    <link rel="apple-touch-icon" sizes="76x76" href="assets/apple-touch-icon-76x76.png">
-    <link rel="apple-touch-icon" sizes="114x114" href="assets/apple-touch-icon-114x114.png">
-    <link rel="apple-touch-icon" sizes="120x120" href="assets/apple-touch-icon-120x120.png">
-    <link rel="apple-touch-icon" sizes="144x144" href="assets/apple-touch-icon-144x144.png">
-    <link rel="apple-touch-icon" sizes="152x152" href="assets/apple-touch-icon-152x152.png">
-    <link rel="apple-touch-icon" sizes="167x167" href="assets/apple-touch-icon-167x167.png">
-    <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon-180x180.png">
-    <link rel="apple-touch-icon" sizes="1024x1024" href="assets/apple-touch-icon-1024x1024.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 320px) and (device-height: 480px) and (-webkit-device-pixel-ratio: 1)" href="assets/apple-touch-startup-image-320x460.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 320px) and (device-height: 480px) and (-webkit-device-pixel-ratio: 2)" href="assets/apple-touch-startup-image-640x920.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 320px) and (device-height: 568px) and (-webkit-device-pixel-ratio: 2)" href="assets/apple-touch-startup-image-640x1096.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2)" href="assets/apple-touch-startup-image-750x1294.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 414px) and (device-height: 736px) and (orientation: landscape) and (-webkit-device-pixel-ratio: 3)" href="assets/apple-touch-startup-image-1182x2208.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 414px) and (device-height: 736px) and (orientation: portrait) and (-webkit-device-pixel-ratio: 3)" href="assets/apple-touch-startup-image-1242x2148.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 768px) and (device-height: 1024px) and (orientation: landscape) and (-webkit-device-pixel-ratio: 1)" href="assets/apple-touch-startup-image-748x1024.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 768px) and (device-height: 1024px) and (orientation: landscape) and (-webkit-device-pixel-ratio: 2)" href="assets/apple-touch-startup-image-1496x2048.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 768px) and (device-height: 1024px) and (orientation: portrait) and (-webkit-device-pixel-ratio: 1)" href="assets/apple-touch-startup-image-768x1004.png">
-    <link rel="apple-touch-startup-image" media="(device-width: 768px) and (device-height: 1024px) and (orientation: portrait) and (-webkit-device-pixel-ratio: 2)" href="assets/apple-touch-startup-image-1536x2008.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="assets/favicon-16x16.png">
-    <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32x32.png">
-    <link rel="icon" type="image/png" sizes="228x228" href="assets/coast-228x228.png">
-    <link rel="manifest" href="assets/manifest.json">
-    <link rel="shortcut icon" href="assets/favicon.ico">
-    <link rel="yandex-tableau-widget" href="assets/yandex-browser-manifest.json">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <meta name="apple-mobile-web-app-title">
-    <meta name="application-name">
-    <meta name="mobile-web-app-capable" content="yes">
-    <meta name="msapplication-TileColor" content="#fff">
-    <meta name="msapplication-TileImage" content="assets/mstile-144x144.png">
-    <meta name="msapplication-config" content="assets/browserconfig.xml">
-    <meta name="theme-color" content="#fff">
-    <title>RustBoyAdvance</title>
-    <style>
-        body {
-            background-color: #2c2946;
-            font-family: Source Code, Roboto, Monospace;
-            margin: 0;
-            color: azure;
-        }
-        header {
-            padding: 1em;
-            padding-top: 6em;
-            background-color: #13121d;
-            background-image: url("icon.png");
-            background-repeat: no-repeat;
-            background-position: center;
-            background-size: 400px;
-            display: flex;
-            text-align: center;
-            align-items: center;
-            justify-content: center;
-            box-shadow: 0.1px 2px 4px rgba(0, 0, 0, 0.7);
-        }
-        header h1 {
-            color: azure;
-            padding: .1em;
-            font-size: medium;
-        }
-        #menu {
-            padding: .1em;
-        }
-        #menu ul {
-            list-style: none;
-        }
-        #menu li {
-            margin: 0.2em;
-        }
-        #playarea {
-            justify-content: center;
-            margin: auto;
-            display: flexbox;
-        }
-        #playarea.hover {
-            border: rgba(9, 250, 0, 0.671);
-            border-style: dashed;
-            border-width: 0.1em;
-        }
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+  />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="RustBoyAdvance" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#13121d" />
+  <meta name="description" content="Game Boy Advance emulator in WebAssembly for iOS Safari PWA and Bluetooth gamepads." />
 
-        #game-options {
-            display: block;
-        }
-        #game-options > * {
-            width: 100%;
-            margin: 0.2em;
-        }
-        #screen {
-            display: block;
-            max-width: 960px;
-            width: 80%;
-            margin-left: auto;
-            margin-right: auto;
-            background-color: black;
-            image-rendering: optimizeSpeed;
-            image-rendering: -moz-crisp-edges;
-            image-rendering: -webkit-crisp-edges;
-            image-rendering: pixelated;
-            image-rendering: crisp-edges;
-            box-shadow: 0.1px 2px 4px rgba(0, 0, 0, 0.7);
-            padding: 0.2em;
-        }
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon-180.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
-        #screen.hover {
-            border: rgba(9, 250, 0, 0.671);
-            border-style: dashed;
-            border-width: 0.1em;
-        }
-    </style>
+  <title>RustBoyAdvance</title>
 </head>
-
 <body>
-    <noscript>This page contains webassembly and javascript content, please enable javascript in your browser.</noscript>
-    <header>
-        <div id="logo">
-            <h1>RustBoyAdvance</h1>
-        </div>
-    </header>
-    <section id="menu">
-        <ul>
-            <li class="fileInput">
-                <label> BIOS </label>
-                <input type="file" id="bios-file-input" />
-            </li>
-            <li><button id="reloadBios" class="hidden">Reload Bios</button></li>
-            <li class="fileInput">
-                <label> ROM </label>
-                <input type="file" id="rom-file-input" />
-            </li>
-            <li><button id="startEmulator">Start</button></li>
-            <li><button id="fps-test">FPS Test</button></li>
-            <li>
-                <label>Skip Bios</label>
-                <input type="checkbox" id="skipBios">
-            </li>
-            <pre> You can also drag rom files directly into the screen </pre>
-        </ul>
-    </section>
-    <section id="playarea">
-        <pre> Built with WASM</pre>
-        <canvas id="screen" width="240px" , height="160px"></canvas>
-        <section id="game-options">
-            <span id="fps">FPS</span>
-            <label>
-                <label>Max FPS</label>
-                <input type="checkbox" id="maxFps">
-            </label>
-        </section>
-    </section>
-    <footer></footer>
-    <script src="./bootstrap.js"></script>
-</body>
+  <noscript>JavaScript and WebAssembly are required to run RustBoyAdvance.</noscript>
 
+  <div id="app" class="app-shell">
+    <!-- Toast Notification -->
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- LIBRARY & ONBOARDING VIEW -->
+    <main id="library-view" class="library-view">
+      <header class="app-header">
+        <div class="brand">
+          <img class="brand-icon" src="./icons/icon-192.png" alt="RustBoyAdvance" width="40" height="40" />
+          <div>
+            <h1>RustBoyAdvance</h1>
+            <p class="brand-sub">GBA WebAssembly Handheld</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="lib-gamepad-pill" class="status-pill status-pill--muted" title="Bluetooth Gamepad Status">
+            <span class="dot"></span>
+            <span class="pill-text">No Pad</span>
+          </span>
+          <button id="lib-settings-btn" class="icon-btn" type="button" aria-label="Settings">
+            Settings
+          </button>
+        </div>
+      </header>
+
+      <!-- iOS Safari Add to Home Screen Hint -->
+      <section id="ios-install-banner" class="banner banner--info" hidden>
+        <div class="banner-body">
+          <strong>Install as Home Screen App:</strong> Tap the Share button in Safari, then choose
+          <em>Add to Home Screen</em> for fullscreen offline play and better Bluetooth gamepad support.
+        </div>
+        <button id="dismiss-ios-banner" class="btn btn--ghost btn--sm" type="button">Dismiss</button>
+      </section>
+
+      <!-- BIOS Onboarding / Status Card -->
+      <section id="bios-card" class="card">
+        <div class="card-header">
+          <div>
+            <h2>1. GBA BIOS</h2>
+            <p id="bios-subtitle" class="muted">Required once. Stored privately on this device.</p>
+          </div>
+          <span id="bios-badge" class="badge badge--warn">Missing</span>
+        </div>
+
+        <div id="bios-missing-body" class="bios-onboarding">
+          <p class="help-text">
+            Select your 16 KB GBA BIOS file (for example <code>gba_bios.bin</code>). It stays in local
+            IndexedDB storage and is never uploaded anywhere.
+          </p>
+          <div class="row-actions">
+            <label class="btn btn--primary file-btn">
+              Select BIOS File
+              <input id="bios-file-input" type="file" hidden />
+            </label>
+          </div>
+        </div>
+
+        <div id="bios-ready-body" class="bios-ready" hidden>
+          <div class="bios-meta">
+            <span id="bios-name" class="mono"></span>
+            <span id="bios-hash-note" class="muted"></span>
+          </div>
+          <div class="row-actions">
+            <label class="btn btn--secondary btn--sm file-btn">
+              Replace BIOS
+              <input id="bios-replace-input" type="file" hidden />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- ROM Library Card -->
+      <section id="rom-library-card" class="card drop-target">
+        <div class="card-header">
+          <div>
+            <h2>2. Game Library</h2>
+            <p class="muted">Add <code>.gba</code> or <code>.zip</code> ROMs. Drag &amp; drop supported.</p>
+          </div>
+          <label class="btn btn--primary btn--sm file-btn">
+            + Add ROM
+            <!-- Omit restrictive accept=".gba" so iOS Files app does not gray out .gba files -->
+            <input id="rom-file-input" type="file" multiple hidden />
+          </label>
+        </div>
+
+        <div id="rom-empty-state" class="empty-state">
+          <p>No games in your library yet.</p>
+          <p class="muted">Tap <strong>+ Add ROM</strong> to import a <code>.gba</code> or <code>.zip</code> file from Files or iCloud Drive.</p>
+        </div>
+
+        <ul id="rom-list" class="rom-list" hidden></ul>
+
+        <div class="library-footer">
+          <p class="muted small">
+            Saves are stored automatically in IndexedDB. Export <code>.sav</code> backups regularly on iOS to protect against Safari storage cleanup.
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <!-- PLAYER / HANDHELD VIEW -->
+    <section id="player-view" class="player-view" hidden>
+      <!-- Top HUD Bar -->
+      <header class="player-hud">
+        <div class="hud-left">
+          <button id="btn-back-library" class="hud-btn" type="button" title="Library">Library</button>
+          <span id="hud-game-title" class="hud-title">Game</span>
+        </div>
+
+        <div class="hud-right">
+          <span id="hud-fps" class="hud-chip mono">-- FPS</span>
+          <span id="hud-gamepad-pill" class="status-pill status-pill--muted" title="Controller Status">
+            <span class="dot"></span>
+            <span class="pill-text">Pad</span>
+          </span>
+          <button id="btn-audio-unlock" class="hud-btn hud-btn--warn" type="button" hidden>
+            Tap Audio
+          </button>
+          <button id="btn-fast-forward" class="hud-btn" type="button" title="Fast Forward" aria-pressed="false">
+            1x
+          </button>
+          <button id="btn-pause" class="hud-btn" type="button" title="Pause" aria-pressed="false">
+            Pause
+          </button>
+          <button id="btn-player-settings" class="hud-btn hud-btn--accent" type="button" title="Menu &amp; Saves">
+            Menu
+          </button>
+        </div>
+      </header>
+
+      <!-- Handheld Play Stage (responsive portrait & landscape) -->
+      <div id="play-stage" class="play-stage">
+        <!-- GBA Screen -->
+        <div class="screen-stage">
+          <div class="screen-bezel">
+            <canvas id="gba-screen" width="240" height="160"></canvas>
+            <div id="pause-overlay" class="screen-overlay" hidden>
+              <div class="overlay-card">
+                <p id="pause-overlay-title">Paused</p>
+                <button id="btn-resume-overlay" class="btn btn--primary" type="button">Resume</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Virtual Touch Controls -->
+        <div id="touch-controls" class="touch-controls" aria-label="Game Boy Advance Controls">
+          <!-- Shoulder Row -->
+          <div class="controls-shoulders">
+            <button class="vbtn vbtn--shoulder vbtn--l" type="button" data-gba-key="L" aria-label="L Shoulder">L</button>
+            <button class="vbtn vbtn--shoulder vbtn--r" type="button" data-gba-key="R" aria-label="R Shoulder">R</button>
+          </div>
+
+          <!-- Primary Thumb Deck (D-Pad Left, A/B Right) -->
+          <div class="controls-main">
+            <div class="dpad-zone">
+              <div class="dpad" data-dpad role="group" aria-label="D-Pad">
+                <div class="dpad-arm dpad-up" data-dpad-dir="Up"></div>
+                <div class="dpad-arm dpad-down" data-dpad-dir="Down"></div>
+                <div class="dpad-arm dpad-left" data-dpad-dir="Left"></div>
+                <div class="dpad-arm dpad-right" data-dpad-dir="Right"></div>
+                <div class="dpad-center"></div>
+              </div>
+            </div>
+
+            <div class="ab-zone" data-ab-pad role="group" aria-label="A and B Buttons">
+              <button class="vbtn vbtn--face vbtn--b" type="button" data-gba-key="B" aria-label="B Button">B</button>
+              <button class="vbtn vbtn--face vbtn--a" type="button" data-gba-key="A" aria-label="A Button">A</button>
+            </div>
+          </div>
+
+          <!-- Start / Select Row -->
+          <div class="controls-meta">
+            <button class="vbtn vbtn--pill" type="button" data-gba-key="Select" aria-label="Select">SELECT</button>
+            <button class="vbtn vbtn--pill" type="button" data-gba-key="Start" aria-label="Start">START</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SETTINGS & SAVES MODAL SHEET -->
+    <div id="settings-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <header class="modal-header">
+          <h2 id="settings-title">Menu &amp; Settings</h2>
+          <button id="btn-close-settings" class="btn btn--ghost btn--sm" type="button">Done</button>
+        </header>
+
+        <div class="modal-body">
+          <!-- In-Game Actions & Save Management -->
+          <section id="settings-game-section" class="settings-section" hidden>
+            <h3>Current Game &amp; Saves</h3>
+            <p id="save-status-text" class="muted small">Auto-save ready.</p>
+
+            <div class="row-actions">
+              <button id="btn-export-sav" class="btn btn--secondary btn--sm" type="button">Export .sav</button>
+              <label class="btn btn--secondary btn--sm file-btn">
+                Import .sav
+                <input id="import-sav-input" type="file" hidden />
+              </label>
+              <button id="btn-soft-reset" class="btn btn--secondary btn--sm" type="button">Soft Reset</button>
+            </div>
+
+            <div class="savestate-grid">
+              <div class="savestate-row" data-slot="1">
+                <div>
+                  <strong>Slot 1</strong>
+                  <span class="muted small" data-slot-time="1">Empty</span>
+                </div>
+                <div class="row-actions">
+                  <button class="btn btn--secondary btn--sm" type="button" data-save-slot="1">Save</button>
+                  <button class="btn btn--primary btn--sm" type="button" data-load-slot="1" disabled>Load</button>
+                </div>
+              </div>
+              <div class="savestate-row" data-slot="2">
+                <div>
+                  <strong>Slot 2</strong>
+                  <span class="muted small" data-slot-time="2">Empty</span>
+                </div>
+                <div class="row-actions">
+                  <button class="btn btn--secondary btn--sm" type="button" data-save-slot="2">Save</button>
+                  <button class="btn btn--primary btn--sm" type="button" data-load-slot="2" disabled>Load</button>
+                </div>
+              </div>
+              <div class="savestate-row" data-slot="3">
+                <div>
+                  <strong>Slot 3</strong>
+                  <span class="muted small" data-slot-time="3">Empty</span>
+                </div>
+                <div class="row-actions">
+                  <button class="btn btn--secondary btn--sm" type="button" data-save-slot="3">Save</button>
+                  <button class="btn btn--primary btn--sm" type="button" data-load-slot="3" disabled>Load</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Controls & Audio Settings -->
+          <section class="settings-section">
+            <h3>Controls &amp; Audio</h3>
+
+            <label class="setting-row">
+              <span>On-Screen Touch Controls</span>
+              <select id="setting-touch-mode">
+                <option value="auto">Auto (Hide when Gamepad Connected)</option>
+                <option value="always">Always Show</option>
+                <option value="hidden">Always Hide</option>
+              </select>
+            </label>
+
+            <label class="setting-row">
+              <span>Skip GBA BIOS Intro</span>
+              <input id="setting-skip-bios" type="checkbox" />
+            </label>
+
+            <label class="setting-row">
+              <span>Fast-Forward Speed</span>
+              <select id="setting-ff-speed">
+                <option value="2">2x</option>
+                <option value="3">3x</option>
+                <option value="4">4x</option>
+              </select>
+            </label>
+
+            <label class="setting-row">
+              <span>Mute Audio</span>
+              <input id="setting-muted" type="checkbox" />
+            </label>
+
+            <label class="setting-row">
+              <span>Volume (<span id="setting-volume-label">100%</span>)</span>
+              <input id="setting-volume" type="range" min="0" max="100" step="5" value="100" />
+            </label>
+          </section>
+
+          <!-- Bluetooth Gamepad Mapping -->
+          <section class="settings-section">
+            <div class="section-title-row">
+              <h3>Bluetooth Gamepad</h3>
+              <button id="btn-rescan-gamepad" class="btn btn--ghost btn--sm" type="button">Re-scan</button>
+            </div>
+            <p id="settings-gamepad-status" class="muted small">
+              No controller detected. Pair via iOS Bluetooth settings and press any button.
+            </p>
+            <p class="tip-box small">
+              <strong>iOS DualSense / DualShock tip:</strong> The Create/Share button triggers iOS screenshot by default.
+              <strong>L2</strong> is pre-bound as an alternate <strong>Select</strong> button, or pick any button below.
+            </p>
+
+            <div class="row-actions preset-row">
+              <button id="btn-preset-gba" class="btn btn--secondary btn--sm" type="button">GBA Layout (East=A)</button>
+              <button id="btn-preset-xbox" class="btn btn--secondary btn--sm" type="button">Xbox/PS (South=A)</button>
+              <button id="btn-reset-gamepad" class="btn btn--ghost btn--sm" type="button">Reset</button>
+            </div>
+
+            <div class="select-quick-row">
+              <span class="small muted">Quick Select Alt:</span>
+              <button class="chip-btn" type="button" data-select-alt="6">L2</button>
+              <button class="chip-btn" type="button" data-select-alt="7">R2</button>
+              <button class="chip-btn" type="button" data-select-alt="2">West (X/Sq)</button>
+              <button class="chip-btn" type="button" data-select-alt="3">North (Y/Tri)</button>
+              <button class="chip-btn" type="button" data-select-alt="10">L3</button>
+            </div>
+
+            <label class="setting-row">
+              <span>Analog Stick Deadzone (<span id="setting-deadzone-label">0.30</span>)</span>
+              <input id="setting-deadzone" type="range" min="10" max="60" step="5" value="30" />
+            </label>
+
+            <div id="gamepad-mapping-list" class="mapping-list"></div>
+          </section>
+
+          <!-- Keyboard Reference -->
+          <section class="settings-section">
+            <h3>Keyboard Shortcuts</h3>
+            <p class="muted small">
+              Arrows / WASD: D-Pad &middot; X / K: A &middot; Z / J: B &middot; Q / [: L &middot; E / ]: R &middot;
+              Enter: Start &middot; Backspace / Shift: Select &middot; Space: Pause &middot; Tab: Fast-Forward
+            </p>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hidden file input used for importing .sav from Library rows -->
+    <input id="library-import-sav-input" type="file" hidden />
+  </div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
 </html>
