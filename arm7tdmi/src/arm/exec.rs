@@ -320,12 +320,6 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         };
         let effective_addr = (addr as i32).wrapping_add(offset as i32) as Addr;
 
-        // TODO - confirm this
-        let old_mode = self.cpsr.mode();
-        if !PRE_INDEX && WRITEBACK {
-            self.change_mode(old_mode, CpuMode::User);
-        }
-
         addr = if PRE_INDEX { effective_addr } else { addr };
 
         if LOAD {
@@ -359,10 +353,6 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
 
         if (!LOAD || base_reg != dest_reg) && (!PRE_INDEX || WRITEBACK) {
             self.set_reg(base_reg, effective_addr);
-        }
-
-        if !PRE_INDEX && WRITEBACK {
-            self.change_mode(self.cpsr.mode(), old_mode);
         }
 
         result
@@ -420,12 +410,6 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         let mut addr = self.get_reg(base_reg);
         if base_reg == REG_PC {
             addr = self.pc_arm() + 8; // prefetching
-        }
-
-        // TODO - confirm this
-        let old_mode = self.cpsr.mode();
-        if !PRE_INDEX && WRITEBACK {
-            self.change_mode(old_mode, CpuMode::User);
         }
 
         let effective_addr = (addr as i32).wrapping_add(offset as i32) as Addr;
