@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -5,6 +6,27 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 
 const configDir = dirname(fileURLToPath(import.meta.url));
+
+function resolveBuildMetadata(): { version: string; gitSha: string } {
+  let version = '0.0.0';
+  try {
+    const pkg = JSON.parse(readFileSync(join(configDir, 'package.json'), 'utf-8')) as {
+      version?: string;
+    };
+    if (pkg.version) version = pkg.version;
+  } catch {
+    // Fallback to default version
+  }
+  let gitSha = 'unknown';
+  try {
+    gitSha = execSync('git rev-parse --short HEAD', { cwd: configDir, encoding: 'utf-8' }).trim();
+  } catch {
+    // Fallback when built outside git checkout
+  }
+  return { version, gitSha };
+}
+
+const buildMeta = resolveBuildMetadata();
 
 function walkDir(dir: string): string[] {
   const results: string[] = [];
@@ -146,6 +168,10 @@ function pwaServiceWorkerPlugin(): Plugin {
 
 export default defineConfig({
   base: './',
+  define: {
+    __APP_VERSION__: JSON.stringify(buildMeta.version),
+    __GIT_SHA__: JSON.stringify(buildMeta.gitSha),
+  },
   server: {
     fs: {
       allow: [resolve(configDir, '..')],

@@ -252,6 +252,21 @@ export class GamepadManager {
     return { ...this.status };
   }
 
+  getConnectedPads(): GamepadLike[] {
+    const pads = this.getGamepadsFn();
+    const out: GamepadLike[] = [];
+    for (const pad of pads) {
+      if (pad && pad.connected) {
+        out.push(pad);
+      }
+    }
+    return out;
+  }
+
+  getConnectedGamepadIds(): string[] {
+    return this.getConnectedPads().map((p) => p.id || `Controller ${p.index + 1}`);
+  }
+
   onStatusChange(listener: (status: GamepadStatus) => void): () => void {
     this.statusListeners.add(listener);
     listener(this.getStatus());
