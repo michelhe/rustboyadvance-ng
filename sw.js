@@ -1,0 +1,106 @@
+// Auto-generated offline PWA Service Worker for RustBoyAdvance
+const CACHE_NAME = "rba-pwa-d1106189a7e5";
+const PRECACHE_URLS = [
+  "./",
+  "./assets/index-D9wQruTy.css",
+  "./assets/index-Duoc-G9B.js",
+  "./assets/rustboyadvance_wasm_bg-DCkLkGtl.wasm",
+  "./audio-worklet.js",
+  "./icons/apple-touch-icon-180.png",
+  "./icons/favicon-32.png",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
+  "./icons/icon-maskable-512.png",
+  "./index.html",
+  "./manifest.webmanifest"
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => {
+        const scopedUrls = PRECACHE_URLS.map((u) => new URL(u, self.registration.scope).href);
+        return cache.addAll(scopedUrls);
+      })
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key.startsWith('rba-pwa-') && key !== CACHE_NAME)
+            .map((key) => caches.delete(key)),
+        ),
+      )
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+  if (request.method !== 'GET') return;
+
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+
+  const scopeUrl = new URL(self.registration.scope);
+  if (!url.pathname.startsWith(scopeUrl.pathname)) return;
+
+  const isNavigation = request.mode === 'navigate';
+  const isImmutableAsset = url.pathname.includes('/assets/');
+
+  if (isNavigation) {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() =>
+          caches.match(request).then((cached) => {
+            if (cached) return cached;
+            return caches.match(new URL('./index.html', self.registration.scope).href);
+          }),
+        ),
+    );
+    return;
+  }
+
+  if (isImmutableAsset) {
+    event.respondWith(
+      caches.match(request).then(
+        (cached) =>
+          cached ||
+          fetch(request).then((response) => {
+            if (response.ok) {
+              const copy = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+            }
+            return response;
+          }),
+      ),
+    );
+    return;
+  }
+
+  event.respondWith(
+    fetch(request)
+      .then((response) => {
+        if (response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+        }
+        return response;
+      })
+      .catch(() => caches.match(request)),
+  );
+});
