@@ -27,6 +27,18 @@
     <!-- Toast Notification -->
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
+    <!-- Actionable PWA Update Ready Banner (shown when a new version activates during active gameplay) -->
+    <button
+      id="sw-update-banner"
+      class="update-banner"
+      type="button"
+      role="status"
+      aria-live="polite"
+      hidden
+    >
+      New version ready. Tap to reload.
+    </button>
+
     <!-- LIBRARY & ONBOARDING VIEW -->
     <main id="library-view" class="library-view">
       <header class="app-header">
@@ -404,6 +416,16 @@
             </p>
           </section>
         </div>
+
+        <footer class="modal-footer">
+          <div class="build-meta">
+            <span id="settings-build-stamp" class="mono small muted">Build v0.2.0</span>
+            <span id="settings-update-status" class="small muted" hidden></span>
+          </div>
+          <button id="btn-check-update" class="btn btn--ghost btn--sm" type="button">
+            Check for update
+          </button>
+        </footer>
       </div>
     </div>
 

@@ -107,6 +107,30 @@ body {
   border-color: rgba(52, 211, 153, 0.45);
 }
 
+.update-banner {
+  position: fixed;
+  left: 50%;
+  top: calc(var(--safe-top) + 52px);
+  transform: translateX(-50%);
+  z-index: 190;
+  max-width: min(92vw, 440px);
+  padding: 9px 16px;
+  border-radius: 999px;
+  background: rgba(124, 107, 240, 0.94);
+  border: 1px solid rgba(196, 181, 253, 0.6);
+  color: #fff;
+  font-size: 0.85rem;
+  font-weight: 600;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+  text-align: center;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.update-banner:active {
+  transform: translateX(-50%) scale(0.97);
+}
+
 /* Buttons & Pills */
 .btn {
   display: inline-flex;
@@ -1043,10 +1067,32 @@ body.fullscreen-scroll-lock {
 .modal-body {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 14px 16px calc(var(--safe-bottom) + 20px);
+  padding: 14px 16px 18px;
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+.modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px calc(var(--safe-bottom) + 10px);
+  border-top: 1px solid var(--border);
+  background: rgba(19, 18, 29, 0.55);
+  flex-shrink: 0;
+}
+
+.build-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.build-meta .mono {
+  font-size: 0.78rem;
 }
 
 .settings-section {
