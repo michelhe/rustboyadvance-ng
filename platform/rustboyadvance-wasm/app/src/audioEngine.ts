@@ -30,7 +30,9 @@ export class AudioEngine {
   private silentAudioEl: HTMLAudioElement | null = null;
   private silentUnlocked = false;
   private muted = false;
+  private rewindMuted = false;
   private volume = 1.0;
+  private fallbackSources = new Set<AudioBufferSourceNode>();
   private readonly listeners = new Set<AudioStateListener>();
 
   onStateChange(listener: AudioStateListener): () => void {
@@ -62,10 +64,37 @@ export class AudioEngine {
     return this.muted;
   }
 
+  isRewindMuted(): boolean {
+    return this.rewindMuted;
+  }
+
   setMuted(muted: boolean): void {
     this.muted = muted;
     this.applyGain();
     this.emitState();
+  }
+
+  /**
+   * Smoothly mutes and flushes audio during gameplay rewind without altering the user's
+   * persisted mute preference. Uses a short linear ramp on both entry and resume to
+   * prevent clicks, pops, or stale ring-buffer crackle.
+   */
+  setRewindMuted(rewindMuted: boolean): void {
+    if (this.rewindMuted === rewindMuted) {
+      if (rewindMuted) {
+        this.clearBuffer();
+      }
+      return;
+    }
+    this.rewindMuted = rewindMuted;
+    if (rewindMuted) {
+      this.rampGain(0, 0.008);
+      this.clearBuffer();
+    } else {
+      this.clearBuffer();
+      const target = this.muted ? 0 : this.volume;
+      this.rampGain(target, 0.012);
+    }
   }
 
   setVolume(volume: number): void {
@@ -79,8 +108,25 @@ export class AudioEngine {
 
   private applyGain(): void {
     if (!this.gainNode || !this.ctx) return;
-    const target = this.muted ? 0 : this.volume;
+    const target = this.muted || this.rewindMuted ? 0 : this.volume;
     this.gainNode.gain.setTargetAtTime(target, this.ctx.currentTime, 0.01);
+  }
+
+  private rampGain(target: number, durationSec: number): void {
+    if (!this.gainNode || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const param = this.gainNode.gain;
+    if (
+      typeof param.cancelScheduledValues === 'function' &&
+      typeof param.setValueAtTime === 'function' &&
+      typeof param.linearRampToValueAtTime === 'function'
+    ) {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(param.value, now);
+      param.linearRampToValueAtTime(target, now + durationSec);
+    } else {
+      param.setTargetAtTime(target, now, Math.max(0.004, durationSec / 2));
+    }
   }
 
   /**
@@ -100,7 +146,7 @@ export class AudioEngine {
       }
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
       this.gainNode = this.ctx.createGain();
-      this.gainNode.gain.value = this.muted ? 0 : this.volume;
+      this.gainNode.gain.value = this.muted || this.rewindMuted ? 0 : this.volume;
       this.gainNode.connect(this.ctx.destination);
       this.ctx.onstatechange = () => this.emitState();
     }
@@ -194,6 +240,7 @@ export class AudioEngine {
   }
 
   pushSamples(samples: Float32Array): void {
+    if (this.rewindMuted) return;
     if (samples.length < 2 || !this.ctx || !this.gainNode) return;
     if (this.ctx.state !== 'running') return;
 
@@ -224,6 +271,10 @@ export class AudioEngine {
     const source = this.ctx.createBufferSource();
     source.buffer = audioBuffer;
     source.connect(this.gainNode);
+    this.fallbackSources.add(source);
+    source.onended = () => {
+      this.fallbackSources.delete(source);
+    };
 
     const { startTime, nextPlaybackHead } = scheduleFallbackAudioBuffer(
       this.ctx.currentTime,
@@ -238,6 +289,15 @@ export class AudioEngine {
     if (this.workletNode) {
       this.workletNode.port.postMessage({ type: 'clear' });
     }
+    for (const src of this.fallbackSources) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore already-stopped source nodes
+      }
+    }
+    this.fallbackSources.clear();
     this.fallbackPlaybackHead = 0;
   }
 

@@ -463,15 +463,107 @@ body {
 
 .player-hud {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 5px;
   padding: calc(var(--safe-top) + 6px) calc(var(--safe-right) + 10px) 6px
     calc(var(--safe-left) + 10px);
   background: rgba(19, 18, 29, 0.92);
   border-bottom: 1px solid var(--border);
   z-index: 10;
   flex-shrink: 0;
+}
+
+.hud-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rewind-scrub-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 2px;
+}
+
+.hud-btn--rewind {
+  padding: 4px 9px;
+  font-size: 0.74rem;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #fde68a;
+  touch-action: none;
+}
+
+.hud-btn--rewind[aria-pressed='true'],
+.hud-btn--rewind.is-active {
+  background: rgba(245, 158, 11, 0.55);
+  border-color: #fbbf24;
+  color: #fff;
+}
+
+.hud-btn--rewind:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.rewind-bound {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rewind-scrubber {
+  flex: 1 1 auto;
+  min-width: 72px;
+  height: 22px;
+  margin: 0;
+  accent-color: #f59e0b;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.rewind-scrubber:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.rewind-time-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #fde68a;
+  min-width: 56px;
+  text-align: right;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rewind-status-pill {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(19, 18, 29, 0.86);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  color: #fef3c7;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  white-space: nowrap;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+
+.rewind-status-pill--clamped {
+  border-color: rgba(248, 113, 113, 0.75);
+  color: #fecaca;
 }
 
 .hud-left,
@@ -657,6 +749,24 @@ body {
   border-radius: 12px;
   font-size: 0.9rem;
   letter-spacing: 0.05em;
+}
+
+.vbtn--rewind {
+  min-width: 82px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  letter-spacing: 0.06em;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #fde68a;
+}
+
+.vbtn--rewind.is-active {
+  background: rgba(245, 158, 11, 0.52);
+  border-color: #fbbf24;
+  color: #fff;
 }
 
 .vbtn--pill {
@@ -974,6 +1084,17 @@ body.fullscreen-scroll-lock {
   .play-stage:not(.play-stage--controls-hidden) .controls-meta {
     justify-content: space-between;
     padding: 0 18px;
+  }
+
+  /* In landscape touch mode, tuck Rewind neatly under L in the left gutter so it never covers the 3:2 screen */
+  .play-stage:not(.play-stage--controls-hidden) .vbtn--rewind {
+    position: absolute;
+    top: 52px;
+    left: calc(var(--safe-left) + 12px);
+    min-width: 72px;
+    height: 30px;
+    padding: 0 8px;
+    font-size: 0.68rem;
   }
 }
 

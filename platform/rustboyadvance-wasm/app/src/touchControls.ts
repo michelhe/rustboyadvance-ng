@@ -24,10 +24,11 @@ export function dpadMaskFromOffset(dx: number, dy: number, radius: number): numb
 
 export interface TouchControlsCallbacks {
   onUserGesture?: () => void;
+  onRewindChange?: (held: boolean) => void;
   globalTarget?: EventTarget;
 }
 
-type PointerSource = 'dpad' | 'ab' | 'button';
+type PointerSource = 'dpad' | 'ab' | 'button' | 'rewind';
 
 interface TrackedPointer {
   source: PointerSource;
@@ -68,8 +69,10 @@ export class TouchControls {
   private readonly globalTarget: EventTarget;
   private readonly dpadEl: HTMLElement | null;
   private readonly abPad: HTMLElement | null;
+  private readonly rewindEl: HTMLElement | null;
   private readonly dpadArrows: Record<'Up' | 'Down' | 'Left' | 'Right', HTMLElement | null>;
   private readonly keyButtons = new Map<GbaKeyName, HTMLElement>();
+  private rewindHeld = false;
 
   // Unified pointerId -> ownership + current GBA key bitmask
   private readonly activePointers = new Map<number, TrackedPointer>();
@@ -85,6 +88,7 @@ export class TouchControls {
     this.globalTarget = callbacks.globalTarget ?? window;
     this.dpadEl = root.querySelector<HTMLElement>('[data-dpad]');
     this.abPad = root.querySelector<HTMLElement>('[data-ab-pad]');
+    this.rewindEl = root.querySelector<HTMLElement>('[data-rewind-hold]');
     this.dpadArrows = {
       Up: root.querySelector<HTMLElement>('[data-dpad-dir="Up"]'),
       Down: root.querySelector<HTMLElement>('[data-dpad-dir="Down"]'),
@@ -116,7 +120,11 @@ export class TouchControls {
     this.root.addEventListener(
       'touchstart',
       (e) => {
-        if ((e.target as HTMLElement | null)?.closest?.('[data-dpad], [data-gba-key], [data-ab-pad]')) {
+        if (
+          (e.target as HTMLElement | null)?.closest?.(
+            '[data-dpad], [data-gba-key], [data-ab-pad], [data-rewind-hold]',
+          )
+        ) {
           e.preventDefault();
         }
       },
@@ -154,6 +162,30 @@ export class TouchControls {
       });
 
       this.abPad.addEventListener('lostpointercapture', (e) => {
+        this.releasePointer(e.pointerId);
+      });
+    }
+
+    if (this.rewindEl) {
+      const rewindBtn = this.rewindEl;
+      rewindBtn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        this.callbacks.onUserGesture?.();
+        try {
+          rewindBtn.setPointerCapture?.(e.pointerId);
+        } catch {
+          // Ignore
+        }
+        this.activePointers.set(e.pointerId, {
+          source: 'rewind',
+          pointerType: e.pointerType || 'touch',
+          mask: 0,
+          buttonEl: rewindBtn,
+        });
+        this.syncVisuals();
+      });
+
+      rewindBtn.addEventListener('lostpointercapture', (e) => {
         this.releasePointer(e.pointerId);
       });
     }
@@ -252,7 +284,7 @@ export class TouchControls {
           this.activePointers.delete(id);
           changed = true;
         } else if (
-          tracked.source === 'button' &&
+          (tracked.source === 'button' || tracked.source === 'rewind') &&
           !activeTouches.some((t) => isTargetInside(tracked.buttonEl ?? null, t.target))
         ) {
           this.activePointers.delete(id);
@@ -339,6 +371,13 @@ export class TouchControls {
     this.clearAll();
   }
 
+  isRewindHeld(): boolean {
+    for (const tracked of this.activePointers.values()) {
+      if (tracked.source === 'rewind') return true;
+    }
+    return false;
+  }
+
   getMask(): number {
     let mask = 0;
     for (const tracked of this.activePointers.values()) {
@@ -359,6 +398,16 @@ export class TouchControls {
 
     for (const [key, el] of this.keyButtons.entries()) {
       el.classList.toggle('is-active', Boolean(mask & GBA_KEY_BIT[key]));
+    }
+
+    const nowRewindHeld = this.isRewindHeld();
+    if (this.rewindEl) {
+      this.rewindEl.classList.toggle('is-active', nowRewindHeld);
+      this.rewindEl.setAttribute('aria-pressed', String(nowRewindHeld));
+    }
+    if (nowRewindHeld !== this.rewindHeld) {
+      this.rewindHeld = nowRewindHeld;
+      this.callbacks.onRewindChange?.(nowRewindHeld);
     }
   }
 }

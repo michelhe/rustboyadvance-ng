@@ -127,32 +127,61 @@
     <section id="player-view" class="player-view" hidden>
       <!-- Top HUD Bar (becomes floating auto-hiding tap overlay in fullscreen) -->
       <header id="player-hud" class="player-hud">
-        <div class="hud-left">
-          <button id="btn-back-library" class="hud-btn" type="button" title="Library">Library</button>
-          <span id="hud-game-title" class="hud-title">Game</span>
+        <div class="hud-top-row">
+          <div class="hud-left">
+            <button id="btn-back-library" class="hud-btn" type="button" title="Library">Library</button>
+            <span id="hud-game-title" class="hud-title">Game</span>
+          </div>
+
+          <div class="hud-right">
+            <span id="hud-fps" class="hud-chip mono">-- FPS</span>
+            <span id="hud-gamepad-pill" class="status-pill status-pill--muted" title="Controller Status">
+              <span class="dot"></span>
+              <span class="pill-text">Pad</span>
+            </span>
+            <button id="btn-audio-unlock" class="hud-btn hud-btn--warn" type="button" hidden>
+              Tap Audio
+            </button>
+            <button id="btn-fullscreen" class="hud-btn hud-btn--accent" type="button" title="Fullscreen (Landscape + Gamepad)" aria-pressed="false" hidden>
+              Fullscreen
+            </button>
+            <button id="btn-fast-forward" class="hud-btn" type="button" title="Fast Forward" aria-pressed="false">
+              1x
+            </button>
+            <button id="btn-pause" class="hud-btn" type="button" title="Pause" aria-pressed="false">
+              Pause
+            </button>
+            <button id="btn-player-settings" class="hud-btn hud-btn--accent" type="button" title="Menu &amp; Saves">
+              Menu
+            </button>
+          </div>
         </div>
 
-        <div class="hud-right">
-          <span id="hud-fps" class="hud-chip mono">-- FPS</span>
-          <span id="hud-gamepad-pill" class="status-pill status-pill--muted" title="Controller Status">
-            <span class="dot"></span>
-            <span class="pill-text">Pad</span>
-          </span>
-          <button id="btn-audio-unlock" class="hud-btn hud-btn--warn" type="button" hidden>
-            Tap Audio
+        <!-- Compact Gameplay Rewind Scrub Bar (also available in fullscreen tap overlay) -->
+        <div id="rewind-scrub-bar" class="rewind-scrub-bar" aria-label="Rewind Timeline">
+          <button
+            id="btn-hud-rewind"
+            class="hud-btn hud-btn--rewind"
+            type="button"
+            title="Hold to Rewind (Key R / Gamepad R2)"
+            aria-pressed="false"
+            disabled
+          >
+            &#8634; Rew
           </button>
-          <button id="btn-fullscreen" class="hud-btn hud-btn--accent" type="button" title="Fullscreen (Landscape + Gamepad)" aria-pressed="false" hidden>
-            Fullscreen
-          </button>
-          <button id="btn-fast-forward" class="hud-btn" type="button" title="Fast Forward" aria-pressed="false">
-            1x
-          </button>
-          <button id="btn-pause" class="hud-btn" type="button" title="Pause" aria-pressed="false">
-            Pause
-          </button>
-          <button id="btn-player-settings" class="hud-btn hud-btn--accent" type="button" title="Menu &amp; Saves">
-            Menu
-          </button>
+          <span id="rewind-window-start" class="rewind-bound mono">-0.0s</span>
+          <input
+            id="rewind-scrubber"
+            class="rewind-scrubber"
+            type="range"
+            min="0"
+            max="0"
+            value="0"
+            step="1"
+            aria-label="Scrub Rewind Timeline"
+            disabled
+          />
+          <span id="rewind-time-label" class="rewind-time-label mono">Live</span>
         </div>
       </header>
 
@@ -167,6 +196,9 @@
         <div id="screen-stage" class="screen-stage">
           <div id="screen-bezel" class="screen-bezel">
             <canvas id="gba-screen" width="240" height="160"></canvas>
+            <div id="rewind-status-pill" class="rewind-status-pill mono" aria-live="polite" hidden>
+              &#8634; REW 2x &middot; -0.0s
+            </div>
             <div id="pause-overlay" class="screen-overlay" hidden>
               <div class="overlay-card">
                 <p id="pause-overlay-title">Paused</p>
@@ -195,6 +227,16 @@
           <!-- Shoulder Row -->
           <div class="controls-shoulders">
             <button class="vbtn vbtn--shoulder vbtn--l" type="button" data-gba-key="L" aria-label="L Shoulder">L</button>
+            <button
+              id="btn-touch-rewind"
+              class="vbtn vbtn--rewind"
+              type="button"
+              data-rewind-hold
+              aria-label="Hold to Rewind"
+              aria-pressed="false"
+            >
+              &#8634; REW
+            </button>
             <button class="vbtn vbtn--shoulder vbtn--r" type="button" data-gba-key="R" aria-label="R Shoulder">R</button>
           </div>
 
@@ -310,6 +352,20 @@
             </label>
 
             <label class="setting-row">
+              <span>Enable Gameplay Rewind</span>
+              <input id="setting-rewind-enabled" type="checkbox" checked />
+            </label>
+
+            <label class="setting-row">
+              <span>Rewind Speed</span>
+              <select id="setting-rewind-speed">
+                <option value="2">2x</option>
+                <option value="3">3x</option>
+                <option value="4">4x</option>
+              </select>
+            </label>
+
+            <label class="setting-row">
               <span>Mute Audio</span>
               <input id="setting-muted" type="checkbox" />
             </label>
@@ -400,7 +456,7 @@
             <h3>Keyboard Shortcuts</h3>
             <p class="muted small">
               Arrows / WASD: D-Pad &middot; X / K: A &middot; Z / J: B &middot; Q / [: L &middot; E / ]: R &middot;
-              Enter: Start &middot; Backspace / Shift: Select &middot; Space: Pause &middot; Tab: Fast-Forward
+              Enter: Start &middot; Backspace / Shift: Select &middot; R: Hold Rewind &middot; Space: Pause &middot; Tab: Fast-Forward
             </p>
           </section>
         </div>

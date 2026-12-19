@@ -1,5 +1,5 @@
 use bit::BitIndex;
-use js_sys::{Float32Array, Uint8Array};
+use js_sys::{Float32Array, Uint8Array, Uint16Array};
 use rustboyadvance_core::keypad as gba_keypad;
 use rustboyadvance_core::prelude::*;
 use rustboyadvance_utils::audio::SampleConsumer;
@@ -202,6 +202,33 @@ impl Emulator {
         Ok(())
     }
 
+    /// Restores an exact state snapshot (including cartridge backup RAM as of that snapshot)
+    /// and flushes any pending audio samples. Used by deterministic gameplay rewind so
+    /// in-game saves written during an abandoned future are rolled back consistently.
+    pub fn restore_snapshot(&mut self, state_data: &[u8]) -> Result<(), JsValue> {
+        self.gba
+            .restore_state(state_data)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.discard_audio_samples();
+        Ok(())
+    }
+
+    /// Sets `pressed_mask`, advances one frame, and discards generated audio samples.
+    pub fn step_frame_headless(&mut self, pressed_mask: u16) {
+        self.set_pressed_keys(pressed_mask);
+        self.gba.frame();
+        self.discard_audio_samples();
+    }
+
+    /// Replays a sequence of frame input masks without audio or canvas output.
+    pub fn step_frames_headless(&mut self, pressed_masks: &[u16]) {
+        for &mask in pressed_masks {
+            self.set_pressed_keys(mask);
+            self.gba.frame();
+            self.discard_audio_samples();
+        }
+    }
+
     pub fn collect_audio_samples(&mut self) -> Result<Float32Array, JsValue> {
         let mut samples = Vec::with_capacity(self.audio_consumer.occupied_len());
         while let Some(sample) = self.audio_consumer.try_pop() {
@@ -266,5 +293,18 @@ impl Emulator {
             rgb[base + 2] = (px & 0xff) as u8;
         }
         Uint8Array::from(rgb.as_slice())
+    }
+
+    /// Return current 240x160 framebuffer packed as RGB565 (76,800 bytes) for compact reverse frame caching.
+    pub fn get_framebuffer_rgb565(&self) -> Uint16Array {
+        let fb = self.gba.get_frame_buffer();
+        let mut rgb565 = vec![0u16; fb.len()];
+        for (out, &px) in rgb565.iter_mut().zip(fb.iter()) {
+            let r = ((px >> 19) & 0x1f) as u16;
+            let g = ((px >> 10) & 0x3f) as u16;
+            let b = ((px >> 3) & 0x1f) as u16;
+            *out = (r << 11) | (g << 5) | b;
+        }
+        Uint16Array::from(rgb565.as_slice())
     }
 }

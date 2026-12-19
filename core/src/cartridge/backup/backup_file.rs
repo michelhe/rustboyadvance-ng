@@ -21,7 +21,20 @@ pub struct BackupFile {
 
 impl Clone for BackupFile {
     fn clone(&self) -> Self {
-        BackupFile::new(self.size, self.path.clone())
+        let file = if self.file.is_some() {
+            self.path
+                .as_ref()
+                .and_then(|p| OpenOptions::new().read(true).write(true).open(p).ok())
+        } else {
+            None
+        };
+        BackupFile {
+            size: self.size,
+            path: self.path.clone(),
+            file,
+            buffer: self.buffer.clone(),
+            dirty: self.dirty,
+        }
     }
 }
 
@@ -30,9 +43,11 @@ impl Serialize for BackupFile {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("BackupFile", 2)?;
+        let mut state = serializer.serialize_struct("BackupFile", 4)?;
         state.serialize_field("size", &self.size)?;
         state.serialize_field("path", &self.path)?;
+        state.serialize_field("buffer", &self.buffer)?;
+        state.serialize_field("dirty", &self.dirty)?;
         state.end()
     }
 }
@@ -55,17 +70,39 @@ impl<'de> Deserialize<'de> for BackupFile {
             where
                 V: SeqAccess<'de>,
             {
-                let size = seq
+                let size: usize = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(0, &self))?;
                 let path: Option<PathBuf> = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                Ok(BackupFile::new(size, path))
+                let mut buffer: Vec<u8> = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                let dirty: bool = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
+
+                buffer.resize(size, 0xff);
+                if let Some(ref p) = path {
+                    let mut restored = BackupFile::new(size, Some(p.clone()));
+                    restored.buffer = buffer;
+                    restored.dirty = dirty;
+                    restored.flush();
+                    Ok(restored)
+                } else {
+                    Ok(BackupFile {
+                        size,
+                        path: None,
+                        file: None,
+                        buffer,
+                        dirty,
+                    })
+                }
             }
         }
 
-        const FIELDS: &[&str] = &["size", "path"];
+        const FIELDS: &[&str] = &["size", "path", "buffer", "dirty"];
         deserializer.deserialize_struct("BackupFile", FIELDS, BackupFileVisitor)
     }
 }

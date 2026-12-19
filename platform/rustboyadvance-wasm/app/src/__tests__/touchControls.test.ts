@@ -51,6 +51,10 @@ class FakeElement extends EventTarget {
     return this.children.some((c) => c.contains(node));
   }
 
+  setAttribute(_name: string, _value: string): void {
+    // No-op in fake element
+  }
+
   setPointerCapture(_pointerId: number): void {
     if (this.throwOnCapture) {
       throw new Error('Pointer capture unsupported');
@@ -134,15 +138,22 @@ function createHarness() {
   const btnL = new FakeElement();
   btnL.dataset.gbaKey = 'L';
 
+  const btnRewind = new FakeElement();
+
   root.registerSelector('[data-dpad]', dpad);
   root.registerSelector('[data-ab-pad]', abPad);
+  root.registerSelector('[data-rewind-hold]', btnRewind);
   root.registerSelector('[data-dpad-dir="Up"]', upArrow);
   root.registerSelector('[data-dpad-dir="Down"]', downArrow);
   root.registerSelector('[data-dpad-dir="Left"]', leftArrow);
   root.registerSelector('[data-dpad-dir="Right"]', rightArrow);
   root.registerKeyButtons([btnA, btnB, btnL]);
 
-  const controls = new TouchControls(root as unknown as HTMLElement, { globalTarget });
+  const rewindEvents: boolean[] = [];
+  const controls = new TouchControls(root as unknown as HTMLElement, {
+    globalTarget,
+    onRewindChange: (held) => rewindEvents.push(held),
+  });
 
   return {
     globalTarget,
@@ -152,6 +163,8 @@ function createHarness() {
     btnA,
     btnB,
     btnL,
+    btnRewind,
+    rewindEvents,
     arrows: { Up: upArrow, Down: downArrow, Left: leftArrow, Right: rightArrow },
     controls,
   };
@@ -300,6 +313,36 @@ describe('TouchControls stuck-arrow regression coverage', () => {
     expect(controls.getMask()).toBe(GBA_KEY_BIT.Left);
     controls.clearAll();
     expect(controls.getMask()).toBe(0);
+    controls.destroy();
+  });
+
+  it('tracks touch Rewind hold cleanly across slide-off pointerup, lostpointercapture, touchend orphan reconciliation, and clearAll', () => {
+    const { btnRewind, globalTarget, rewindEvents, controls } = createHarness();
+
+    btnRewind.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 40, pointerType: 'touch' }));
+    expect(controls.isRewindHeld()).toBe(true);
+    expect(controls.getMask()).toBe(0);
+    expect(btnRewind.classList.contains('is-active')).toBe(true);
+    expect(rewindEvents).toEqual([true]);
+
+    // Slide finger off button -> pointerup on window releases cleanly
+    globalTarget.dispatchEvent(makePointerEvent('pointerup', { pointerId: 40, pointerType: 'touch' }));
+    expect(controls.isRewindHeld()).toBe(false);
+    expect(btnRewind.classList.contains('is-active')).toBe(false);
+    expect(rewindEvents).toEqual([true, false]);
+
+    // iOS Safari dropped pointerup -> touchend with 0 touches releases cleanly
+    btnRewind.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 41, pointerType: 'touch' }));
+    expect(controls.isRewindHeld()).toBe(true);
+    globalTarget.dispatchEvent(makeTouchEvent('touchend', []));
+    expect(controls.isRewindHeld()).toBe(false);
+    expect(rewindEvents).toEqual([true, false, true, false]);
+
+    // clearAll (e.g. orientationchange / modal open) releases cleanly
+    btnRewind.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 42, pointerType: 'touch' }));
+    expect(controls.isRewindHeld()).toBe(true);
+    controls.clearAll();
+    expect(controls.isRewindHeld()).toBe(false);
     controls.destroy();
   });
 });

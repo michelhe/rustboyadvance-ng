@@ -30,6 +30,7 @@ const KEY_FALLBACK_MAP: Record<string, GbaKeyName> = {
 export interface KeyboardEventLike {
   code?: string;
   key?: string;
+  repeat?: boolean;
   metaKey?: boolean;
   ctrlKey?: boolean;
   altKey?: boolean;
@@ -41,7 +42,13 @@ export interface KeyboardControlsCallbacks {
   onUserGesture?: () => void;
   onTogglePause?: () => void;
   onToggleFastForward?: () => void;
+  onRewindChange?: (held: boolean) => void;
   onReleaseAll?: () => void;
+}
+
+function isRewindKeyEvent(e: KeyboardEventLike): boolean {
+  if (e.code) return e.code === 'KeyR';
+  return (e.key || '').toLowerCase() === 'r';
 }
 
 function isMetaKeyEvent(e: KeyboardEventLike): boolean {
@@ -77,6 +84,7 @@ function resolveKeyMapping(e: KeyboardEventLike): { id: string; gbaKey: GbaKeyNa
  */
 export class KeyboardControls {
   private readonly activeKeys = new Map<string, GbaKeyName>();
+  private rewindHeld = false;
   private readonly target: EventTarget;
   private readonly callbacks: KeyboardControlsCallbacks;
 
@@ -97,7 +105,7 @@ export class KeyboardControls {
   private handleKeyDown(e: KeyboardEventLike): void {
     // macOS/iPadOS Safari suppresses `keyup` for non-modifier keys held across Cmd (`Meta`).
     if (isMetaKeyEvent(e) || e.metaKey) {
-      if (this.activeKeys.size > 0) {
+      if (this.activeKeys.size > 0 || this.rewindHeld) {
         this.clearAll();
       }
       return;
@@ -105,19 +113,33 @@ export class KeyboardControls {
 
     if (!this.callbacks.isActive()) return;
 
-    // Never latch GBA inputs during OS/browser shortcuts (Ctrl/Alt/Meta + Arrow, etc.).
+    // Never latch GBA inputs during OS/browser shortcuts (Ctrl/Alt/Meta + Arrow, Cmd+R, etc.).
     if (e.ctrlKey || e.altKey) {
+      return;
+    }
+
+    if (isRewindKeyEvent(e)) {
+      e.preventDefault();
+      if (!this.rewindHeld && !e.repeat) {
+        this.rewindHeld = true;
+        this.callbacks.onUserGesture?.();
+        this.callbacks.onRewindChange?.(true);
+      }
       return;
     }
 
     if (e.code === 'Space' || (!e.code && e.key === ' ')) {
       e.preventDefault();
-      this.callbacks.onTogglePause?.();
+      if (!e.repeat) {
+        this.callbacks.onTogglePause?.();
+      }
       return;
     }
     if (e.code === 'Tab' || (!e.code && e.key === 'Tab')) {
       e.preventDefault();
-      this.callbacks.onToggleFastForward?.();
+      if (!e.repeat) {
+        this.callbacks.onToggleFastForward?.();
+      }
       return;
     }
 
@@ -131,8 +153,16 @@ export class KeyboardControls {
 
   private handleKeyUp(e: KeyboardEventLike): void {
     if (isMetaKeyEvent(e)) {
-      if (this.activeKeys.size > 0) {
+      if (this.activeKeys.size > 0 || this.rewindHeld) {
         this.clearAll();
+      }
+      return;
+    }
+
+    if (isRewindKeyEvent(e)) {
+      if (this.rewindHeld) {
+        this.rewindHeld = false;
+        this.callbacks.onRewindChange?.(false);
       }
       return;
     }
@@ -156,10 +186,19 @@ export class KeyboardControls {
 
   clearAll(): void {
     const hadKeys = this.activeKeys.size > 0;
+    const hadRewind = this.rewindHeld;
     this.activeKeys.clear();
+    this.rewindHeld = false;
+    if (hadRewind) {
+      this.callbacks.onRewindChange?.(false);
+    }
     if (hadKeys) {
       this.callbacks.onReleaseAll?.();
     }
+  }
+
+  isRewindHeld(): boolean {
+    return this.rewindHeld;
   }
 
   getMask(): number {
@@ -170,6 +209,6 @@ export class KeyboardControls {
   destroy(): void {
     this.target.removeEventListener('keydown', this.onKeyDownBound);
     this.target.removeEventListener('keyup', this.onKeyUpBound);
-    this.activeKeys.clear();
+    this.clearAll();
   }
 }

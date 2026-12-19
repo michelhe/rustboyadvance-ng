@@ -2,10 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createDefaultGamepadConfig,
   createXboxPlayStationPreset,
+  DEFAULT_GAMEPAD_REWIND_BUTTON,
   type GamepadLike,
   GamepadManager,
+  isGamepadRewindHeld,
   readGamepadKeyMask,
   remapGamepadButton,
+  remapGamepadRewindButton,
 } from '../gamepad';
 import { GBA_KEY_BIT } from '../gbaKeys';
 
@@ -131,5 +134,36 @@ describe('gamepad mapping & iOS quirks', () => {
     pads = [null];
     mgr.poll();
     expect(changes).toEqual([false, true, false]);
+  });
+
+  it('binds R2 (7) to Rewind without conflicting with GBA keys, remaps cleanly, and exits rewind on disconnect with zero stuck inputs', () => {
+    const config = createDefaultGamepadConfig();
+    expect(config.rewindButtons).toEqual([DEFAULT_GAMEPAD_REWIND_BUTTON]);
+
+    // Holding R2 (7) activates rewind without pressing any GBA key
+    const padRew = makePad({ pressedButtons: [7] });
+    expect(isGamepadRewindHeld([padRew], config)).toBe(true);
+    expect(readGamepadKeyMask([padRew], config).mask).toBe(0);
+
+    // Remapping Rewind to L2 (6) removes 6 from Select so holding Rewind never presses Select
+    const remappedRew = remapGamepadRewindButton(config, 6);
+    expect(remappedRew.rewindButtons).toEqual([6]);
+    expect(remappedRew.bindings.Select).toEqual([8]);
+    expect(readGamepadKeyMask([makePad({ pressedButtons: [6] })], remappedRew).mask).toBe(0);
+    expect(isGamepadRewindHeld([makePad({ pressedButtons: [6] })], remappedRew)).toBe(true);
+
+    // Remapping a GBA key to button 6 removes it from rewindButtons
+    const remappedBack = remapGamepadButton(remappedRew, 'Select', 6);
+    expect(remappedBack.rewindButtons).toEqual([]);
+
+    // Disconnecting gamepad mid-rewind clears both rewind state and GBA key mask immediately
+    let pads: Array<GamepadLike | null> = [makePad({ pressedButtons: [7, 14] })];
+    const mgr = new GamepadManager(config, () => pads);
+    expect(mgr.poll()).toBe(GBA_KEY_BIT.Left);
+    expect(mgr.isRewindHeld()).toBe(true);
+
+    pads = [null];
+    expect(mgr.poll()).toBe(0);
+    expect(mgr.isRewindHeld()).toBe(false);
   });
 });
