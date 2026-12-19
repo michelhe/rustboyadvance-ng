@@ -62,6 +62,7 @@ import {
   type TouchControlsMode,
   triggerBinaryDownload,
 } from './storage';
+import { formatBuildStamp, ServiceWorkerUpdater } from './swUpdater';
 import { TouchControls } from './touchControls';
 import { CanvasVideoRecorder } from './videoRecorder';
 
@@ -126,6 +127,8 @@ class RustBoyAdvanceApp {
   private fullscreen: FullscreenController;
   private gamepadCombo = new GamepadFullscreenComboDetector();
   private videoRecorder: CanvasVideoRecorder;
+  private swUpdater: ServiceWorkerUpdater | null = null;
+  private checkingUpdate = false;
 
   private wasmReady = false;
   private emulator: Emulator | null = null;
@@ -220,6 +223,7 @@ class RustBoyAdvanceApp {
 
   async start(): Promise<void> {
     this.bindUiEvents();
+    byId('settings-build-stamp').textContent = formatBuildStamp(APP_VERSION, APP_GIT_SHA);
     this.registerServiceWorker();
     this.setupIosInstallBanner();
 
@@ -252,13 +256,83 @@ class RustBoyAdvanceApp {
 
   private registerServiceWorker(): void {
     if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
-    window.addEventListener('load', () => {
-      navigator.serviceWorker
-        .register('./sw.js', { scope: './' })
-        .catch(() => {
-          // Ignore SW registration failure on unsupported/private contexts.
-        });
+    this.swUpdater = new ServiceWorkerUpdater({
+      serviceWorker: navigator.serviceWorker,
+      doc: document,
+      win: window,
+      isPlaying: () => this.emulator !== null && !this.paused,
+      onReload: () => {
+        this.flushDirtyBackupSync();
+        window.location.reload();
+      },
+      onUpdateReady: () => {
+        this.showUpdateReadyUi();
+      },
     });
+    this.swUpdater.start();
+  }
+
+  private showUpdateReadyUi(): void {
+    byId('sw-update-banner').hidden = false;
+    const statusEl = byId('settings-update-status');
+    statusEl.textContent = 'New version ready.';
+    statusEl.hidden = false;
+    const checkBtn = byId<HTMLButtonElement>('btn-check-update');
+    checkBtn.disabled = false;
+    checkBtn.textContent = 'Reload to update';
+    checkBtn.className = 'btn btn--primary btn--sm';
+  }
+
+  private reloadForUpdate(): void {
+    this.flushDirtyBackupSync();
+    if (this.swUpdater) {
+      this.swUpdater.applyPendingUpdate();
+    } else {
+      window.location.reload();
+    }
+  }
+
+  private async checkForAppUpdate(): Promise<void> {
+    if (this.swUpdater?.isUpdateReady()) {
+      this.reloadForUpdate();
+      return;
+    }
+    const statusEl = byId('settings-update-status');
+    const checkBtn = byId<HTMLButtonElement>('btn-check-update');
+    if (!this.swUpdater) {
+      statusEl.textContent = 'Updates unavailable in this mode.';
+      statusEl.hidden = false;
+      return;
+    }
+    if (this.checkingUpdate) return;
+    this.checkingUpdate = true;
+    checkBtn.disabled = true;
+    checkBtn.textContent = 'Checking...';
+    statusEl.textContent = 'Checking for updates...';
+    statusEl.hidden = false;
+
+    try {
+      const result = await this.swUpdater.checkForUpdate({ force: true });
+      if (this.swUpdater.isUpdateReady() || result === 'update-ready') {
+        this.showUpdateReadyUi();
+        return;
+      }
+      if (result === 'update-found') {
+        statusEl.textContent = 'Update found. Installing...';
+      } else if (result === 'up-to-date') {
+        statusEl.textContent = 'Up to date.';
+      } else if (result === 'unsupported') {
+        statusEl.textContent = 'Updates unavailable in this mode.';
+      } else {
+        statusEl.textContent = 'Offline or update check failed.';
+      }
+    } finally {
+      this.checkingUpdate = false;
+      if (!this.swUpdater?.isUpdateReady()) {
+        checkBtn.disabled = false;
+        checkBtn.textContent = 'Check for update';
+      }
+    }
   }
 
   private setupIosInstallBanner(): void {
@@ -1391,6 +1465,14 @@ class RustBoyAdvanceApp {
 
     byId('btn-audio-unlock').addEventListener('click', () => {
       void this.audio.unlockFromUserGesture();
+    });
+
+    byId('sw-update-banner').addEventListener('click', () => {
+      this.reloadForUpdate();
+    });
+
+    byId('btn-check-update').addEventListener('click', () => {
+      void this.checkForAppUpdate();
     });
 
     // BIOS inputs
