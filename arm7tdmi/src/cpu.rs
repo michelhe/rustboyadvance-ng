@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "debugger")]
 use ansi_term::Colour;
 
-use rustboyadvance_utils::{Shared, WeakPointer};
+use rustboyadvance_utils::Shared;
 
 pub use super::exception::Exception;
 use super::reg_string;
 
 use super::{Addr, CpuMode, CpuState, arm::ArmCond, psr::RegPSR};
 
-use super::memory::{MemoryAccess, MemoryInterface};
+use super::memory::{CpuBusState, MemoryAccess, MemoryInterface};
 use MemoryAccess::*;
 
 use cfg_if::cfg_if;
@@ -135,8 +135,14 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         }
     }
 
-    pub fn weak_ptr(&mut self) -> WeakPointer<Arm7tdmiCore<I>> {
-        WeakPointer::new(self as *mut Arm7tdmiCore<I>)
+    #[inline(always)]
+    pub fn bus_state(&self) -> CpuBusState {
+        CpuBusState {
+            pc: self.pc,
+            thumb: self.cpsr.state() == CpuState::THUMB,
+            decoded: self.pipeline[0],
+            prefetched: self.pipeline[1],
+        }
     }
 
     pub fn from_saved_state(bus: Shared<I>, state: SavedCpuState) -> Arm7tdmiCore<I> {
