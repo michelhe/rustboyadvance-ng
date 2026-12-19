@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 const NUM_EVENTS: usize = 32;
 
 #[repr(u32)]
-#[derive(Serialize, Deserialize, Debug, PartialOrd, PartialEq, Eq, Copy, Clone)]
+#[derive(Serialize, Deserialize, Debug, Ord, PartialOrd, PartialEq, Eq, Copy, Clone)]
 pub enum GpuEvent {
     HDraw,
     HBlank,
@@ -17,7 +17,7 @@ pub enum GpuEvent {
 }
 
 #[repr(u32)]
-#[derive(Serialize, Deserialize, Debug, PartialOrd, PartialEq, Eq, Copy, Clone)]
+#[derive(Serialize, Deserialize, Debug, Ord, PartialOrd, PartialEq, Eq, Copy, Clone)]
 pub enum ApuEvent {
     Psg1Generate,
     Psg2Generate,
@@ -27,7 +27,7 @@ pub enum ApuEvent {
 }
 
 #[repr(u32)]
-#[derive(Serialize, Deserialize, Debug, PartialOrd, PartialEq, Eq, Copy, Clone)]
+#[derive(Serialize, Deserialize, Debug, Ord, PartialOrd, PartialEq, Eq, Copy, Clone)]
 pub enum EventType {
     RunLimitReached,
     Gpu(GpuEvent),
@@ -36,7 +36,7 @@ pub enum EventType {
     TimerOverflow(usize),
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     typ: EventType,
     /// Timestamp in cycles
@@ -58,40 +58,19 @@ impl Event {
 pub type FutureEvent = (EventType, usize);
 
 impl Ord for Event {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.time.cmp(&other.time).reverse()
+        other
+            .time
+            .cmp(&self.time)
+            .then_with(|| other.typ.cmp(&self.typ))
     }
 }
 
-/// Implement custom reverse ordering
-#[allow(clippy::non_canonical_partial_ord_impl)]
 impl PartialOrd for Event {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        other.time.partial_cmp(&self.time)
-    }
-
-    #[inline]
-    fn lt(&self, other: &Self) -> bool {
-        other.time < self.time
-    }
-    #[inline]
-    fn le(&self, other: &Self) -> bool {
-        other.time <= self.time
-    }
-    #[inline]
-    fn gt(&self, other: &Self) -> bool {
-        other.time > self.time
-    }
-    #[inline]
-    fn ge(&self, other: &Self) -> bool {
-        other.time >= self.time
-    }
-}
-
-impl PartialEq for Event {
-    fn eq(&self, other: &Self) -> bool {
-        self.time == other.time
+        Some(self.cmp(other))
     }
 }
 

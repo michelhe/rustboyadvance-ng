@@ -47,6 +47,8 @@ struct SaveState {
     iwram: Box<[u8]>,
     interrupt_flags: u16,
     cpu_state: arm7tdmi::SavedCpuState,
+    overshoot: u64,
+    bios_last_opcode: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -136,7 +138,7 @@ impl GameBoyAdvance {
         cartridge.set_rom_bytes(rom);
         io_devs.connect_irq(interrupts.clone());
         io_devs.connect_scheduler(scheduler.clone());
-        let sysbus = Shared::new(SysBus::new_with_memories(
+        let mut sysbus = Shared::new(SysBus::new_with_memories(
             scheduler.clone(),
             io_devs.clone(),
             cartridge,
@@ -144,6 +146,7 @@ impl GameBoyAdvance {
             decoded.ewram,
             decoded.iwram,
         ));
+        sysbus.bios.set_last_opcode(decoded.bios_last_opcode);
         let arm7tdmi = Box::new(Arm7tdmiCore::from_saved_state(
             sysbus.clone(),
             decoded.cpu_state,
@@ -156,7 +159,7 @@ impl GameBoyAdvance {
             interrupt_flags: interrupts,
             audio_interface,
             scheduler,
-            overshoot: 0,
+            overshoot: decoded.overshoot as usize,
             debugger: None,
         })
     }
@@ -170,6 +173,8 @@ impl GameBoyAdvance {
             ewram: Box::from(self.sysbus.get_ewram()),
             interrupt_flags: self.interrupt_flags.get().value(),
             scheduler: self.scheduler.clone_inner(),
+            overshoot: self.overshoot as u64,
+            bios_last_opcode: self.sysbus.bios.last_opcode(),
         };
 
         bincode::serde::encode_to_vec(&s, CONFIG)
@@ -187,13 +192,14 @@ impl GameBoyAdvance {
         self.cpu.set_memory_interface(self.sysbus.clone());
         self.sysbus.set_iwram(decoded.iwram);
         self.sysbus.set_ewram(decoded.ewram);
-        // Redistribute shared pointers
+        self.sysbus.bios.set_last_opcode(decoded.bios_last_opcode);
+        // Redistribute shared pointers (attach new io_devs before connecting scheduler)
         self.io_devs.connect_irq(self.interrupt_flags.clone());
-        self.sysbus.connect_scheduler(self.scheduler.clone());
         self.sysbus.set_io_devices(self.io_devs.clone());
+        self.sysbus.connect_scheduler(self.scheduler.clone());
         self.sysbus.on_waitcnt_written(self.io_devs.waitcnt);
         self.sysbus.cartridge.update_from(decoded.cartridge);
-        self.overshoot = 0;
+        self.overshoot = decoded.overshoot as usize;
 
         Ok(())
     }
@@ -436,6 +442,26 @@ impl GameBoyAdvance {
 
     pub fn get_frame_buffer(&self) -> &[u32] {
         self.sysbus.io.gpu.get_frame_buffer()
+    }
+
+    pub fn get_iwram(&self) -> &[u8] {
+        self.sysbus.get_iwram()
+    }
+
+    pub fn get_ewram(&self) -> &[u8] {
+        self.sysbus.get_ewram()
+    }
+
+    pub fn get_vram(&self) -> &[u8] {
+        &self.io_devs.gpu.vram
+    }
+
+    pub fn get_oam(&self) -> &[u8] {
+        &self.io_devs.gpu.oam
+    }
+
+    pub fn get_palette_ram(&self) -> &[u8] {
+        &self.io_devs.gpu.palette_ram
     }
 
     /// Reset the emulator

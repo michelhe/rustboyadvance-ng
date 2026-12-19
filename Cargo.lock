@@ -1237,6 +1237,8 @@ dependencies = [
  "crc32fast",
  "flate2",
  "rustboyadvance-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2444,6 +2446,7 @@ dependencies = [
  "rustboyadvance-utils",
  "rustyline",
  "serde",
+ "serde_json",
  "sha2",
  "smart-default",
  "time",

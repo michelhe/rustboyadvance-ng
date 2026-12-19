@@ -70,6 +70,7 @@ export interface AppSettings {
   volume: number;
   muted: boolean;
   gamepad: GamepadConfig;
+  replayBufferCapMb: number;
 }
 
 export function createDefaultSettings(): AppSettings {
@@ -80,12 +81,18 @@ export function createDefaultSettings(): AppSettings {
     volume: 1.0,
     muted: false,
     gamepad: createDefaultGamepadConfig(),
+    replayBufferCapMb: 32,
   };
 }
 
 export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSettings {
   const defaults = createDefaultSettings();
   if (!raw) return defaults;
+  const rawBudget = raw.replayBufferCapMb;
+  const replayBufferCapMb =
+    typeof rawBudget === 'number' && Number.isFinite(rawBudget)
+      ? Math.max(8, Math.min(64, Math.round(rawBudget)))
+      : defaults.replayBufferCapMb;
   return {
     skipBios: typeof raw.skipBios === 'boolean' ? raw.skipBios : defaults.skipBios,
     touchControlsMode:
@@ -106,6 +113,7 @@ export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSetting
         : defaults.volume,
     muted: typeof raw.muted === 'boolean' ? raw.muted : defaults.muted,
     gamepad: normalizeGamepadConfig(raw.gamepad),
+    replayBufferCapMb,
   };
 }
 
@@ -593,10 +601,14 @@ export class MemoryStorage implements StorageBackend {
   }
 }
 
-export function triggerBinaryDownload(bytes: Uint8Array, fileName: string): void {
+export function triggerBinaryDownload(
+  bytes: Uint8Array,
+  fileName: string,
+  mimeType = 'application/octet-stream',
+): void {
   const copy = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(copy).set(bytes);
-  const blob = new Blob([copy], { type: 'application/octet-stream' });
+  const blob = new Blob([copy], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

@@ -214,4 +214,57 @@ impl Emulator {
     pub fn discard_audio_samples(&mut self) {
         while self.audio_consumer.try_pop().is_some() {}
     }
+
+    pub fn dump_cpu_registers_json(&self) -> String {
+        self.gba.dump_cpu_registers_json()
+    }
+
+    pub fn dump_ppu_registers_json(&self) -> String {
+        self.gba.dump_ppu_registers_json()
+    }
+
+    pub fn dump_apu_registers_json(&self) -> String {
+        self.gba.dump_apu_registers_json()
+    }
+
+    pub fn dump_state_text(&self) -> String {
+        self.gba.format_state_dump()
+    }
+
+    pub fn dump_iwram(&self) -> Uint8Array {
+        Uint8Array::from(self.gba.get_iwram())
+    }
+
+    pub fn dump_ewram(&self) -> Uint8Array {
+        Uint8Array::from(self.gba.get_ewram())
+    }
+
+    pub fn dump_vram(&self) -> Uint8Array {
+        Uint8Array::from(self.gba.get_vram())
+    }
+
+    pub fn dump_oam(&self) -> Uint8Array {
+        Uint8Array::from(self.gba.get_oam())
+    }
+
+    pub fn dump_palette_ram(&self) -> Uint8Array {
+        Uint8Array::from(self.gba.get_palette_ram())
+    }
+
+    pub fn framebuffer_sha256(&self) -> String {
+        self.gba.framebuffer_sha256_hex()
+    }
+
+    /// Return current 240x160 framebuffer packed as RGB24 (115,200 bytes) for fast screenshot capture.
+    pub fn get_framebuffer_rgb24(&self) -> Uint8Array {
+        let fb = self.gba.get_frame_buffer();
+        let mut rgb = vec![0u8; fb.len() * 3];
+        for (i, &px) in fb.iter().enumerate() {
+            let base = i * 3;
+            rgb[base] = ((px >> 16) & 0xff) as u8;
+            rgb[base + 1] = ((px >> 8) & 0xff) as u8;
+            rgb[base + 2] = (px & 0xff) as u8;
+        }
+        Uint8Array::from(rgb.as_slice())
+    }
 }
