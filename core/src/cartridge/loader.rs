@@ -40,12 +40,30 @@ pub(super) fn try_load_elf(elf_bytes: &[u8]) -> LoadRomResult {
     })
 }
 
+fn is_zip_archive(data: &[u8]) -> bool {
+    data.len() >= 4
+        && (data.starts_with(b"PK\x03\x04")
+            || data.starts_with(b"PK\x05\x06")
+            || data.starts_with(b"PK\x07\x08"))
+}
+
 fn try_load_zip(data: &[u8]) -> LoadRomResult {
     let reader = Cursor::new(data);
     let mut archive = ZipArchive::new(reader)?;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        if file.name().ends_with(".gba") {
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name();
+        if name.starts_with("__MACOSX/") {
+            continue;
+        }
+        let base_name = name.rsplit('/').next().unwrap_or(name);
+        if base_name.starts_with("._") {
+            continue;
+        }
+        if base_name.to_ascii_lowercase().ends_with(".gba") {
             let mut buf = Vec::new();
             file.read_to_end(&mut buf)?;
             return Ok(LoadRom::Raw(buf));
@@ -74,10 +92,10 @@ pub fn load_from_file(path: &Path) -> LoadRomResult {
     }
 }
 
-pub(super) fn load_from_bytes(bytes: Vec<u8>) -> LoadRomResult {
+pub fn load_from_bytes(bytes: Vec<u8>) -> LoadRomResult {
     // first try as zip
-    if let Ok(result) = try_load_zip(&bytes) {
-        return Ok(result);
+    if is_zip_archive(&bytes) {
+        return try_load_zip(&bytes);
     }
 
     // else, try as elf
@@ -90,4 +108,12 @@ pub(super) fn load_from_bytes(bytes: Vec<u8>) -> LoadRomResult {
 
     // if everything else failed, load the rom as raw binary
     Ok(LoadRom::Raw(bytes))
+}
+
+pub fn extract_rom_bytes(bytes: &[u8]) -> GBAResult<Vec<u8>> {
+    match load_from_bytes(bytes.to_vec())? {
+        #[cfg(feature = "elf_support")]
+        LoadRom::Elf { data, .. } => Ok(data),
+        LoadRom::Raw(data) => Ok(data),
+    }
 }

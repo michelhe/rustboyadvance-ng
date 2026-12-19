@@ -196,4 +196,20 @@ impl Flash {
             }
         }
     }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.memory.bytes()
+    }
+
+    pub fn load_bytes(&mut self, data: &[u8]) {
+        self.memory.load_bytes(data);
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.memory.is_dirty()
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.memory.clear_dirty();
+    }
 }
