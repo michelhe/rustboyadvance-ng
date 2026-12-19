@@ -33,6 +33,56 @@ pub enum BackupMedia {
     Undetected,
 }
 
+impl BackupMedia {
+    pub fn is_present(&self) -> bool {
+        !matches!(self, BackupMedia::Undetected)
+    }
+
+    pub fn export_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            BackupMedia::Sram(memory) => Some(memory.bytes().to_vec()),
+            BackupMedia::Flash(flash) => Some(flash.bytes().to_vec()),
+            BackupMedia::Eeprom(eeprom) => Some(eeprom.bytes()),
+            BackupMedia::Undetected => None,
+        }
+    }
+
+    pub fn import_bytes(&mut self, data: &[u8]) -> crate::GBAResult<()> {
+        match self {
+            BackupMedia::Sram(memory) => {
+                memory.load_bytes(data);
+                Ok(())
+            }
+            BackupMedia::Flash(flash) => {
+                flash.load_bytes(data);
+                Ok(())
+            }
+            BackupMedia::Eeprom(eeprom) => eeprom.load_bytes(data),
+            BackupMedia::Undetected => Err(crate::GBAError::CartridgeLoadError(
+                "cartridge has no backup media".to_string(),
+            )),
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        match self {
+            BackupMedia::Sram(memory) => memory.is_dirty(),
+            BackupMedia::Flash(flash) => flash.is_dirty(),
+            BackupMedia::Eeprom(eeprom) => eeprom.is_dirty(),
+            BackupMedia::Undetected => false,
+        }
+    }
+
+    pub fn clear_dirty(&mut self) {
+        match self {
+            BackupMedia::Sram(memory) => memory.clear_dirty(),
+            BackupMedia::Flash(flash) => flash.clear_dirty(),
+            BackupMedia::Eeprom(eeprom) => eeprom.clear_dirty(),
+            BackupMedia::Undetected => {}
+        }
+    }
+}
+
 pub type SymbolTable = HashMap<String, u32>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -81,6 +131,26 @@ impl Cartridge {
         self.gpio = other.gpio;
         self.symbols = other.symbols;
         self.backup = other.backup;
+    }
+
+    pub fn has_backup(&self) -> bool {
+        self.backup.is_present()
+    }
+
+    pub fn export_backup(&self) -> Option<Vec<u8>> {
+        self.backup.export_bytes()
+    }
+
+    pub fn import_backup(&mut self, data: &[u8]) -> crate::GBAResult<()> {
+        self.backup.import_bytes(data)
+    }
+
+    pub fn is_backup_dirty(&self) -> bool {
+        self.backup.is_dirty()
+    }
+
+    pub fn clear_backup_dirty(&mut self) {
+        self.backup.clear_dirty();
     }
 
     #[inline]
@@ -184,5 +254,204 @@ impl DebugRead for Cartridge {
         } else {
             self.bytes[offset]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    fn make_test_rom(title: &str, code: &str, id_tag: Option<&[u8]>) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x200];
+        let title_bytes = title.as_bytes();
+        rom[0xa0..0xa0 + title_bytes.len().min(12)]
+            .copy_from_slice(&title_bytes[..title_bytes.len().min(12)]);
+        let code_bytes = code.as_bytes();
+        rom[0xac..0xac + code_bytes.len().min(4)]
+            .copy_from_slice(&code_bytes[..code_bytes.len().min(4)]);
+        rom[0xb0..0xb2].copy_from_slice(b"01");
+        rom[0xb2] = 0x96;
+        let checksum = rom[0xa0..=0xbc]
+            .iter()
+            .copied()
+            .fold(0u8, u8::wrapping_sub)
+            .wrapping_sub(0x19);
+        rom[0xbd] = checksum;
+        if let Some(tag) = id_tag {
+            rom[0x100..0x100 + tag.len()].copy_from_slice(tag);
+        }
+        rom
+    }
+
+    fn flash_write_byte(cart: &mut Cartridge, offset: u32, value: u8) {
+        cart.write_8(0x0E00_5555, 0xAA);
+        cart.write_8(0x0E00_2AAA, 0x55);
+        cart.write_8(0x0E00_5555, 0xA0);
+        cart.write_8(0x0E00_0000 | (offset & 0xFFFF), value);
+    }
+
+    fn flash_select_bank(cart: &mut Cartridge, bank: u8) {
+        cart.write_8(0x0E00_5555, 0xAA);
+        cart.write_8(0x0E00_2AAA, 0x55);
+        cart.write_8(0x0E00_5555, 0xB0);
+        cart.write_8(0x0E00_0000, bank);
+    }
+
+    #[test]
+    fn test_sram_backup_export_import_and_dirty_flag() {
+        let rom = make_test_rom("SRAMTEST", "BSRE", Some(b"SRAM_V113"));
+        let mut cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build SRAM cartridge");
+
+        assert!(cart.has_backup());
+        assert!(!cart.is_backup_dirty());
+
+        cart.write_8(0x0E00_0010, 0x42);
+        cart.write_8(0x0E00_0011, 0x99);
+        assert!(cart.is_backup_dirty());
+
+        let exported = cart.export_backup().expect("export SRAM");
+        assert_eq!(exported.len(), 0x8000);
+        assert_eq!(exported[0x10], 0x42);
+        assert_eq!(exported[0x11], 0x99);
+
+        cart.clear_backup_dirty();
+        assert!(!cart.is_backup_dirty());
+
+        let mut fresh_cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build fresh SRAM cartridge");
+        fresh_cart.import_backup(&exported).expect("import SRAM");
+        assert!(!fresh_cart.is_backup_dirty());
+        assert_eq!(fresh_cart.read_8(0x0E00_0010), 0x42);
+        assert_eq!(fresh_cart.read_8(0x0E00_0011), 0x99);
+    }
+
+    #[test]
+    fn test_flash128k_backup_export_import_across_banks() {
+        let rom = make_test_rom("FLASHTEST", "BFLE", Some(b"FLASH1M_V103"));
+        let mut cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build Flash128k cartridge");
+
+        assert!(cart.has_backup());
+        assert!(!cart.is_backup_dirty());
+
+        flash_write_byte(&mut cart, 0x0020, 0xAB);
+        flash_select_bank(&mut cart, 1);
+        flash_write_byte(&mut cart, 0x0030, 0xCD);
+        assert!(cart.is_backup_dirty());
+
+        let exported = cart.export_backup().expect("export Flash128k");
+        assert_eq!(exported.len(), 128 * 1024);
+        assert_eq!(exported[0x0020], 0xAB);
+        assert_eq!(exported[0x10030], 0xCD);
+
+        let mut fresh_cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build fresh Flash128k cartridge");
+        fresh_cart
+            .import_backup(&exported)
+            .expect("import Flash128k");
+        assert!(!fresh_cart.is_backup_dirty());
+        assert_eq!(fresh_cart.read_8(0x0E00_0020), 0xAB);
+        flash_select_bank(&mut fresh_cart, 1);
+        assert_eq!(fresh_cart.read_8(0x0E00_0030), 0xCD);
+    }
+
+    #[test]
+    fn test_eeprom_backup_export_import_and_size_validation() {
+        let rom = make_test_rom("EEPTEST", "BEEE", Some(b"EEPROM_V122"));
+        let mut cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build EEPROM cartridge");
+
+        assert!(cart.has_backup());
+        assert!(!cart.is_backup_dirty());
+
+        // Reject invalid EEPROM size
+        assert!(cart.import_backup(&[0u8; 100]).is_err());
+
+        // Import 512-byte EEPROM save
+        let mut save_512 = vec![0xffu8; 512];
+        save_512[0..4].copy_from_slice(b"SAVE");
+        cart.import_backup(&save_512).expect("import 512B EEPROM");
+        assert!(!cart.is_backup_dirty());
+        assert_eq!(cart.export_backup().unwrap(), save_512);
+
+        // Import 8KB EEPROM save
+        let mut save_8k = vec![0xffu8; 8192];
+        save_8k[0x1ff0..0x1ff4].copy_from_slice(b"8K!!");
+        cart.import_backup(&save_8k).expect("import 8KB EEPROM");
+        assert!(!cart.is_backup_dirty());
+        assert_eq!(cart.export_backup().unwrap(), save_8k);
+    }
+
+    #[test]
+    fn test_undetected_backup_returns_none_and_import_error() {
+        let rom = make_test_rom("NOBACKUP", "BNBE", None);
+        let mut cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build cartridge without backup");
+
+        assert!(!cart.has_backup());
+        assert!(!cart.is_backup_dirty());
+        assert!(cart.export_backup().is_none());
+        assert!(cart.import_backup(&[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn test_zip_rom_extraction_skips_macos_metadata_and_matches_case_insensitively() {
+        let rom = make_test_rom("ZIPGAME", "BZPE", Some(b"SRAM_V113"));
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut zip_buf);
+            writer
+                .start_file("__MACOSX/._GAME.GBA", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"junk metadata").unwrap();
+            writer
+                .start_file("folder/GAME.GBA", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&rom).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let extracted = loader::extract_rom_bytes(zip_buf.get_ref()).expect("extract zip rom");
+        assert_eq!(extracted, rom);
+        let parsed = header::parse(&extracted).expect("parse extracted header");
+        assert_eq!(parsed.game_title.trim_end_matches('\0'), "ZIPGAME");
+        assert_eq!(parsed.game_code, "BZPE");
+    }
+
+    #[test]
+    fn test_zip_without_gba_returns_error() {
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut zip_buf);
+            writer
+                .start_file("readme.txt", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"not a rom").unwrap();
+            writer.finish().unwrap();
+        }
+
+        assert!(loader::extract_rom_bytes(zip_buf.get_ref()).is_err());
     }
 }

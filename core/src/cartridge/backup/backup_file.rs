@@ -16,6 +16,7 @@ pub struct BackupFile {
     path: Option<PathBuf>,
     file: Option<File>,
     buffer: Vec<u8>,
+    dirty: bool,
 }
 
 impl Clone for BackupFile {
@@ -100,6 +101,7 @@ impl BackupFile {
             path,
             file,
             buffer,
+            dirty: false,
         }
     }
 
@@ -109,6 +111,24 @@ impl BackupFile {
 
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         &mut self.buffer
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    pub fn load_bytes(&mut self, data: &[u8]) {
+        let copy_len = data.len().min(self.buffer.len());
+        self.buffer[..copy_len].copy_from_slice(&data[..copy_len]);
+        if copy_len < self.buffer.len() {
+            self.buffer[copy_len..].fill(0xff);
+        }
+        self.dirty = false;
+        self.flush();
     }
 
     pub fn flush(&mut self) {
@@ -122,6 +142,7 @@ impl BackupFile {
 impl BackupMemoryInterface for BackupFile {
     fn write(&mut self, offset: usize, value: u8) {
         self.buffer[offset] = value;
+        self.dirty = true;
         if let Some(file) = &mut self.file {
             file.seek(SeekFrom::Start(offset as u64)).unwrap();
             file.write_all(&[value]).unwrap();

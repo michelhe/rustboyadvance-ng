@@ -444,5 +444,25 @@ impl GameBoyAdvance {
     pub fn soft_reset(&mut self) {
         self.cpu.reset();
     }
+
+    pub fn has_backup(&self) -> bool {
+        self.sysbus.cartridge.has_backup()
+    }
+
+    pub fn export_backup(&self) -> Option<Vec<u8>> {
+        self.sysbus.cartridge.export_backup()
+    }
+
+    pub fn import_backup(&mut self, data: &[u8]) -> crate::GBAResult<()> {
+        self.sysbus.cartridge.import_backup(data)
+    }
+
+    pub fn is_backup_dirty(&self) -> bool {
+        self.sysbus.cartridge.is_backup_dirty()
+    }
+
+    pub fn clear_backup_dirty(&mut self) {
+        self.sysbus.cartridge.clear_backup_dirty();
+    }
 }
 

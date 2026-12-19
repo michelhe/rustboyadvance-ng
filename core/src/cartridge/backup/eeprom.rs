@@ -317,6 +317,36 @@ impl EepromController {
         chip.clock_data_out(address) as u16
     }
 
+    pub fn bytes(&self) -> Vec<u8> {
+        self.chip.borrow().memory.bytes().to_vec()
+    }
+
+    pub fn load_bytes(&mut self, data: &[u8]) -> crate::GBAResult<()> {
+        let eeprom_type = match data.len() {
+            512 => EepromType::Eeprom512,
+            8192 => EepromType::Eeprom8k,
+            len => {
+                return Err(crate::GBAError::CartridgeLoadError(format!(
+                    "invalid EEPROM save size: {} bytes (expected 512 or 8192)",
+                    len
+                )));
+            }
+        };
+        let mut chip = self.chip.borrow_mut();
+        chip.set_type(eeprom_type);
+        chip.memory.load_bytes(data);
+        self.detect = false;
+        Ok(())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.chip.borrow().memory.is_dirty()
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.chip.borrow_mut().memory.clear_dirty();
+    }
+
     pub fn on_dma3_transfer(&mut self, src: u32, dst: u32, count: usize) {
         use EepromType::*;
         if self.detect {
