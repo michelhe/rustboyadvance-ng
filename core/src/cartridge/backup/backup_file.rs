@@ -105,6 +105,10 @@ impl BackupFile {
         }
     }
 
+    pub fn size(&self) -> usize {
+        self.buffer.len()
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.buffer
     }

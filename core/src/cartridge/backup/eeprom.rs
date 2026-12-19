@@ -322,19 +322,27 @@ impl EepromController {
     }
 
     pub fn load_bytes(&mut self, data: &[u8]) -> crate::GBAResult<()> {
-        let eeprom_type = match data.len() {
-            512 => EepromType::Eeprom512,
-            8192 => EepromType::Eeprom8k,
+        if data.is_empty() {
+            return Err(crate::GBAError::CartridgeLoadError(
+                "save file is empty (0 bytes); expected 512 or 8192 bytes (EEPROM)".to_string(),
+            ));
+        }
+        let (eeprom_type, normalized) = match data.len() {
+            512 => (EepromType::Eeprom512, data),
+            len if len == 512 + super::RTC_FOOTER_SIZE => (EepromType::Eeprom512, &data[..512]),
+            8192 => (EepromType::Eeprom8k, data),
+            len if len == 8192 + super::RTC_FOOTER_SIZE => (EepromType::Eeprom8k, &data[..8192]),
             len => {
                 return Err(crate::GBAError::CartridgeLoadError(format!(
-                    "invalid EEPROM save size: {} bytes (expected 512 or 8192)",
+                    "invalid EEPROM save size: {} bytes (expected 512 or 8192 bytes)",
                     len
                 )));
             }
         };
         let mut chip = self.chip.borrow_mut();
         chip.set_type(eeprom_type);
-        chip.memory.load_bytes(data);
+        chip.memory.load_bytes(normalized);
+        chip.reset();
         self.detect = false;
         Ok(())
     }

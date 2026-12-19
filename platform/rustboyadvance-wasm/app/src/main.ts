@@ -5,6 +5,7 @@ import initWasm, {
   extract_rom,
   init as initWasmLogging,
   parse_rom_header,
+  validate_and_normalize_backup,
 } from '../../pkg/rustboyadvance_wasm.js';
 import wasmUrl from '../../pkg/rustboyadvance_wasm_bg.wasm?url';
 
@@ -19,11 +20,10 @@ import {
 } from './gamepad';
 import {
   ALL_GBA_KEYS,
-  DEFAULT_KEYBOARD_MAP,
-  GBA_KEY_BIT,
   type GbaKeyName,
   sanitizeDpadMask,
 } from './gbaKeys';
+import { KeyboardControls } from './keyboardControls';
 import {
   buildSaveFileName,
   computeRomId,
@@ -33,6 +33,7 @@ import {
   validateBiosBytes,
   validateRomOrZipBytes,
 } from './romUtils';
+import { importSaveForLibraryRom, importSaveIntoActiveGame } from './saveImport';
 import {
   type AppSettings,
   createDefaultSettings,
@@ -84,21 +85,21 @@ class RustBoyAdvanceApp {
   private gamepad = new GamepadManager();
   private pacer = new FramePacer();
   private touchControls: TouchControls;
+  private keyboardControls: KeyboardControls;
 
   private wasmReady = false;
   private emulator: Emulator | null = null;
   private activeRomId: string | null = null;
   private activeRomTitle = '';
   private activeRomCode = '';
-  private romListCache: RomMetadata[] = [];
 
   private rafId: number | null = null;
   private paused = false;
   private pausedBeforeModal = false;
   private fastForward = false;
-  private keyboardMask = 0;
   private lastAutoSaveCheck = 0;
   private lastSaveTime: number | null = null;
+  private saveErrorMessage: string | null = null;
   private remappingKey: GbaKeyName | null = null;
   private pendingImportSaveRomId: string | null = null;
   private toastTimer: number | null = null;
@@ -117,6 +118,20 @@ class RustBoyAdvanceApp {
       onUserGesture: () => {
         void this.audio.unlockFromUserGesture();
         this.gamepad.poll();
+      },
+    });
+
+    this.keyboardControls = new KeyboardControls(window, {
+      isActive: () => this.emulator !== null && byId('settings-modal').hidden,
+      onUserGesture: () => {
+        void this.audio.unlockFromUserGesture();
+      },
+      onTogglePause: () => {
+        this.setPaused(!this.paused);
+      },
+      onToggleFastForward: () => {
+        this.fastForward = !this.fastForward;
+        this.updateFastForwardButton();
       },
     });
   }
@@ -206,9 +221,20 @@ class RustBoyAdvanceApp {
     if (this.toastTimer !== null) {
       window.clearTimeout(this.toastTimer);
     }
-    this.toastTimer = window.setTimeout(() => {
-      toast.hidden = true;
-    }, 3400);
+    this.toastTimer = window.setTimeout(
+      () => {
+        toast.hidden = true;
+      },
+      kind === 'error' ? 6000 : 3400,
+    );
+  }
+
+  private releaseAllInputs(): void {
+    this.keyboardControls.clearAll();
+    this.touchControls.clearAll();
+    if (this.emulator) {
+      this.emulator.set_pressed_keys(0);
+    }
   }
 
   private applySettingsToRuntime(): void {
@@ -233,6 +259,9 @@ class RustBoyAdvanceApp {
     const padConnected = this.gamepad.getStatus().connected;
     const hideControls = mode === 'hidden' || (mode === 'auto' && padConnected);
     stage.classList.toggle('play-stage--controls-hidden', hideControls);
+    if (hideControls) {
+      this.touchControls.clearAll();
+    }
   }
 
   private updateGamepadPills(connected: boolean, name: string | null): void {
@@ -284,7 +313,6 @@ class RustBoyAdvanceApp {
 
   private async refreshLibraryUi(): Promise<void> {
     const roms = await this.storage.listRoms();
-    this.romListCache = roms;
     const listEl = byId<HTMLUListElement>('rom-list');
     const emptyEl = byId('rom-empty-state');
 
@@ -484,12 +512,22 @@ class RustBoyAdvanceApp {
       const emu = new Emulator(biosBytes, romBytes, this.audio.getSampleRate());
 
       const existingSave = await this.storage.getSave(rom.id);
-      if (existingSave && emu.has_backup()) {
-        try {
-          emu.import_backup(new Uint8Array(existingSave.bytes));
-          this.lastSaveTime = existingSave.updatedAt;
-        } catch (err) {
-          this.showToast(`Saved .sav ignored (${String(err)})`, 'error');
+      this.saveErrorMessage = null;
+      if (existingSave) {
+        if (!emu.has_backup()) {
+          this.lastSaveTime = null;
+          this.saveErrorMessage =
+            'Saved .sav could not be loaded: this ROM has no detected backup save memory.';
+          this.showToast(this.saveErrorMessage, 'error');
+        } else {
+          try {
+            emu.import_backup(new Uint8Array(existingSave.bytes));
+            this.lastSaveTime = existingSave.updatedAt;
+          } catch (err) {
+            this.lastSaveTime = null;
+            this.saveErrorMessage = `Saved .sav could not be loaded: ${String(err)}`;
+            this.showToast(this.saveErrorMessage, 'error');
+          }
         }
       } else {
         this.lastSaveTime = null;
@@ -505,8 +543,7 @@ class RustBoyAdvanceApp {
       this.activeRomCode = rom.gameCode;
       this.paused = false;
       this.fastForward = false;
-      this.keyboardMask = 0;
-      this.touchControls.clearAll();
+      this.releaseAllInputs();
       this.pacer.reset();
       this.audio.clearBuffer();
 
@@ -548,13 +585,13 @@ class RustBoyAdvanceApp {
     }
 
     this.audio.clearBuffer();
+    this.releaseAllInputs();
     if (this.emulator) {
       this.emulator.free();
       this.emulator = null;
     }
     this.activeRomId = null;
-    this.touchControls.clearAll();
-    this.keyboardMask = 0;
+    this.saveErrorMessage = null;
   }
 
   private startEmulationLoop(): void {
@@ -568,7 +605,8 @@ class RustBoyAdvanceApp {
 
       const padMask = this.gamepad.poll();
       const touchMask = this.touchControls.getMask();
-      const combinedMask = sanitizeDpadMask(this.keyboardMask | touchMask | padMask);
+      const keyboardMask = this.keyboardControls.getMask();
+      const combinedMask = sanitizeDpadMask(keyboardMask | touchMask | padMask);
 
       if (!this.paused) {
         this.emulator.set_pressed_keys(combinedMask);
@@ -639,7 +677,7 @@ class RustBoyAdvanceApp {
 
     if (paused) {
       this.flushDirtyBackupSync();
-      this.touchControls.clearAll();
+      this.releaseAllInputs();
       void this.audio.suspend();
     } else {
       this.pacer.reset();
@@ -650,6 +688,14 @@ class RustBoyAdvanceApp {
   private updateSaveStatusText(): void {
     const el = byId('save-status-text');
     if (!this.emulator) return;
+    if (this.saveErrorMessage) {
+      el.classList.add('text-error');
+      el.classList.remove('muted');
+      el.textContent = this.saveErrorMessage;
+      return;
+    }
+    el.classList.remove('text-error');
+    el.classList.add('muted');
     if (!this.emulator.has_backup()) {
       el.textContent = 'This ROM has no detected SRAM/Flash/EEPROM backup memory.';
       return;
@@ -686,34 +732,88 @@ class RustBoyAdvanceApp {
   }
 
   private async importSaveIntoCurrentGame(file: File | undefined): Promise<void> {
-    if (!file || !this.emulator || !this.activeRomId) return;
-    try {
-      const bytes = await readFileBytes(file);
-      this.emulator.import_backup(bytes);
-      await this.storage.putSave(this.activeRomId, bytes);
-      this.lastSaveTime = Date.now();
-      this.updateSaveStatusText();
-      this.showToast('Save file (.sav) imported. Soft Reset if the game already loaded.', 'success');
-    } catch (err) {
-      this.showToast(`Could not import .sav: ${String(err)}`, 'error');
+    if (!file) return;
+    if (!this.emulator || !this.activeRomId) {
+      this.showToast('No active game loaded. Start a ROM before importing a .sav.', 'error');
+      return;
     }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = await readFileBytes(file);
+    } catch (err) {
+      const msg = `Could not read "${file.name}": ${String(err)}`;
+      this.saveErrorMessage = msg;
+      this.updateSaveStatusText();
+      this.showToast(msg, 'error');
+      return;
+    }
+
+    const result = await importSaveIntoActiveGame({
+      storage: this.storage,
+      romId: this.activeRomId,
+      fileName: file.name,
+      saveBytes: bytes,
+      skipBios: this.settings.skipBios,
+      createEmulator: (biosBytes, romBytes) =>
+        new Emulator(biosBytes, romBytes, this.audio.getSampleRate()),
+    });
+
+    if (!result.ok) {
+      this.saveErrorMessage = result.error;
+      this.updateSaveStatusText();
+      this.showToast(result.error, 'error');
+      return;
+    }
+
+    // Swap in the freshly cold-booted emulator WITHOUT flushing the old emulator's
+    // dirty backup, so stale RAM cannot overwrite the newly imported save.
+    const previousEmulator = this.emulator;
+    this.emulator = result.emulator;
+    previousEmulator.free();
+
+    this.lastSaveTime = result.updatedAt;
+    this.saveErrorMessage = null;
+    this.pacer.reset();
+    this.audio.clearBuffer();
+    this.releaseAllInputs();
+    this.updateSaveStatusText();
+    this.pausedBeforeModal = false;
+    this.closeSettingsModal();
+    this.showToast('Imported .sav and restarted game.', 'success');
   }
 
-  private async importSaveIntoLibraryRom(romId: string, file: File | undefined): Promise<void> {
+  private async importSaveIntoLibraryRom(romId: string | null, file: File | undefined): Promise<void> {
     if (!file) return;
-    try {
-      const bytes = await readFileBytes(file);
-      if (bytes.length === 0 || bytes.length > 256 * 1024) {
-        this.showToast('Invalid .sav size (expected between 512 B and 128 KB).', 'error');
-        return;
-      }
-      await this.storage.putSave(romId, bytes);
-      await this.refreshLibraryUi();
-      const rom = this.romListCache.find((r) => r.id === romId);
-      this.showToast(`Imported .sav for ${rom?.title ?? 'ROM'}.`, 'success');
-    } catch (err) {
-      this.showToast(`Failed to import .sav: ${String(err)}`, 'error');
+    if (!this.wasmReady) {
+      this.showToast('WebAssembly module is still loading. Try again in a moment.', 'error');
+      return;
     }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = await readFileBytes(file);
+    } catch (err) {
+      this.showToast(`Could not read "${file.name}": ${String(err)}`, 'error');
+      return;
+    }
+
+    const result = await importSaveForLibraryRom({
+      storage: this.storage,
+      romId,
+      fileName: file.name,
+      saveBytes: bytes,
+      validateAndNormalizeBackup: (romBytes, saveBytes) =>
+        validate_and_normalize_backup(romBytes, saveBytes),
+    });
+
+    if (!result.ok) {
+      this.showToast(result.error, 'error');
+      return;
+    }
+
+    await this.refreshLibraryUi();
+    this.showToast(`Imported .sav for ${result.romTitle}.`, 'success');
   }
 
   private async deleteRom(romId: string): Promise<void> {
@@ -773,6 +873,8 @@ class RustBoyAdvanceApp {
       this.pausedBeforeModal = this.paused;
       if (!this.paused) {
         this.setPaused(true, 'Menu Open');
+      } else {
+        this.releaseAllInputs();
       }
       this.flushDirtyBackupSync();
     }
@@ -937,10 +1039,11 @@ class RustBoyAdvanceApp {
     libSavInput.addEventListener('change', () => {
       const targetId = this.pendingImportSaveRomId;
       this.pendingImportSaveRomId = null;
-      if (targetId) {
-        void this.importSaveIntoLibraryRom(targetId, libSavInput.files?.[0]);
-      }
+      const selectedFile = libSavInput.files?.[0];
       libSavInput.value = '';
+      if (selectedFile) {
+        void this.importSaveIntoLibraryRom(targetId, selectedFile);
+      }
     });
 
     // Player HUD buttons
@@ -979,13 +1082,17 @@ class RustBoyAdvanceApp {
 
     const importSavInput = byId<HTMLInputElement>('import-sav-input');
     importSavInput.addEventListener('change', () => {
-      void this.importSaveIntoCurrentGame(importSavInput.files?.[0]);
+      const selectedFile = importSavInput.files?.[0];
       importSavInput.value = '';
+      if (selectedFile) {
+        void this.importSaveIntoCurrentGame(selectedFile);
+      }
     });
 
     byId('btn-soft-reset').addEventListener('click', () => {
       if (!this.emulator) return;
       this.flushDirtyBackupSync();
+      this.releaseAllInputs();
       this.emulator.soft_reset();
       if (this.settings.skipBios) {
         this.emulator.skip_bios();
@@ -1112,41 +1219,11 @@ class RustBoyAdvanceApp {
       });
     });
 
-    // Keyboard input (desktop / iPad hardware keyboard)
-    window.addEventListener('keydown', (e) => {
-      if (!this.emulator || !byId('settings-modal').hidden) return;
-      if (e.code === 'Space') {
-        e.preventDefault();
-        this.setPaused(!this.paused);
-        return;
-      }
-      if (e.code === 'Tab') {
-        e.preventDefault();
-        this.fastForward = !this.fastForward;
-        this.updateFastForwardButton();
-        return;
-      }
-      const key = DEFAULT_KEYBOARD_MAP[e.code];
-      if (key) {
-        e.preventDefault();
-        void this.audio.unlockFromUserGesture();
-        this.keyboardMask |= GBA_KEY_BIT[key];
-      }
-    });
-
-    window.addEventListener('keyup', (e) => {
-      const key = DEFAULT_KEYBOARD_MAP[e.code];
-      if (key) {
-        this.keyboardMask &= ~GBA_KEY_BIT[key];
-      }
-    });
-
     // iOS Safari / standalone PWA lifecycle & gamepad recovery hooks
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         this.flushDirtyBackupSync();
-        this.keyboardMask = 0;
-        this.touchControls.clearAll();
+        this.releaseAllInputs();
         void this.audio.suspend();
       } else {
         this.pacer.reset();
@@ -1159,12 +1236,16 @@ class RustBoyAdvanceApp {
 
     window.addEventListener('pagehide', () => {
       this.flushDirtyBackupSync();
+      this.releaseAllInputs();
       void this.audio.suspend();
     });
 
     window.addEventListener('blur', () => {
-      this.keyboardMask = 0;
-      this.touchControls.clearAll();
+      this.releaseAllInputs();
+    });
+
+    window.addEventListener('orientationchange', () => {
+      this.releaseAllInputs();
     });
 
     window.addEventListener('focus', () => {

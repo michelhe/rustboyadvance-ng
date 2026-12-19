@@ -50,16 +50,44 @@ impl BackupMedia {
     pub fn import_bytes(&mut self, data: &[u8]) -> crate::GBAResult<()> {
         match self {
             BackupMedia::Sram(memory) => {
-                memory.load_bytes(data);
+                let expected = memory.size();
+                if data.is_empty() {
+                    return Err(crate::GBAError::CartridgeLoadError(format!(
+                        "save file is empty (0 bytes); expected {} bytes (32 KB SRAM)",
+                        expected
+                    )));
+                }
+                let normalized: &[u8] = if data.len() == expected
+                    || data.len() == expected + backup::RTC_FOOTER_SIZE
+                {
+                    &data[..expected]
+                } else if data.len() == expected * 2
+                    || data.len() == expected * 2 + backup::RTC_FOOTER_SIZE
+                {
+                    let upper = &data[expected..expected * 2];
+                    if backup::is_uniform_padding(upper) || upper == &data[..expected] {
+                        &data[..expected]
+                    } else {
+                        return Err(crate::GBAError::CartridgeLoadError(format!(
+                            "invalid SRAM save size: {} bytes with non-empty upper 32 KB (expected {} bytes / 32 KB)",
+                            data.len(),
+                            expected
+                        )));
+                    }
+                } else {
+                    return Err(crate::GBAError::CartridgeLoadError(format!(
+                        "invalid SRAM save size: {} bytes (expected {} bytes / 32 KB)",
+                        data.len(),
+                        expected
+                    )));
+                };
+                memory.load_bytes(normalized);
                 Ok(())
             }
-            BackupMedia::Flash(flash) => {
-                flash.load_bytes(data);
-                Ok(())
-            }
+            BackupMedia::Flash(flash) => flash.load_bytes(data),
             BackupMedia::Eeprom(eeprom) => eeprom.load_bytes(data),
             BackupMedia::Undetected => Err(crate::GBAError::CartridgeLoadError(
-                "cartridge has no backup media".to_string(),
+                "cartridge has no detected backup save memory (SRAM/Flash/EEPROM)".to_string(),
             )),
         }
     }
@@ -453,5 +481,173 @@ mod tests {
         }
 
         assert!(loader::extract_rom_bytes(zip_buf.get_ref()).is_err());
+    }
+
+    #[test]
+    fn test_sram_import_legacy_formats_and_no_overwrite_on_error() {
+        let rom = make_test_rom("SRAMLEG", "BSLE", Some(b"SRAM_V113"));
+        let mut cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build SRAM cartridge");
+
+        // Seed existing save data.
+        cart.write_8(0x0E00_0000, 0x11);
+        cart.write_8(0x0E00_0001, 0x22);
+        let original = cart.export_backup().unwrap();
+        assert!(cart.is_backup_dirty());
+
+        // Reject empty, truncated, oversized, and non-padding 64KB saves without overwriting.
+        assert!(cart.import_backup(&[]).is_err());
+        assert!(cart.import_backup(&[0xaa; 1024]).is_err());
+        assert!(cart.import_backup(&[0xaa; 128 * 1024]).is_err());
+        let mut bad_64k = vec![0xffu8; 64 * 1024];
+        bad_64k[0x8000] = 0x55; // distinct data in upper 32KB
+        assert!(cart.import_backup(&bad_64k).is_err());
+
+        // Existing save and dirty flag must remain completely intact.
+        assert!(cart.is_backup_dirty());
+        assert_eq!(cart.export_backup().unwrap(), original);
+
+        // Accept 32KB + 16-byte RTC footer.
+        let mut sram_with_rtc = vec![0xffu8; 0x8000 + 16];
+        sram_with_rtc[0x20] = 0x77;
+        sram_with_rtc[0x8000..].copy_from_slice(&[0xde; 16]);
+        cart.import_backup(&sram_with_rtc)
+            .expect("import SRAM + 16B RTC footer");
+        assert!(!cart.is_backup_dirty());
+        assert_eq!(cart.export_backup().unwrap().len(), 0x8000);
+        assert_eq!(cart.read_8(0x0E00_0020), 0x77);
+
+        // Accept 64KB zero-padded legacy SRAM.
+        let mut sram_64k_padded = vec![0x00u8; 0x10000];
+        sram_64k_padded[0x30] = 0x88;
+        cart.import_backup(&sram_64k_padded)
+            .expect("import 64KB padded SRAM");
+        assert_eq!(cart.read_8(0x0E00_0030), 0x88);
+
+        // Accept 64KB mirrored legacy SRAM.
+        let mut sram_32k = vec![0xffu8; 0x8000];
+        sram_32k[0x40] = 0x99;
+        let mut sram_64k_mirrored = Vec::with_capacity(0x10000);
+        sram_64k_mirrored.extend_from_slice(&sram_32k);
+        sram_64k_mirrored.extend_from_slice(&sram_32k);
+        cart.import_backup(&sram_64k_mirrored)
+            .expect("import 64KB mirrored SRAM");
+        assert_eq!(cart.read_8(0x0E00_0040), 0x99);
+    }
+
+    #[test]
+    fn test_flash64k_import_validation_legacy_padding_and_no_overwrite() {
+        let rom = make_test_rom("FLASH64", "BF6E", Some(b"FLASH512_V130"));
+        let mut cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build Flash64k cartridge");
+
+        flash_write_byte(&mut cart, 0x0010, 0x33);
+        let original = cart.export_backup().unwrap();
+        assert!(cart.is_backup_dirty());
+
+        // Reject empty, 32KB SRAM, and 128KB Flash with non-empty bank 1.
+        assert!(cart.import_backup(&[]).is_err());
+        assert!(cart.import_backup(&vec![0xff; 32 * 1024]).is_err());
+        let mut flash128_with_bank1 = vec![0xffu8; 128 * 1024];
+        flash128_with_bank1[0x10000] = 0x44;
+        assert!(cart.import_backup(&flash128_with_bank1).is_err());
+
+        // Existing Flash64k bytes and dirty flag must remain intact.
+        assert!(cart.is_backup_dirty());
+        assert_eq!(cart.export_backup().unwrap(), original);
+
+        // Accept 64KB + 16-byte RTC footer.
+        let mut flash64_rtc = vec![0xffu8; 64 * 1024 + 16];
+        flash64_rtc[0x0010] = 0x5A;
+        cart.import_backup(&flash64_rtc)
+            .expect("import Flash64k + RTC footer");
+        assert!(!cart.is_backup_dirty());
+        assert_eq!(cart.read_8(0x0E00_0010), 0x5A);
+
+        // Accept 128KB padded Flash64k when upper 64KB is erased (0xFF).
+        let mut flash128_padded = vec![0xffu8; 128 * 1024];
+        flash128_padded[0x0010] = 0xA5;
+        cart.import_backup(&flash128_padded)
+            .expect("import 128KB padded Flash64k");
+        assert_eq!(cart.read_8(0x0E00_0010), 0xA5);
+    }
+
+    #[test]
+    fn test_flash128k_import_rtc_footer_resets_bank_and_no_overwrite() {
+        let rom = make_test_rom("FLASH128", "BPEE", Some(b"FLASH1M_V103"));
+        let mut cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build Flash128k cartridge");
+
+        flash_write_byte(&mut cart, 0x0020, 0x12);
+        flash_select_bank(&mut cart, 1);
+        flash_write_byte(&mut cart, 0x0030, 0x34);
+        let original = cart.export_backup().unwrap();
+
+        // Reject empty, 64KB (missing bank 1), and oversized savestate-like files.
+        assert!(cart.import_backup(&[]).is_err());
+        assert!(cart.import_backup(&vec![0xff; 64 * 1024]).is_err());
+        assert!(cart.import_backup(&vec![0x00; 300 * 1024]).is_err());
+
+        // Existing save data must remain intact.
+        assert_eq!(cart.export_backup().unwrap(), original);
+
+        // Accept 128KB + 16-byte RTC footer and verify bank resets to 0.
+        let mut save_with_rtc = vec![0xffu8; 128 * 1024 + 16];
+        save_with_rtc[0x0020] = 0xAA;
+        save_with_rtc[0x10030] = 0xBB;
+        save_with_rtc[128 * 1024..].copy_from_slice(&[0x01; 16]);
+
+        cart.import_backup(&save_with_rtc)
+            .expect("import Flash128k + 16B RTC footer");
+        assert!(!cart.is_backup_dirty());
+        assert_eq!(cart.export_backup().unwrap().len(), 128 * 1024);
+        // Bank was reset to 0 on import, so reading 0x0020 reads bank 0 directly.
+        assert_eq!(cart.read_8(0x0E00_0020), 0xAA);
+        flash_select_bank(&mut cart, 1);
+        assert_eq!(cart.read_8(0x0E00_0030), 0xBB);
+    }
+
+    #[test]
+    fn test_eeprom_import_rtc_footer_and_no_overwrite_on_error() {
+        let rom = make_test_rom("EEPLEG", "BELE", Some(b"EEPROM_V122"));
+        let mut cart = GamepakBuilder::new()
+            .buffer(&rom)
+            .without_backup_to_file()
+            .build()
+            .expect("build EEPROM cartridge");
+
+        let mut initial = vec![0xffu8; 512];
+        initial[0..4].copy_from_slice(b"INIT");
+        cart.import_backup(&initial).expect("seed 512B EEPROM");
+
+        // Reject empty and invalid sizes without overwriting existing save.
+        assert!(cart.import_backup(&[]).is_err());
+        assert!(cart.import_backup(&vec![0x00; 32 * 1024]).is_err());
+        assert_eq!(cart.export_backup().unwrap(), initial);
+
+        // Accept 512B + 16-byte RTC footer.
+        let mut eep512_rtc = vec![0xffu8; 512 + 16];
+        eep512_rtc[0..4].copy_from_slice(b"R512");
+        cart.import_backup(&eep512_rtc)
+            .expect("import 512B EEPROM + RTC footer");
+        assert_eq!(cart.export_backup().unwrap().len(), 512);
+        assert_eq!(&cart.export_backup().unwrap()[0..4], b"R512");
+
+        // Accept 8KB + 16-byte RTC footer.
+        let mut eep8k_rtc = vec![0xffu8; 8192 + 16];
+        eep8k_rtc[0x1ff0..0x1ff4].copy_from_slice(b"R8K!");
+        cart.import_backup(&eep8k_rtc)
+            .expect("import 8KB EEPROM + RTC footer");
+        assert_eq!(cart.export_backup().unwrap().len(), 8192);
+        assert_eq!(&cart.export_backup().unwrap()[0x1ff0..0x1ff4], b"R8K!");
     }
 }

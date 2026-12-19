@@ -64,3 +64,20 @@ pub fn extract_rom(rom_bin: &[u8]) -> Result<Uint8Array, JsValue> {
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(Uint8Array::from(extracted.as_slice()))
 }
+
+#[wasm_bindgen]
+pub fn validate_and_normalize_backup(rom_bin: &[u8], save_data: &[u8]) -> Result<Uint8Array, JsValue> {
+    let mut cart = cartridge::GamepakBuilder::new()
+        .take_buffer(rom_bin.to_vec().into_boxed_slice())
+        .without_backup_to_file()
+        .build()
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+    cart.import_backup(save_data)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+    let normalized = cart
+        .export_backup()
+        .ok_or_else(|| JsValue::from_str("cartridge has no detected backup save memory"))?;
+    Ok(Uint8Array::from(normalized.as_slice()))
+}
