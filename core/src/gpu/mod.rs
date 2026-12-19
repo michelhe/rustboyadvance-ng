@@ -200,11 +200,11 @@ impl Gpu {
     }
 
     pub fn skip_bios(&mut self) {
-        for i in 0..2 {
-            self.bg_aff[i].pa = 0x100;
-            self.bg_aff[i].pb = 0;
-            self.bg_aff[i].pc = 0;
-            self.bg_aff[i].pd = 0x100;
+        for aff in &mut self.bg_aff {
+            aff.pa = 0x100;
+            aff.pb = 0;
+            aff.pc = 0;
+            aff.pd = 0x100;
         }
     }
 
@@ -367,17 +367,17 @@ impl Gpu {
             self.dispstat.hblank_flag = false;
             self.render_scanline();
             // update BG2/3 reference points on the end of a scanline
-            for i in 0..2 {
-                self.bg_aff[i].internal_x += self.bg_aff[i].pb as i32;
-                self.bg_aff[i].internal_y += self.bg_aff[i].pd as i32;
+            for aff in &mut self.bg_aff {
+                aff.internal_x += aff.pb as i32;
+                aff.internal_y += aff.pd as i32;
             }
 
             (GpuEvent::HDraw, CYCLES_HDRAW)
         } else {
             // latch BG2/3 reference points on vblank
-            for i in 0..2 {
-                self.bg_aff[i].internal_x = self.bg_aff[i].x;
-                self.bg_aff[i].internal_y = self.bg_aff[i].y;
+            for aff in &mut self.bg_aff {
+                aff.internal_x = aff.x;
+                aff.internal_y = aff.y;
             }
 
             self.dispstat.vblank_flag = true;

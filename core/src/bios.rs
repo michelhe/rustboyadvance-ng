@@ -56,6 +56,16 @@ impl Bios {
     pub(crate) fn len(&self) -> usize {
         self.rom.len()
     }
+
+    #[inline]
+    pub(crate) fn last_opcode(&self) -> u32 {
+        self.last_opcode
+    }
+
+    #[inline]
+    pub(crate) fn set_last_opcode(&mut self, opcode: u32) {
+        self.last_opcode = opcode;
+    }
 }
 
 /// Impl of Bus trait for Bios

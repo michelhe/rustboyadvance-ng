@@ -1237,6 +1237,8 @@ dependencies = [
  "crc32fast",
  "flate2",
  "rustboyadvance-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

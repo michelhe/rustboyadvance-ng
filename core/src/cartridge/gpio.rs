@@ -64,8 +64,8 @@ impl Gpio {
             }
             GPIO_PORT_DIRECTION => {
                 let mut direction = 0u16;
-                for i in 0..4 {
-                    direction.set_bit(i, self.direction[i] == GpioDirection::Out);
+                for (i, dir) in self.direction.iter().enumerate() {
+                    direction.set_bit(i, *dir == GpioDirection::Out);
                 }
                 direction
             }
@@ -82,11 +82,11 @@ impl Gpio {
                 }
             }
             GPIO_PORT_DIRECTION => {
-                for i in 0..4 {
+                for (i, dir) in self.direction.iter_mut().enumerate() {
                     if value.bit(i) {
-                        self.direction[i] = GpioDirection::Out;
+                        *dir = GpioDirection::Out;
                     } else {
-                        self.direction[i] = GpioDirection::In;
+                        *dir = GpioDirection::In;
                     }
                 }
             }

@@ -9,9 +9,11 @@ use std::process;
 use clap::Parser;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+use rustboyadvance_core::cartridge::loader::extract_rom_bytes;
 use rustboyadvance_core::inspect::{TraceRing, format_hex_dump};
 use rustboyadvance_core::keypad::{KEYINPUT_ALL_RELEASED, Keys};
 use rustboyadvance_core::prelude::*;
+use serde::Deserialize;
 
 thread_local! {
     static LAST_PANIC_LOCATION: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -23,13 +25,25 @@ thread_local! {
     about = "Headless GBA runner & compact state inspector for rustboyadvance-ng"
 )]
 struct Cli {
-    /// Path to GBA BIOS binary
-    #[arg(long, default_value = "gba_bios.bin")]
-    bios: PathBuf,
+    /// Path to GBA BIOS binary (defaults to ./gba_bios.bin; in --state replay mode, falls back to zero BIOS if omitted and missing)
+    #[arg(long)]
+    bios: Option<PathBuf>,
 
-    /// Path to GBA ROM file
+    /// Path to GBA ROM file (.gba or .zip)
     #[arg(long)]
     rom: PathBuf,
+
+    /// Path to a saved emulator state snapshot (.state) for deterministic replay
+    #[arg(long)]
+    state: Option<PathBuf>,
+
+    /// Path to a frame-indexed JSON input log (inputs.json) for deterministic replay
+    #[arg(long)]
+    inputs: Option<PathBuf>,
+
+    /// Optional output PNG path for the final rendered frame
+    #[arg(long)]
+    dump_png: Option<PathBuf>,
 
     /// Skip BIOS boot animation and jump directly to 0x08000000
     #[arg(long)]
@@ -97,6 +111,78 @@ struct InputEvent {
     start: usize,
     end: usize,
     mask: u16,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplayInputLog {
+    #[serde(default = "default_replay_version")]
+    version: u32,
+    #[serde(default)]
+    runs: Option<Vec<[u32; 2]>>,
+    #[serde(default)]
+    frames: Option<Vec<u16>>,
+}
+
+fn default_replay_version() -> u32 {
+    1
+}
+
+fn load_replay_inputs(path: &Path) -> Result<Vec<u16>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read inputs file {:?}: {}", path, e))?;
+    let parsed: ReplayInputLog = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse inputs JSON {:?}: {}", path, e))?;
+    if parsed.version != 1 {
+        return Err(format!(
+            "unsupported inputs.json version {} (expected 1)",
+            parsed.version
+        ));
+    }
+
+    if let Some(runs) = parsed.runs {
+        let mut out = Vec::new();
+        for [mask, count] in runs {
+            if mask > 0x03ff {
+                return Err(format!("invalid pressed key mask 0x{:x} in runs", mask));
+            }
+            let count_usize = count as usize;
+            if out.len().saturating_add(count_usize) > 1_000_000 {
+                return Err("inputs.json exceeds safety limit of 1,000,000 frames".to_string());
+            }
+            out.resize(out.len() + count_usize, mask as u16);
+        }
+        return Ok(out);
+    }
+
+    if let Some(frames) = parsed.frames {
+        return Ok(frames);
+    }
+
+    Err("inputs.json must contain either 'runs' or 'frames'".to_string())
+}
+
+fn load_bios_bytes(bios_arg: Option<&PathBuf>, allow_zero_fallback: bool) -> Result<Box<[u8]>, String> {
+    if let Some(path) = bios_arg {
+        let bytes = read_bin_file(path)
+            .map_err(|e| format!("failed to read BIOS {:?}: {}", path, e))?;
+        return Ok(bytes.into_boxed_slice());
+    }
+
+    let default_path = Path::new("gba_bios.bin");
+    if default_path.exists() {
+        let bytes = read_bin_file(default_path)
+            .map_err(|e| format!("failed to read BIOS {:?}: {}", default_path, e))?;
+        return Ok(bytes.into_boxed_slice());
+    }
+
+    if allow_zero_fallback {
+        eprintln!(
+            "warning: gba_bios.bin not found and --bios not specified; using 16KB zero BIOS (pass --bios for games that invoke BIOS SWIs)"
+        );
+        return Ok(vec![0u8; 0x4000].into_boxed_slice());
+    }
+
+    Err("failed to read BIOS \"gba_bios.bin\": file not found (pass --bios <path>)".to_string())
 }
 
 fn parse_key_bit(name: &str) -> Result<u16, String> {
@@ -337,36 +423,82 @@ fn main() {
             process::exit(1);
         });
 
-    let bios = read_bin_file(&args.bios).unwrap_or_else(|e| {
-        eprintln!("error: failed to read BIOS {:?}: {}", args.bios, e);
+    let replay_inputs = args
+        .inputs
+        .as_deref()
+        .map(load_replay_inputs)
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("error: {}", e);
+            process::exit(1);
+        });
+
+    let bios = load_bios_bytes(args.bios.as_ref(), args.state.is_some()).unwrap_or_else(|e| {
+        eprintln!("error: {}", e);
         process::exit(1);
     });
 
-    let mut builder = GamepakBuilder::new().file(&args.rom);
-    if let Some(sav) = &args.sav {
-        builder = builder.save_path(sav);
+    let (mut gba, title, code) = if let Some(state_path) = &args.state {
+        let state_bytes = fs::read(state_path).unwrap_or_else(|e| {
+            eprintln!("error: failed to read state {:?}: {}", state_path, e);
+            process::exit(1);
+        });
+        let raw_rom = fs::read(&args.rom).unwrap_or_else(|e| {
+            eprintln!("error: failed to read ROM {:?}: {}", args.rom, e);
+            process::exit(1);
+        });
+        let rom_bytes = extract_rom_bytes(&raw_rom).unwrap_or_else(|e| {
+            eprintln!("error: failed to extract ROM {:?}: {}", args.rom, e);
+            process::exit(1);
+        });
+        let gba = GameBoyAdvance::from_saved_state(
+            &state_bytes,
+            bios,
+            rom_bytes.into_boxed_slice(),
+            NullAudio::new(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to decode state {:?}: {}", state_path, e);
+            process::exit(1);
+        });
+        let title = gba.get_game_title();
+        let code = gba.get_game_code();
+        (gba, title, code)
     } else {
-        builder = builder.without_backup_to_file();
-    }
-    let gamepak = builder.build().unwrap_or_else(|e| {
-        eprintln!("error: failed to load ROM {:?}: {}", args.rom, e);
-        process::exit(1);
-    });
+        let mut builder = GamepakBuilder::new().file(&args.rom);
+        if let Some(sav) = &args.sav {
+            builder = builder.save_path(sav);
+        } else {
+            builder = builder.without_backup_to_file();
+        }
+        let gamepak = builder.build().unwrap_or_else(|e| {
+            eprintln!("error: failed to load ROM {:?}: {}", args.rom, e);
+            process::exit(1);
+        });
 
-    let title = gamepak.header.game_title.clone();
-    let code = gamepak.header.game_code.clone();
+        let title = gamepak.header.game_title.clone();
+        let code = gamepak.header.game_code.clone();
 
-    let mut gba = GameBoyAdvance::new(bios.into_boxed_slice(), gamepak, NullAudio::new());
-    if args.skip_bios {
-        gba.skip_bios();
-    }
+        let mut gba = GameBoyAdvance::new(bios, gamepak, NullAudio::new());
+        if args.skip_bios {
+            gba.skip_bios();
+        }
+        (gba, title, code)
+    };
+
     if args.capture_mgba_log {
         gba.set_mgba_log_stdout(true);
     }
 
+    let total_frames = replay_inputs.as_ref().map_or(args.frames, |v| v.len());
+
     println!(
-        "ROM: title={:?} code={} frames={} skip_bios={}",
-        title, code, args.frames, args.skip_bios
+        "ROM: title={:?} code={} frames={} skip_bios={} replay_state={}",
+        title,
+        code,
+        total_frames,
+        args.skip_bios,
+        args.state.is_some()
     );
 
     let use_trace_step = args.trace_on_panic > 0 || stop_pc.is_some();
@@ -390,16 +522,21 @@ fn main() {
     }));
 
     let run_result = panic::catch_unwind(AssertUnwindSafe(|| {
-        for f in 1..=args.frames {
+        for f in 1..=total_frames {
             current_frame = f;
 
-            // Apply scripted inputs (active-low bits in KEYINPUT).
-            let mut key_state = KEYINPUT_ALL_RELEASED;
-            for ev in &inputs {
-                if f >= ev.start && f <= ev.end {
-                    key_state &= !ev.mask;
+            // Apply replay log inputs or scripted CLI inputs (active-low bits in KEYINPUT).
+            let key_state = if let Some(ref masks) = replay_inputs {
+                (!masks[f - 1]) & KEYINPUT_ALL_RELEASED
+            } else {
+                let mut state = KEYINPUT_ALL_RELEASED;
+                for ev in &inputs {
+                    if f >= ev.start && f <= ev.end {
+                        state &= !ev.mask;
+                    }
                 }
-            }
+                state
+            };
             *gba.get_key_state_mut() = key_state;
 
             if use_trace_step {
@@ -471,6 +608,21 @@ fn main() {
                 dump_optional_diagnostics(&mut gba, true, args.dump_oam, &mem_specs);
                 process::exit(0);
             }
+            let (final_crc, final_nonblack) =
+                analyze_framebuffer(gba.get_frame_buffer(), &mut rgb_buf);
+            let final_sha256 = gba.framebuffer_sha256_hex();
+            if let Some(png_path) = &args.dump_png {
+                write_png_rgb(png_path, &rgb_buf).unwrap_or_else(|e| {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                });
+                println!("DUMP_PNG={}", png_path.display());
+            }
+            println!(
+                "FINAL frames={} crc32={:08x} nonblack={:.1}%",
+                total_frames, final_crc, final_nonblack
+            );
+            println!("FRAMEBUFFER_SHA256={}", final_sha256);
             dump_optional_diagnostics(&mut gba, args.dump_state, args.dump_oam, &mem_specs);
         }
         Err(payload) => {

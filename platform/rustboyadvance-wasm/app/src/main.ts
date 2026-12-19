@@ -10,7 +10,23 @@ import initWasm, {
 import wasmUrl from '../../pkg/rustboyadvance_wasm_bg.wasm?url';
 
 import { AudioEngine } from './audioEngine';
+import {
+  buildDebugInfoZip,
+  buildDebugZipFileName,
+  type CapturedDebugSnapshot,
+  captureEmulatorDumpsBestEffort,
+  type DebugEnvironmentInfo,
+  type DebugRomMetadata,
+} from './debugBundle';
+import { type CrashMetadata, DebugLogRing } from './debugLog';
 import { FramePacer } from './framePacer';
+import {
+  computeGbaCanvasRect,
+  createDomFullscreenAdapter,
+  FullscreenController,
+  type FullscreenState,
+  GamepadFullscreenComboDetector,
+} from './fullscreenController';
 import {
   createDefaultGamepadConfig,
   createXboxPlayStationPreset,
@@ -24,12 +40,14 @@ import {
   sanitizeDpadMask,
 } from './gbaKeys';
 import { KeyboardControls } from './keyboardControls';
+import { RollingReplayBuffer } from './replayBuffer';
 import {
   buildSaveFileName,
   computeRomId,
   formatBytes,
   sanitizeGameCode,
   sanitizeRomTitle,
+  sha256Hex,
   validateBiosBytes,
   validateRomOrZipBytes,
 } from './romUtils';
@@ -45,8 +63,11 @@ import {
   triggerBinaryDownload,
 } from './storage';
 import { TouchControls } from './touchControls';
+import { CanvasVideoRecorder } from './videoRecorder';
 
 const AUTOSAVE_INTERVAL_MS = 1500;
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.0';
+const APP_GIT_SHA = typeof __GIT_SHA__ !== 'undefined' ? __GIT_SHA__ : 'dev';
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -54,15 +75,29 @@ function byId<T extends HTMLElement>(id: string): T {
   return el as T;
 }
 
-function isIosSafariBrowserTab(): boolean {
+function isIosDevice(): boolean {
   const ua = navigator.userAgent || '';
-  const isIos =
+  return (
     /iPad|iPhone|iPod/.test(ua) ||
-    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  const standalone =
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+function isStandalonePwa(): boolean {
+  return (
     window.matchMedia?.('(display-mode: standalone)').matches ||
-    (navigator as Navigator & { standalone?: boolean }).standalone === true;
-  return isIos && !standalone;
+    (navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+}
+
+function isIosSafariBrowserTab(): boolean {
+  return isIosDevice() && !isStandalonePwa();
+}
+
+function isLandscapeViewport(): boolean {
+  const w = window.visualViewport?.width ?? window.innerWidth;
+  const h = window.visualViewport?.height ?? window.innerHeight;
+  return w > h;
 }
 
 function formatRelativeTime(ts: number): string {
@@ -86,12 +121,22 @@ class RustBoyAdvanceApp {
   private pacer = new FramePacer();
   private touchControls: TouchControls;
   private keyboardControls: KeyboardControls;
+  private debugLog = new DebugLogRing(500);
+  private replayBuffer = new RollingReplayBuffer();
+  private fullscreen: FullscreenController;
+  private gamepadCombo = new GamepadFullscreenComboDetector();
+  private videoRecorder: CanvasVideoRecorder;
 
   private wasmReady = false;
   private emulator: Emulator | null = null;
   private activeRomId: string | null = null;
   private activeRomTitle = '';
   private activeRomCode = '';
+  private activeRomSha256: string | null = null;
+  private activeRomSizeBytes = 0;
+  private sessionStartedAtIso = new Date().toISOString();
+  private lastCrashSnapshot: CapturedDebugSnapshot | null = null;
+  private downloadingDebug = false;
 
   private rafId: number | null = null;
   private paused = false;
@@ -114,6 +159,23 @@ class RustBoyAdvanceApp {
     if (!ctx) throw new Error('Could not acquire 2D canvas context');
     this.ctx = ctx;
 
+    this.debugLog.installConsoleCapture();
+    this.installGlobalCrashHandlers();
+
+    this.videoRecorder = new CanvasVideoRecorder(this.canvas);
+
+    this.fullscreen = new FullscreenController({
+      adapter: createDomFullscreenAdapter(document, byId('player-view')),
+      isIosDevice: isIosDevice(),
+      onStateChange: (state) => {
+        this.applyFullscreenUi(state);
+      },
+      onExitCleanup: (reason) => {
+        this.releaseAllInputs();
+        this.debugLog.logLifecycle(`Fullscreen exited (${reason})`);
+      },
+    });
+
     this.touchControls = new TouchControls(byId('touch-controls'), {
       onUserGesture: () => {
         void this.audio.unlockFromUserGesture();
@@ -133,6 +195,26 @@ class RustBoyAdvanceApp {
         this.fastForward = !this.fastForward;
         this.updateFastForwardButton();
       },
+    });
+  }
+
+  private installGlobalCrashHandlers(): void {
+    const win = window as Window & { __rbaOnWasmPanic?: (msg: string) => void };
+    win.__rbaOnWasmPanic = (msg: string) => {
+      this.handleCrash('wasm-panic', msg);
+    };
+
+    window.addEventListener('error', (event) => {
+      const msg = event.message || String(event.error || 'Unhandled window error');
+      const stack = event.error instanceof Error ? event.error.stack : undefined;
+      this.handleCrash('window-error', msg, stack);
+    });
+
+    window.addEventListener('unhandledrejection', (event) => {
+      const reason = event.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason);
+      const stack = reason instanceof Error ? reason.stack : undefined;
+      this.handleCrash('unhandled-rejection', msg, stack);
     });
   }
 
@@ -200,6 +282,12 @@ class RustBoyAdvanceApp {
       this.updateGamepadPills(status.connected, status.primaryName);
       this.updateTouchControlsVisibility();
       this.updateSettingsGamepadStatus();
+      this.updateFullscreenConditions();
+      this.debugLog.logLifecycle(
+        status.connected
+          ? `Gamepad connected: ${status.primaryName ?? 'Controller'}`
+          : 'Gamepad disconnected',
+      );
     });
 
     const tickWatcher = () => {
@@ -241,8 +329,252 @@ class RustBoyAdvanceApp {
     this.audio.setVolume(this.settings.volume);
     this.audio.setMuted(this.settings.muted);
     this.gamepad.setConfig(this.settings.gamepad);
+    this.replayBuffer.setMaxBytes(this.settings.replayBufferCapMb * 1024 * 1024);
     this.updateTouchControlsVisibility();
     this.updateFastForwardButton();
+    this.updateVideoRecorderUi();
+  }
+
+  private updateFullscreenConditions(): void {
+    this.fullscreen.updateConditions({
+      inGame: this.emulator !== null && !byId('player-view').hidden,
+      isLandscape: isLandscapeViewport(),
+      gamepadConnected: this.gamepad.getStatus().connected,
+    });
+    if (this.fullscreen.getState().active) {
+      this.updateFullscreenCanvasLayout();
+    }
+  }
+
+  private updateFullscreenCanvasLayout(): void {
+    const bezel = byId('screen-bezel');
+    if (!this.fullscreen.getState().active) {
+      bezel.style.width = '';
+      bezel.style.height = '';
+      return;
+    }
+    const stage = byId('screen-stage');
+    const availW = stage.clientWidth || window.visualViewport?.width || window.innerWidth;
+    const availH = stage.clientHeight || window.visualViewport?.height || window.innerHeight;
+    const rect = computeGbaCanvasRect(availW, availH, window.devicePixelRatio || 1);
+    bezel.style.width = `${rect.widthCss}px`;
+    bezel.style.height = `${rect.heightCss}px`;
+  }
+
+  private applyFullscreenUi(state: FullscreenState): void {
+    const playerView = byId('player-view');
+    const fsBtn = byId<HTMLButtonElement>('btn-fullscreen');
+    const iosHint = byId('fullscreen-ios-hint');
+
+    fsBtn.hidden = !(state.eligible || state.active);
+    fsBtn.textContent = state.active ? 'Exit Fullscreen' : 'Fullscreen';
+    fsBtn.setAttribute('aria-pressed', String(state.active));
+
+    playerView.classList.toggle('player-view--fullscreen', state.active);
+    playerView.classList.toggle(
+      'player-view--fullscreen-overlay-visible',
+      state.active && state.overlayVisible,
+    );
+    document.documentElement.classList.toggle('fullscreen-scroll-lock', state.active);
+    document.body.classList.toggle('fullscreen-scroll-lock', state.active);
+
+    iosHint.hidden = !(
+      state.active &&
+      state.overlayVisible &&
+      state.platformMode === 'ios-immersive' &&
+      !isStandalonePwa()
+    );
+
+    requestAnimationFrame(() => {
+      this.updateFullscreenCanvasLayout();
+    });
+  }
+
+  private collectDebugEnvironment(): DebugEnvironmentInfo {
+    const fsState = this.fullscreen.getState();
+    return {
+      emulatorVersion: APP_VERSION,
+      gitSha: APP_GIT_SHA,
+      userAgent: navigator.userAgent || '',
+      platform: navigator.platform || '',
+      viewportWidth: Math.round(window.visualViewport?.width ?? window.innerWidth),
+      viewportHeight: Math.round(window.visualViewport?.height ?? window.innerHeight),
+      devicePixelRatio: window.devicePixelRatio || 1,
+      orientation: isLandscapeViewport() ? 'landscape' : 'portrait',
+      standalonePwa: isStandalonePwa(),
+      fullscreenActive: fsState.active,
+      fullscreenPlatformMode: fsState.platformMode,
+      gamepads: this.gamepad.getConnectedGamepadIds(),
+      sessionStartedAtIso: this.sessionStartedAtIso,
+    };
+  }
+
+  private getActiveRomMetadata(): DebugRomMetadata | null {
+    if (!this.activeRomId) return null;
+    return {
+      title: this.activeRomTitle,
+      gameCode: this.activeRomCode,
+      sha256: this.activeRomSha256,
+      sizeBytes: this.activeRomSizeBytes,
+    };
+  }
+
+  private captureCurrentDebugSnapshot(crashOverride: CrashMetadata | null = null): CapturedDebugSnapshot {
+    return {
+      capturedAtIso: new Date().toISOString(),
+      rom: this.getActiveRomMetadata(),
+      env: this.collectDebugEnvironment(),
+      replayStats: this.replayBuffer.getStats(),
+      keyframes: [...this.replayBuffer.getKeyframes()],
+      inputLog: this.replayBuffer.exportInputLog(),
+      screenshots: [...this.replayBuffer.getScreenshots()],
+      dumps: captureEmulatorDumpsBestEffort(this.emulator),
+      logs: this.debugLog.getEntries(),
+      crash: crashOverride ?? this.debugLog.getLastCrash(),
+    };
+  }
+
+  private handleCrash(
+    kind: CrashMetadata['kind'],
+    message: string,
+    stack?: string,
+  ): void {
+    const crash: CrashMetadata = {
+      kind,
+      message,
+      stack,
+      frameIndex: this.emulator ? this.replayBuffer.getCurrentFrameIndex() : null,
+      timestampIso: new Date().toISOString(),
+    };
+    this.debugLog.recordCrash(crash);
+
+    // Best-effort capture immediately so user can still download after panic/crash.
+    this.lastCrashSnapshot = this.captureCurrentDebugSnapshot(crash);
+
+    if (this.emulator && (kind === 'wasm-panic' || kind === 'emulator-error')) {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this.paused = true;
+      this.releaseAllInputs();
+      void this.audio.suspend();
+      void this.fullscreen.exit('exit-game');
+      byId('crash-overlay-message').textContent = `${message.slice(0, 180)} — Debug replay bundle ready to download.`;
+      byId('crash-overlay').hidden = false;
+    }
+    this.updateDebugReplayStatusText();
+  }
+
+  private updateDebugReplayStatusText(): void {
+    const el = byId('debug-replay-status');
+    const downloadBtn = byId<HTMLButtonElement>('btn-download-debug');
+    const stats = this.replayBuffer.getStats();
+    const hasCrash = this.lastCrashSnapshot !== null;
+    const hasData = this.emulator !== null || hasCrash || stats.keyframeCount > 0;
+    downloadBtn.disabled = !hasData || this.downloadingDebug;
+
+    if (hasCrash && !this.emulator) {
+      el.textContent = `Crash debug bundle captured (${stats.windowSeconds.toFixed(1)}s replay, ${stats.keyframeCount} keyframes). Ready to download.`;
+      return;
+    }
+    if (!this.emulator) {
+      el.textContent = 'Rolling replay buffer starts automatically when a game is running.';
+      return;
+    }
+    const avgMs = stats.snapshotSamples > 0 ? ` · avg snapshot ${stats.avgSnapshotMs.toFixed(1)}ms` : '';
+    el.textContent = `Recording: ${stats.windowSeconds.toFixed(1)}s (${stats.windowFrames} frames) · ${stats.keyframeCount} keyframes · ${formatBytes(stats.estimatedBytes)} / ${formatBytes(stats.maxBytes)}${avgMs}`;
+  }
+
+  private async downloadDebugInfo(): Promise<void> {
+    if (this.downloadingDebug) return;
+    const snapshot =
+      this.emulator !== null
+        ? this.captureCurrentDebugSnapshot()
+        : this.lastCrashSnapshot;
+    if (!snapshot) {
+      this.showToast('Start a game first to capture debug replay info.', 'error');
+      return;
+    }
+
+    this.downloadingDebug = true;
+    this.updateDebugReplayStatusText();
+    try {
+      const zipBytes = await buildDebugInfoZip(snapshot);
+      const fileName = buildDebugZipFileName(snapshot.rom);
+      triggerBinaryDownload(zipBytes, fileName, 'application/zip');
+      this.showToast(`Downloaded ${fileName} (${formatBytes(zipBytes.byteLength)})`, 'success');
+    } catch (err) {
+      this.showToast(`Failed to build debug bundle: ${String(err)}`, 'error');
+    } finally {
+      this.downloadingDebug = false;
+      this.updateDebugReplayStatusText();
+    }
+  }
+
+  private updateVideoRecorderUi(): void {
+    const toggleBtn = byId<HTMLButtonElement>('btn-toggle-video-record');
+    const downloadBtn = byId<HTMLButtonElement>('btn-download-video');
+    const statusEl = byId('video-record-status');
+    const caps = this.videoRecorder.getCapabilities();
+    const inGame = this.emulator !== null;
+
+    if (!caps.supported) {
+      toggleBtn.disabled = true;
+      toggleBtn.textContent = 'Video Unsupported';
+      downloadBtn.hidden = true;
+      statusEl.hidden = false;
+      statusEl.textContent = caps.reason ?? 'Video recording is unsupported in this browser.';
+      return;
+    }
+
+    const recording = this.videoRecorder.isRecording();
+    toggleBtn.disabled = !inGame;
+    toggleBtn.textContent = recording ? 'Stop Recording' : 'Start Recording';
+    downloadBtn.hidden = !recording;
+    if (recording) {
+      const sec = Math.round(this.videoRecorder.getElapsedMs() / 1000);
+      statusEl.hidden = false;
+      statusEl.textContent = `Recording video (${caps.extension.toUpperCase()}) · ${sec}s`;
+    } else {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+  }
+
+  private async toggleVideoRecording(): Promise<void> {
+    if (!this.emulator) {
+      this.showToast('Start a game before recording video.', 'error');
+      return;
+    }
+    if (this.videoRecorder.isRecording()) {
+      await this.downloadVideoRecording();
+      return;
+    }
+    const res = this.videoRecorder.start(60);
+    if (!res.ok) {
+      this.showToast(res.error, 'error');
+    } else {
+      this.debugLog.logLifecycle('Started canvas video recording');
+      this.showToast('Video recording started.', 'success');
+    }
+    this.updateVideoRecorderUi();
+  }
+
+  private async downloadVideoRecording(): Promise<void> {
+    const clip = await this.videoRecorder.stopAndCollect();
+    this.updateVideoRecorderUi();
+    if (!clip || clip.blob.size === 0) {
+      this.showToast('No video frames were captured.', 'error');
+      return;
+    }
+    const bytes = new Uint8Array(await clip.blob.arrayBuffer());
+    const safeCode = (this.activeRomCode || 'clip').replace(/[^A-Za-z0-9_-]+/g, '') || 'clip';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const fileName = `rustboyadvance-${safeCode}-${stamp}.${clip.extension}`;
+    triggerBinaryDownload(bytes, fileName, clip.mimeType);
+    this.debugLog.logLifecycle(`Downloaded video recording ${fileName} (${bytes.byteLength} bytes)`);
+    this.showToast(`Downloaded ${fileName}`, 'success');
   }
 
   private async persistSettings(): Promise<void> {
@@ -541,11 +873,26 @@ class RustBoyAdvanceApp {
       this.activeRomId = rom.id;
       this.activeRomTitle = rom.title;
       this.activeRomCode = rom.gameCode;
+      this.activeRomSizeBytes = romBytes.byteLength;
+      this.activeRomSha256 = null;
+      this.sessionStartedAtIso = new Date().toISOString();
+      this.lastCrashSnapshot = null;
+      this.debugLog.clearCrash();
+      this.replayBuffer.reset();
+      this.gamepadCombo.reset();
       this.paused = false;
       this.fastForward = false;
       this.releaseAllInputs();
       this.pacer.reset();
       this.audio.clearBuffer();
+
+      void sha256Hex(romBytes).then((digest) => {
+        if (this.activeRomId === rom.id) {
+          this.activeRomSha256 = digest;
+        }
+      });
+
+      this.debugLog.logLifecycle(`Launched ROM "${rom.title}" (${rom.gameCode})`);
 
       await this.storage.touchRomLastPlayed(rom.id);
       this.enterPlayerView();
@@ -560,17 +907,23 @@ class RustBoyAdvanceApp {
     byId('player-view').hidden = false;
     byId('hud-game-title').textContent = this.activeRomTitle;
     byId('pause-overlay').hidden = true;
+    byId('crash-overlay').hidden = true;
     byId('btn-pause').setAttribute('aria-pressed', 'false');
     byId('btn-pause').textContent = 'Pause';
     this.updateFastForwardButton();
     this.updateTouchControlsVisibility();
     this.updateSaveStatusText();
+    this.updateFullscreenConditions();
+    this.updateVideoRecorderUi();
+    this.updateDebugReplayStatusText();
   }
 
   private async exitToLibrary(): Promise<void> {
+    await this.fullscreen.exit('exit-game');
     await this.stopEmulator(true);
     byId('player-view').hidden = true;
     byId('library-view').hidden = false;
+    this.updateFullscreenConditions();
     await this.refreshLibraryUi();
   }
 
@@ -579,6 +932,9 @@ class RustBoyAdvanceApp {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+
+    this.videoRecorder.abort();
+    await this.fullscreen.exit('exit-game');
 
     if (flushSave) {
       this.flushDirtyBackupSync();
@@ -591,7 +947,11 @@ class RustBoyAdvanceApp {
       this.emulator = null;
     }
     this.activeRomId = null;
+    this.activeRomSha256 = null;
+    this.activeRomSizeBytes = 0;
     this.saveErrorMessage = null;
+    this.updateVideoRecorderUi();
+    this.updateDebugReplayStatusText();
   }
 
   private startEmulationLoop(): void {
@@ -604,6 +964,17 @@ class RustBoyAdvanceApp {
       if (!this.emulator) return;
 
       const padMask = this.gamepad.poll();
+      if (
+        byId('settings-modal').hidden &&
+        this.gamepadCombo.poll(this.gamepad.getConnectedPads(), this.settings.gamepad)
+      ) {
+        if (this.fullscreen.getState().active) {
+          void this.fullscreen.exit('user');
+        } else if (this.fullscreen.getState().eligible) {
+          void this.fullscreen.enter();
+        }
+      }
+
       const touchMask = this.touchControls.getMask();
       const keyboardMask = this.keyboardControls.getMask();
       const combinedMask = sanitizeDpadMask(keyboardMask | touchMask | padMask);
@@ -615,19 +986,35 @@ class RustBoyAdvanceApp {
         const frames = this.pacer.tick(timestamp, speed);
 
         if (frames > 0) {
-          for (let i = 0; i < frames; i++) {
-            this.emulator.step_frame();
-            if (this.fastForward && i < frames - 1) {
-              // Drop intermediate fast-forward audio chunks so latency stays tight.
-              this.emulator.discard_audio_samples();
-            } else if (this.audio.getState() === 'running') {
-              const samples = this.emulator.collect_audio_samples();
-              this.audio.pushSamples(samples);
-            } else {
-              this.emulator.discard_audio_samples();
+          try {
+            for (let i = 0; i < frames; i++) {
+              if (this.replayBuffer.shouldCaptureKeyframe()) {
+                const t0 = performance.now();
+                const stateBytes = this.emulator.save_state();
+                this.replayBuffer.recordKeyframe(stateBytes, performance.now() - t0);
+              }
+              this.replayBuffer.recordFrameInput(combinedMask);
+              this.emulator.step_frame();
+              if (this.replayBuffer.shouldCaptureScreenshot()) {
+                this.replayBuffer.recordScreenshot(this.emulator.get_framebuffer_rgb24());
+              }
+              if (this.fastForward && i < frames - 1) {
+                // Drop intermediate fast-forward audio chunks so latency stays tight.
+                this.emulator.discard_audio_samples();
+              } else if (this.audio.getState() === 'running') {
+                const samples = this.emulator.collect_audio_samples();
+                this.audio.pushSamples(samples);
+              } else {
+                this.emulator.discard_audio_samples();
+              }
             }
+            this.emulator.render_frame(this.ctx);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const stack = err instanceof Error ? err.stack : undefined;
+            this.handleCrash('emulator-error', msg, stack);
+            return;
           }
-          this.emulator.render_frame(this.ctx);
         }
 
         const fps = this.pacer.getFps();
@@ -774,12 +1161,14 @@ class RustBoyAdvanceApp {
 
     this.lastSaveTime = result.updatedAt;
     this.saveErrorMessage = null;
+    this.replayBuffer.reset();
     this.pacer.reset();
     this.audio.clearBuffer();
     this.releaseAllInputs();
     this.updateSaveStatusText();
     this.pausedBeforeModal = false;
     this.closeSettingsModal();
+    this.debugLog.logLifecycle('Imported .sav and cold-restarted emulator');
     this.showToast('Imported .sav and restarted game.', 'success');
   }
 
@@ -859,7 +1248,9 @@ class RustBoyAdvanceApp {
       if (backupBytes) {
         await this.storage.putSave(this.activeRomId, backupBytes);
       }
+      this.replayBuffer.reset();
       this.audio.clearBuffer();
+      this.debugLog.logLifecycle(`Loaded save state Slot ${slot}`);
       this.showToast(`Loaded Slot ${slot}.`, 'success');
       this.closeSettingsModal();
     } catch (err) {
@@ -868,6 +1259,7 @@ class RustBoyAdvanceApp {
   }
 
   private openSettingsModal(): void {
+    this.fullscreen.setOverlayPinned(true);
     const inGame = this.emulator !== null;
     if (inGame) {
       this.pausedBeforeModal = this.paused;
@@ -887,6 +1279,8 @@ class RustBoyAdvanceApp {
 
     this.syncSettingsForm();
     this.updateSettingsGamepadStatus();
+    this.updateDebugReplayStatusText();
+    this.updateVideoRecorderUi();
     this.renderGamepadMappings();
     byId('settings-modal').hidden = false;
   }
@@ -895,6 +1289,7 @@ class RustBoyAdvanceApp {
     this.gamepad.cancelButtonCapture();
     this.remappingKey = null;
     byId('settings-modal').hidden = true;
+    this.fullscreen.setOverlayPinned(false);
     if (this.emulator && !this.pausedBeforeModal) {
       this.setPaused(false);
     }
@@ -904,6 +1299,9 @@ class RustBoyAdvanceApp {
     byId<HTMLSelectElement>('setting-touch-mode').value = this.settings.touchControlsMode;
     byId<HTMLInputElement>('setting-skip-bios').checked = this.settings.skipBios;
     byId<HTMLSelectElement>('setting-ff-speed').value = String(this.settings.fastForwardSpeed);
+    byId<HTMLSelectElement>('setting-replay-budget-mb').value = String(
+      this.settings.replayBufferCapMb,
+    );
     byId<HTMLInputElement>('setting-muted').checked = this.settings.muted;
     const volPct = Math.round(this.settings.volume * 100);
     byId<HTMLInputElement>('setting-volume').value = String(volPct);
@@ -1051,6 +1449,98 @@ class RustBoyAdvanceApp {
       void this.exitToLibrary();
     });
 
+    byId('btn-fullscreen').addEventListener('click', (e) => {
+      (e.currentTarget as HTMLButtonElement).blur();
+      void this.audio.unlockFromUserGesture();
+      if (this.fullscreen.getState().active) {
+        void this.fullscreen.exit('user');
+      } else {
+        void this.fullscreen.enter().then((entered) => {
+          if (entered) {
+            this.debugLog.logLifecycle(
+              `Entered fullscreen (${this.fullscreen.getState().platformMode})`,
+            );
+          }
+        });
+      }
+    });
+
+    // Fullscreen tap overlay: tapping canvas/stage reveals floating HUD for 5s without shifting canvas or stealing focus
+    const onFullscreenStageTap = () => {
+      if (this.fullscreen.getState().active) {
+        this.fullscreen.handleUserTap();
+      }
+    };
+    byId('play-stage').addEventListener('pointerdown', onFullscreenStageTap, { passive: true });
+
+    // Any touch/click inside the floating HUD resets the 5s auto-hide timer
+    const playerHud = byId('player-hud');
+    playerHud.addEventListener(
+      'pointerdown',
+      () => {
+        if (this.fullscreen.getState().active) {
+          this.fullscreen.resetOverlayTimer();
+        }
+      },
+      { passive: true },
+    );
+    playerHud.addEventListener('click', (e) => {
+      if (this.fullscreen.getState().active) {
+        this.fullscreen.resetOverlayTimer();
+        if (e.target instanceof HTMLButtonElement) {
+          e.target.blur();
+        }
+      }
+    });
+
+    // Crash recovery overlay actions
+    byId('btn-crash-download-debug').addEventListener('click', () => {
+      void this.downloadDebugInfo();
+    });
+    byId('btn-crash-back-library').addEventListener('click', () => {
+      void this.exitToLibrary();
+    });
+
+    // Debug & Replay section controls
+    byId('btn-download-debug').addEventListener('click', () => {
+      void this.downloadDebugInfo();
+    });
+    byId('btn-toggle-video-record').addEventListener('click', () => {
+      void this.toggleVideoRecording();
+    });
+    byId('btn-download-video').addEventListener('click', () => {
+      void this.downloadVideoRecording();
+    });
+    byId<HTMLSelectElement>('setting-replay-budget-mb').addEventListener('change', (e) => {
+      this.settings.replayBufferCapMb = Number((e.target as HTMLSelectElement).value);
+      this.applySettingsToRuntime();
+      this.updateDebugReplayStatusText();
+      void this.persistSettings();
+    });
+
+    // Escape exits fullscreen (and native fullscreenchange syncs state)
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && byId('settings-modal').hidden) {
+        if (this.fullscreen.handleEscapeKey()) {
+          e.preventDefault();
+        }
+      }
+    });
+    const onNativeFsChange = () => {
+      this.fullscreen.handleNativeFullscreenChange();
+      this.updateFullscreenCanvasLayout();
+    };
+    document.addEventListener('fullscreenchange', onNativeFsChange);
+    document.addEventListener('webkitfullscreenchange', onNativeFsChange);
+
+    // Viewport resize & orientation tracking for landscape+gamepad fullscreen gating & integer scaling
+    const onViewportChange = () => {
+      this.updateFullscreenConditions();
+    };
+    window.addEventListener('resize', onViewportChange);
+    window.visualViewport?.addEventListener('resize', onViewportChange);
+    window.matchMedia?.('(orientation: landscape)').addEventListener?.('change', onViewportChange);
+
     byId('btn-pause').addEventListener('click', () => {
       this.setPaused(!this.paused);
     });
@@ -1097,8 +1587,10 @@ class RustBoyAdvanceApp {
       if (this.settings.skipBios) {
         this.emulator.skip_bios();
       }
+      this.replayBuffer.reset();
       this.audio.clearBuffer();
       this.closeSettingsModal();
+      this.debugLog.logLifecycle('Emulator soft reset');
       this.showToast('Emulator reset.');
     });
 
@@ -1246,6 +1738,7 @@ class RustBoyAdvanceApp {
 
     window.addEventListener('orientationchange', () => {
       this.releaseAllInputs();
+      this.updateFullscreenConditions();
     });
 
     window.addEventListener('focus', () => {
