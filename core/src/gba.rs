@@ -51,41 +51,6 @@ struct SaveState {
     bios_last_opcode: u32,
 }
 
-#[derive(Deserialize)]
-struct LegacySaveState {
-    scheduler: Scheduler,
-    io_devs: IoDevices,
-    cartridge: Cartridge,
-    ewram: Box<[u8]>,
-    iwram: Box<[u8]>,
-    interrupt_flags: u16,
-    cpu_state: arm7tdmi::SavedCpuState,
-}
-
-fn decode_save_state(bytes: &[u8]) -> Result<Box<SaveState>, bincode::error::DecodeError> {
-    match bincode::serde::borrow_decode_from_slice::<Box<SaveState>, _>(bytes, CONFIG) {
-        Ok((decoded, n)) if n == bytes.len() => Ok(decoded),
-        Err(first_err) => {
-            match bincode::serde::borrow_decode_from_slice::<Box<LegacySaveState>, _>(bytes, CONFIG)
-            {
-                Ok((legacy, n)) if n == bytes.len() => Ok(Box::new(SaveState {
-                    scheduler: legacy.scheduler,
-                    io_devs: legacy.io_devs,
-                    cartridge: legacy.cartridge,
-                    ewram: legacy.ewram,
-                    iwram: legacy.iwram,
-                    interrupt_flags: legacy.interrupt_flags,
-                    cpu_state: legacy.cpu_state,
-                    overshoot: 0,
-                    bios_last_opcode: 0xe129f000,
-                })),
-                _ => Err(first_err),
-            }
-        }
-        Ok((decoded, _)) => Ok(decoded),
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub(crate) enum BusMaster {
     Dma,
@@ -163,7 +128,8 @@ impl GameBoyAdvance {
         rom: Box<[u8]>,
         audio_interface: DynAudioInterface,
     ) -> Result<GameBoyAdvance, bincode::error::DecodeError> {
-        let decoded = decode_save_state(savestate)?;
+        let (decoded, _n): (Box<SaveState>, usize) =
+            bincode::serde::borrow_decode_from_slice(savestate, CONFIG)?;
 
         let interrupts = Rc::new(Cell::new(IrqBitmask(decoded.interrupt_flags)));
         let scheduler = decoded.scheduler.make_shared();
@@ -215,7 +181,8 @@ impl GameBoyAdvance {
     }
 
     pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), bincode::error::DecodeError> {
-        let decoded = decode_save_state(bytes)?;
+        let (decoded, _n): (Box<SaveState>, usize) =
+            bincode::serde::borrow_decode_from_slice(bytes, CONFIG)?;
 
         self.cpu.restore_state(decoded.cpu_state);
         self.scheduler = Scheduler::make_shared(decoded.scheduler);
