@@ -5,17 +5,28 @@ on:
     branches:
       - master
   pull_request:
+    branches:
+      - master
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
   workflow_dispatch:
 
-concurrency:
-  group: deploy-web-pwa-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 jobs:
   build-web-app:
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'force-deploy-webapp'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    concurrency:
+      group: build-web-pwa-${{ github.ref }}
+      cancel-in-progress: true
 
     steps:
       - name: Checkout
@@ -86,10 +97,18 @@ jobs:
 
   deploy-gh-pages:
     needs: build-web-app
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(github.event.pull_request.labels.*.name, 'force-deploy-webapp'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: gh-pages-deploy
+      cancel-in-progress: false
 
     steps:
       - name: Download built PWA artifact
