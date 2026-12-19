@@ -31,6 +31,16 @@ pub enum MemoryAccessWidth {
     MemoryAccess32,
 }
 
+/// Snapshot of CPU state observable by the bus during a memory access
+/// (used for BIOS read protection and open-bus reads without aliasing `&mut Arm7tdmiCore`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuBusState {
+    pub pc: u32,
+    pub thumb: bool,
+    pub decoded: u32,
+    pub prefetched: u32,
+}
+
 /// A trait meant to abstract memory accesses and report the access type back to the user of the arm7tdmi::Arm7tdmiCore
 ///
 /// ```ignore
@@ -68,6 +78,22 @@ pub trait MemoryInterface {
     /// Read a word
     fn load_32(&mut self, addr: u32, access: MemoryAccess) -> u32;
 
+    /// Read a byte on behalf of the CPU with its current bus-visible state.
+    #[inline]
+    fn load_8_cpu(&mut self, addr: u32, access: MemoryAccess, _cpu: CpuBusState) -> u8 {
+        self.load_8(addr, access)
+    }
+    /// Read a halfword on behalf of the CPU with its current bus-visible state.
+    #[inline]
+    fn load_16_cpu(&mut self, addr: u32, access: MemoryAccess, _cpu: CpuBusState) -> u16 {
+        self.load_16(addr, access)
+    }
+    /// Read a word on behalf of the CPU with its current bus-visible state.
+    #[inline]
+    fn load_32_cpu(&mut self, addr: u32, access: MemoryAccess, _cpu: CpuBusState) -> u32 {
+        self.load_32(addr, access)
+    }
+
     /// Write a byte
     fn store_8(&mut self, addr: u32, value: u8, access: MemoryAccess);
     /// Write a halfword
@@ -81,17 +107,20 @@ pub trait MemoryInterface {
 impl<I: MemoryInterface> MemoryInterface for Arm7tdmiCore<I> {
     #[inline]
     fn load_8(&mut self, addr: u32, access: MemoryAccess) -> u8 {
-        self.bus.load_8(addr, access)
+        let cpu = self.bus_state();
+        self.bus.load_8_cpu(addr, access, cpu)
     }
 
     #[inline]
     fn load_16(&mut self, addr: u32, access: MemoryAccess) -> u16 {
-        self.bus.load_16(addr & !1, access)
+        let cpu = self.bus_state();
+        self.bus.load_16_cpu(addr & !1, access, cpu)
     }
 
     #[inline]
     fn load_32(&mut self, addr: u32, access: MemoryAccess) -> u32 {
-        self.bus.load_32(addr & !3, access)
+        let cpu = self.bus_state();
+        self.bus.load_32_cpu(addr & !3, access, cpu)
     }
 
     #[inline]

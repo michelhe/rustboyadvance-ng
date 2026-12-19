@@ -1,15 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 use super::arm7tdmi::memory::{
-    Addr, BusIO, DebugRead, MemoryAccess, MemoryAccessWidth, MemoryInterface,
+    Addr, BusIO, CpuBusState, DebugRead, MemoryAccess, MemoryAccessWidth, MemoryInterface,
 };
 use super::bios::Bios;
 use super::cartridge::Cartridge;
-use super::dma::DmaNotifer;
 use super::iodev::{IoDevices, WaitControl};
 use super::sched::*;
-use arm7tdmi::{self, Arm7tdmiCore};
-use rustboyadvance_utils::{Shared, WeakPointer};
+use rustboyadvance_utils::Shared;
 
 pub mod consts {
     pub const WORK_RAM_SIZE: usize = 256 * 1024;
@@ -147,7 +145,7 @@ impl CycleLookupTables {
 pub struct SysBus {
     pub io: Shared<IoDevices>,
     scheduler: Shared<Scheduler>,
-    arm_core: WeakPointer<Arm7tdmiCore<SysBus>>,
+    dma_cpu_state: CpuBusState,
 
     pub(crate) bios: Bios,
     pub(crate) ewram: Box<[u8]>,
@@ -158,8 +156,6 @@ pub struct SysBus {
 
     pub trace_access: bool,
 }
-
-pub type SysBusPtr = WeakPointer<SysBus>;
 
 impl SchedulerConnect for SysBus {
     fn connect_scheduler(&mut self, scheduler: SharedScheduler) {
@@ -184,7 +180,7 @@ impl SysBus {
         SysBus {
             io,
             scheduler,
-            arm_core: WeakPointer::default(),
+            dma_cpu_state: CpuBusState::default(),
             cartridge,
 
             bios: Bios::new(bios_rom),
@@ -226,13 +222,9 @@ impl SysBus {
         self.io = io_devs;
     }
 
-    /// must be called whenever this object is instanciated
-    pub fn init(&mut self, arm_core: WeakPointer<Arm7tdmiCore<SysBus>>) {
-        self.arm_core = arm_core.clone();
-        self.bios.connect_arm_core(arm_core);
-        let ptr = SysBusPtr::new(self as *mut SysBus);
-        // HACK
-        self.io.set_sysbus_ptr(ptr);
+    #[inline]
+    pub fn set_dma_cpu_state(&mut self, state: CpuBusState) {
+        self.dma_cpu_state = state;
     }
 
     pub fn on_waitcnt_written(&mut self, waitcnt: WaitControl) {
@@ -268,54 +260,50 @@ impl SysBus {
     /// http://problemkaputt.de/gbatek.htm#gbaunpredictablethings
     /// Reading from Unused Memory (00004000-01FFFFFF,10000000-FFFFFFFF)
     /// `addr` is considered to be an address of
-    fn read_invalid(&mut self, addr: Addr) -> u32 {
+    fn read_invalid(&mut self, addr: Addr, cpu: CpuBusState) -> u32 {
         warn!("invalid read @{:08x}", addr);
-        let value = match self.arm_core.cpsr.state() {
-            arm7tdmi::CpuState::ARM => self.arm_core.get_prefetched_opcode(),
-            arm7tdmi::CpuState::THUMB => {
-                // For THUMB code the result consists of two 16bit fragments and depends on the address area
-                // and alignment where the opcode was stored.
+        let value = if !cpu.thumb {
+            cpu.prefetched
+        } else {
+            // For THUMB code the result consists of two 16bit fragments and depends on the address area
+            // and alignment where the opcode was stored.
 
-                let decoded = self.arm_core.get_decoded_opcode() & 0xffff; // [$+2]
-                let prefetched = self.arm_core.get_prefetched_opcode() & 0xffff; // [$+4]
-                let r15 = self.arm_core.pc;
-                let mut value = prefetched;
-                match (r15 >> 24) as usize {
-                    PAGE_BIOS | PAGE_OAM => {
-                        // TODO this is probably wrong, according to GBATEK, we should be using $+6 here but it isn't prefetched yet.
+            let decoded = cpu.decoded & 0xffff; // [$+2]
+            let prefetched = cpu.prefetched & 0xffff; // [$+4]
+            let r15 = cpu.pc;
+            let mut value = prefetched;
+            match (r15 >> 24) as usize {
+                PAGE_BIOS | PAGE_OAM => {
+                    // TODO this is probably wrong, according to GBATEK, we should be using $+6 here but it isn't prefetched yet.
+                    value <<= 16;
+                    value |= decoded;
+                }
+                PAGE_IWRAM => {
+                    // OldLO=[$+2], OldHI=[$+2]
+                    if r15 & 3 == 0 {
+                        // LSW = [$+4], MSW = OldHI   ;for opcodes at 4-byte aligned locations
+                        value |= decoded << 16;
+                    } else {
+                        // LSW = OldLO, MSW = [$+4]   ;for opcodes at non-4-byte aligned locations
                         value <<= 16;
                         value |= decoded;
                     }
-                    PAGE_IWRAM => {
-                        // OldLO=[$+2], OldHI=[$+2]
-                        if r15 & 3 == 0 {
-                            // LSW = [$+4], MSW = OldHI   ;for opcodes at 4-byte aligned locations
-                            value |= decoded << 16;
-                        } else {
-                            // LSW = OldLO, MSW = [$+4]   ;for opcodes at non-4-byte aligned locations
-                            value <<= 16;
-                            value |= decoded;
-                        }
-                    }
-                    _ => value |= value << 16,
                 }
-                value
+                _ => value |= value << 16,
             }
+            value
         };
         value >> ((addr & 3) << 3)
     }
-}
 
-/// Todo - implement bound checks for EWRAM/IWRAM
-impl BusIO for SysBus {
     #[inline]
-    fn read_32(&mut self, addr: Addr) -> u32 {
+    fn read_32_with_cpu(&mut self, addr: Addr, cpu: CpuBusState) -> u32 {
         match addr & 0xff000000 {
             BIOS_ADDR => {
                 if addr <= 0x3ffc {
-                    self.bios.read_32(addr)
+                    self.bios.read_32_with_pc(addr, cpu.pc)
                 } else {
-                    self.read_invalid(addr)
+                    self.read_invalid(addr, cpu)
                 }
             }
             EWRAM_ADDR => self.ewram.read_32(addr & 0x3_fffc),
@@ -334,18 +322,18 @@ impl BusIO for SysBus {
             }
             GAMEPAK_WS2_HI => self.cartridge.read_32(addr),
             SRAM_LO | SRAM_HI => self.cartridge.read_32(addr),
-            _ => self.read_invalid(addr),
+            _ => self.read_invalid(addr, cpu),
         }
     }
 
     #[inline]
-    fn read_16(&mut self, addr: Addr) -> u16 {
+    fn read_16_with_cpu(&mut self, addr: Addr, cpu: CpuBusState) -> u16 {
         match addr & 0xff000000 {
             BIOS_ADDR => {
                 if addr <= 0x3ffe {
-                    self.bios.read_16(addr)
+                    self.bios.read_16_with_pc(addr, cpu.pc)
                 } else {
-                    self.read_invalid(addr) as u16
+                    self.read_invalid(addr, cpu) as u16
                 }
             }
             EWRAM_ADDR => self.ewram.read_16(addr & 0x3_fffe),
@@ -364,18 +352,18 @@ impl BusIO for SysBus {
             }
             GAMEPAK_WS2_HI => self.cartridge.read_16(addr),
             SRAM_LO | SRAM_HI => self.cartridge.read_16(addr),
-            _ => self.read_invalid(addr) as u16,
+            _ => self.read_invalid(addr, cpu) as u16,
         }
     }
 
     #[inline]
-    fn read_8(&mut self, addr: Addr) -> u8 {
+    fn read_8_with_cpu(&mut self, addr: Addr, cpu: CpuBusState) -> u8 {
         match addr & 0xff000000 {
             BIOS_ADDR => {
                 if addr <= 0x3fff {
-                    self.bios.read_8(addr)
+                    self.bios.read_8_with_pc(addr, cpu.pc)
                 } else {
-                    self.read_invalid(addr) as u8
+                    self.read_invalid(addr, cpu) as u8
                 }
             }
             EWRAM_ADDR => self.ewram.read_8(addr & 0x3_ffff),
@@ -394,8 +382,26 @@ impl BusIO for SysBus {
             }
             GAMEPAK_WS2_HI => self.cartridge.read_8(addr),
             SRAM_LO | SRAM_HI => self.cartridge.read_8(addr),
-            _ => self.read_invalid(addr) as u8,
+            _ => self.read_invalid(addr, cpu) as u8,
         }
+    }
+}
+
+/// Todo - implement bound checks for EWRAM/IWRAM
+impl BusIO for SysBus {
+    #[inline]
+    fn read_32(&mut self, addr: Addr) -> u32 {
+        self.read_32_with_cpu(addr, self.dma_cpu_state)
+    }
+
+    #[inline]
+    fn read_16(&mut self, addr: Addr) -> u16 {
+        self.read_16_with_cpu(addr, self.dma_cpu_state)
+    }
+
+    #[inline]
+    fn read_8(&mut self, addr: Addr) -> u8 {
+        self.read_8_with_cpu(addr, self.dma_cpu_state)
     }
 
     #[inline]
@@ -410,7 +416,11 @@ impl BusIO for SysBus {
                 } else {
                     addr & 0x00fffffc
                 };
-                self.io.write_32(addr, value)
+                let old_waitcnt = self.io.waitcnt.0;
+                self.io.write_32(addr, value);
+                if self.io.waitcnt.0 != old_waitcnt {
+                    self.on_waitcnt_written(self.io.waitcnt);
+                }
             }
             PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.write_32(addr, value),
             GAMEPAK_WS0_LO => self.cartridge.write_32(addr, value),
@@ -435,7 +445,11 @@ impl BusIO for SysBus {
                 } else {
                     addr & 0x00fffffe
                 };
-                self.io.write_16(addr, value)
+                let old_waitcnt = self.io.waitcnt.0;
+                self.io.write_16(addr, value);
+                if self.io.waitcnt.0 != old_waitcnt {
+                    self.on_waitcnt_written(self.io.waitcnt);
+                }
             }
             PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.write_16(addr, value),
             GAMEPAK_WS0_LO => self.cartridge.write_16(addr, value),
@@ -460,7 +474,11 @@ impl BusIO for SysBus {
                 } else {
                     addr & 0x00ffffff
                 };
-                self.io.write_8(addr, value)
+                let old_waitcnt = self.io.waitcnt.0;
+                self.io.write_8(addr, value);
+                if self.io.waitcnt.0 != old_waitcnt {
+                    self.on_waitcnt_written(self.io.waitcnt);
+                }
             }
             PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.write_8(addr, value),
             GAMEPAK_WS0_LO => self.cartridge.write_8(addr, value),
@@ -506,19 +524,37 @@ impl MemoryInterface for SysBus {
     #[inline]
     fn load_8(&mut self, addr: u32, access: MemoryAccess) -> u8 {
         self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess8);
-        self.read_8(addr)
+        self.read_8_with_cpu(addr, self.dma_cpu_state)
     }
 
     #[inline]
     fn load_16(&mut self, addr: u32, access: MemoryAccess) -> u16 {
         self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess16);
-        self.read_16(addr)
+        self.read_16_with_cpu(addr, self.dma_cpu_state)
     }
 
     #[inline]
     fn load_32(&mut self, addr: u32, access: MemoryAccess) -> u32 {
         self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess32);
-        self.read_32(addr)
+        self.read_32_with_cpu(addr, self.dma_cpu_state)
+    }
+
+    #[inline]
+    fn load_8_cpu(&mut self, addr: u32, access: MemoryAccess, cpu: CpuBusState) -> u8 {
+        self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess8);
+        self.read_8_with_cpu(addr, cpu)
+    }
+
+    #[inline]
+    fn load_16_cpu(&mut self, addr: u32, access: MemoryAccess, cpu: CpuBusState) -> u16 {
+        self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess16);
+        self.read_16_with_cpu(addr, cpu)
+    }
+
+    #[inline]
+    fn load_32_cpu(&mut self, addr: u32, access: MemoryAccess, cpu: CpuBusState) -> u32 {
+        self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess32);
+        self.read_32_with_cpu(addr, cpu)
     }
 
     #[inline]
@@ -542,11 +578,5 @@ impl MemoryInterface for SysBus {
     #[inline]
     fn idle_cycle(&mut self) {
         self.scheduler.update(1)
-    }
-}
-
-impl DmaNotifer for SysBus {
-    fn notify(&mut self, timing: u16) {
-        self.io.dmac.notify_from_gpu(timing);
     }
 }

@@ -11,7 +11,6 @@ use super::keypad;
 use super::mgba_debug::DebugPort;
 use super::sched::{Scheduler, SchedulerConnect, SharedScheduler};
 use super::sound::SoundController;
-use super::sysbus::SysBusPtr;
 use super::timer::Timers;
 
 use serde::{Deserialize, Serialize};
@@ -43,9 +42,6 @@ pub struct IoDevices {
     #[serde(skip)]
     #[serde(default = "Scheduler::new_shared")]
     scheduler: SharedScheduler,
-    #[serde(skip)]
-    #[serde(default = "SysBusPtr::default")]
-    sysbus_ptr: SysBusPtr,
 }
 
 impl IoDevices {
@@ -69,12 +65,7 @@ impl IoDevices {
             waitcnt: WaitControl(0),
             debug: DebugPort::new(),
             scheduler,
-            sysbus_ptr: Default::default(),
         }
-    }
-
-    pub fn set_sysbus_ptr(&mut self, ptr: SysBusPtr) {
-        self.sysbus_ptr = ptr;
     }
 }
 
@@ -302,7 +293,6 @@ impl BusIO for IoDevices {
 
             REG_WAITCNT => {
                 io.waitcnt.0 = value;
-                (*io.sysbus_ptr).on_waitcnt_written(io.waitcnt);
             }
 
             REG_POSTFLG => io.post_boot_flag = value != 0,

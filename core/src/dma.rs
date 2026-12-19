@@ -113,80 +113,6 @@ impl DmaChannel {
         self.ctrl = ctrl;
         start_immediately
     }
-
-    fn transfer(&mut self, sb: &mut SysBus) {
-        let word_size = if self.ctrl.is_32bit() { 4 } else { 2 };
-        let count = match self.internal.count {
-            0 => match self.id {
-                3 => 0x1_0000,
-                _ => 0x0_4000,
-            },
-            _ => self.internal.count,
-        };
-
-        if self.id == 3 && word_size == 2
-            && let BackupMedia::Eeprom(eeprom) = &mut sb.cartridge.backup
-        {
-            eeprom.on_dma3_transfer(
-                self.internal.src_addr,
-                self.internal.dst_addr,
-                count as usize,
-            )
-        }
-
-        let fifo_mode = self.fifo_mode;
-
-        let src_adj = match self.ctrl.src_adj() {
-            /* Increment */ 0 => word_size,
-            /* Decrement */ 1 => 0 - word_size,
-            /* Fixed */ 2 => 0,
-            _ => panic!("forbidden DMA source address adjustment"),
-        };
-        let dst_adj = match self.ctrl.dst_adj() {
-            /* Increment[+Reload] */ 0 | 3 => word_size,
-            /* Decrement */ 1 => 0 - word_size,
-            /* Fixed */ 2 => 0,
-            _ => panic!("forbidden DMA dest address adjustment"),
-        };
-
-        let mut access = MemoryAccess::NonSeq;
-        if fifo_mode {
-            for _ in 0..4 {
-                let v = sb.load_32(self.internal.src_addr & !3, access);
-                sb.store_32(self.internal.dst_addr & !3, v, access);
-                access = MemoryAccess::Seq;
-                self.internal.src_addr += 4;
-            }
-        } else if word_size == 4 {
-            for _ in 0..count {
-                let w = sb.load_32(self.internal.src_addr & !3, access);
-                sb.store_32(self.internal.dst_addr & !3, w, access);
-                access = MemoryAccess::Seq;
-                self.internal.src_addr += src_adj;
-                self.internal.dst_addr += dst_adj;
-            }
-        } else {
-            for _ in 0..count {
-                let hw = sb.load_16(self.internal.src_addr & !1, access);
-                sb.store_16(self.internal.dst_addr & !1, hw, access);
-                access = MemoryAccess::Seq;
-                self.internal.src_addr += src_adj;
-                self.internal.dst_addr += dst_adj;
-            }
-        }
-        if self.ctrl.is_triggering_irq() {
-            interrupt::signal_irq(&self.interrupt_flags, self.irq);
-        }
-        if self.ctrl.repeat() {
-            /* reload */
-            if 3 == self.ctrl.dst_adj() {
-                self.internal.dst_addr = self.dst;
-            }
-        } else {
-            self.running = false;
-            self.ctrl.set_enabled(false);
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -224,13 +150,95 @@ impl DmaController {
         self.pending_set != 0
     }
 
-    pub fn perform_work(&mut self, sb: &mut SysBus) {
+    pub fn perform_work(sb: &mut SysBus) {
         for id in 0..4 {
-            if self.pending_set & (1 << id) != 0 {
-                self.channels[id].transfer(sb);
+            if sb.io.dmac.pending_set & (1 << id) == 0 {
+                continue;
+            }
+
+            let (word_size, count, mut src_addr, mut dst_addr, fifo_mode, src_adj, dst_adj) = {
+                let ch = &sb.io.dmac.channels[id];
+                let word_size = if ch.ctrl.is_32bit() { 4u32 } else { 2u32 };
+                let count = match ch.internal.count {
+                    0 => match ch.id {
+                        3 => 0x1_0000,
+                        _ => 0x0_4000,
+                    },
+                    c => c,
+                };
+                let src_adj = match ch.ctrl.src_adj() {
+                    /* Increment */ 0 => word_size,
+                    /* Decrement */ 1 => 0u32.wrapping_sub(word_size),
+                    /* Fixed */ 2 => 0,
+                    _ => panic!("forbidden DMA source address adjustment"),
+                };
+                let dst_adj = match ch.ctrl.dst_adj() {
+                    /* Increment[+Reload] */ 0 | 3 => word_size,
+                    /* Decrement */ 1 => 0u32.wrapping_sub(word_size),
+                    /* Fixed */ 2 => 0,
+                    _ => panic!("forbidden DMA dest address adjustment"),
+                };
+                (
+                    word_size,
+                    count,
+                    ch.internal.src_addr,
+                    ch.internal.dst_addr,
+                    ch.fifo_mode,
+                    src_adj,
+                    dst_adj,
+                )
+            };
+
+            if id == 3
+                && word_size == 2
+                && let BackupMedia::Eeprom(eeprom) = &mut sb.cartridge.backup
+            {
+                eeprom.on_dma3_transfer(src_addr, dst_addr, count as usize);
+            }
+
+            let mut access = MemoryAccess::NonSeq;
+            if fifo_mode {
+                for _ in 0..4 {
+                    let v = sb.load_32(src_addr & !3, access);
+                    sb.store_32(dst_addr & !3, v, access);
+                    access = MemoryAccess::Seq;
+                    src_addr = src_addr.wrapping_add(4);
+                }
+            } else if word_size == 4 {
+                for _ in 0..count {
+                    let w = sb.load_32(src_addr & !3, access);
+                    sb.store_32(dst_addr & !3, w, access);
+                    access = MemoryAccess::Seq;
+                    src_addr = src_addr.wrapping_add(src_adj);
+                    dst_addr = dst_addr.wrapping_add(dst_adj);
+                }
+            } else {
+                for _ in 0..count {
+                    let hw = sb.load_16(src_addr & !1, access);
+                    sb.store_16(dst_addr & !1, hw, access);
+                    access = MemoryAccess::Seq;
+                    src_addr = src_addr.wrapping_add(src_adj);
+                    dst_addr = dst_addr.wrapping_add(dst_adj);
+                }
+            }
+
+            let ch = &mut sb.io.dmac.channels[id];
+            ch.internal.src_addr = src_addr;
+            ch.internal.dst_addr = dst_addr;
+            if ch.ctrl.is_triggering_irq() {
+                interrupt::signal_irq(&ch.interrupt_flags, ch.irq);
+            }
+            if ch.ctrl.repeat() {
+                /* reload */
+                if 3 == ch.ctrl.dst_adj() {
+                    ch.internal.dst_addr = ch.dst;
+                }
+            } else {
+                ch.running = false;
+                ch.ctrl.set_enabled(false);
             }
         }
-        self.pending_set = 0;
+        sb.io.dmac.pending_set = 0;
     }
 
     pub fn read_16(&self, channel_id: usize, ofs: u32) -> u16 {
@@ -303,6 +311,13 @@ pub const TIMING_HBLANK: u16 = 2;
 
 pub trait DmaNotifer {
     fn notify(&mut self, timing: u16);
+}
+
+impl DmaNotifer for DmaController {
+    #[inline]
+    fn notify(&mut self, timing: u16) {
+        self.notify_from_gpu(timing);
+    }
 }
 
 bitfield! {

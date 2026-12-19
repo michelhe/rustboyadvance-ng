@@ -34,6 +34,7 @@ pub struct GameBoyAdvance {
     pub(crate) scheduler: SharedScheduler,
     interrupt_flags: SharedInterruptFlags,
     audio_interface: DynAudioInterface,
+    overshoot: usize,
     pub(crate) debugger: Option<DebuggerRequestHandler>,
 }
 
@@ -107,19 +108,16 @@ impl GameBoyAdvance {
 
         let cpu = Box::new(Arm7tdmiCore::new(sysbus.clone()));
 
-        let mut gba = GameBoyAdvance {
+        GameBoyAdvance {
             cpu,
             sysbus,
             io_devs,
             audio_interface,
             scheduler,
             interrupt_flags,
+            overshoot: 0,
             debugger: None,
-        };
-
-        gba.sysbus.init(gba.cpu.weak_ptr());
-
-        gba
+        }
     }
 
     pub fn from_saved_state(
@@ -138,7 +136,7 @@ impl GameBoyAdvance {
         cartridge.set_rom_bytes(rom);
         io_devs.connect_irq(interrupts.clone());
         io_devs.connect_scheduler(scheduler.clone());
-        let mut sysbus = Shared::new(SysBus::new_with_memories(
+        let sysbus = Shared::new(SysBus::new_with_memories(
             scheduler.clone(),
             io_devs.clone(),
             cartridge,
@@ -146,12 +144,10 @@ impl GameBoyAdvance {
             decoded.ewram,
             decoded.iwram,
         ));
-        let mut arm7tdmi = Box::new(Arm7tdmiCore::from_saved_state(
+        let arm7tdmi = Box::new(Arm7tdmiCore::from_saved_state(
             sysbus.clone(),
             decoded.cpu_state,
         ));
-
-        sysbus.init(arm7tdmi.weak_ptr());
 
         Ok(GameBoyAdvance {
             cpu: arm7tdmi,
@@ -160,6 +156,7 @@ impl GameBoyAdvance {
             interrupt_flags: interrupts,
             audio_interface,
             scheduler,
+            overshoot: 0,
             debugger: None,
         })
     }
@@ -194,8 +191,9 @@ impl GameBoyAdvance {
         self.io_devs.connect_irq(self.interrupt_flags.clone());
         self.sysbus.connect_scheduler(self.scheduler.clone());
         self.sysbus.set_io_devices(self.io_devs.clone());
+        self.sysbus.on_waitcnt_written(self.io_devs.waitcnt);
         self.sysbus.cartridge.update_from(decoded.cartridge);
-        self.sysbus.init(self.cpu.weak_ptr());
+        self.overshoot = 0;
 
         Ok(())
     }
@@ -220,20 +218,14 @@ impl GameBoyAdvance {
 
     /// Advance the emulation for one frame worth of time
     pub fn frame(&mut self) {
-        static mut OVERSHOOT: usize = 0;
-        unsafe {
-            OVERSHOOT = CYCLES_FULL_REFRESH
-                .saturating_sub(self.run::<false>(CYCLES_FULL_REFRESH - OVERSHOOT));
-        }
+        self.overshoot = CYCLES_FULL_REFRESH
+            .saturating_sub(self.run::<false>(CYCLES_FULL_REFRESH - self.overshoot));
     }
 
     /// like frame() but stop if a breakpoint is reached
     fn frame_interruptible(&mut self) {
-        static mut OVERSHOOT: usize = 0;
-        unsafe {
-            OVERSHOOT = CYCLES_FULL_REFRESH
-                .saturating_sub(self.run::<true>(CYCLES_FULL_REFRESH - OVERSHOOT));
-        }
+        self.overshoot = CYCLES_FULL_REFRESH
+            .saturating_sub(self.run::<true>(CYCLES_FULL_REFRESH - self.overshoot));
     }
 
     pub fn start_gdbserver(&mut self, port: u16) {
@@ -277,7 +269,8 @@ impl GameBoyAdvance {
 
     #[inline]
     pub(crate) fn dma_step(&mut self) {
-        self.io_devs.dmac.perform_work(&mut self.sysbus);
+        self.sysbus.set_dma_cpu_state(self.cpu.bus_state());
+        DmaController::perform_work(&mut self.sysbus);
     }
 
     #[inline]
@@ -344,9 +337,7 @@ impl GameBoyAdvance {
                 <= unsafe { self.scheduler.timestamp_of_next_event_unchecked() }
             {
                 self.single_step();
-                if CHECK_BREAKPOINTS
-                    && let Some(bp) = self.cpu.check_breakpoint()
-                {
+                if CHECK_BREAKPOINTS && let Some(bp) = self.cpu.check_breakpoint() {
                     debug!("Arm7tdmi breakpoint hit 0x{:08x}", bp);
                     self.scheduler.cancel_pending(EventType::RunLimitReached);
                     let _ = self.handle_events();
@@ -368,7 +359,6 @@ impl GameBoyAdvance {
     /// Handle all pending scheduler events and return if run limit was reached.
     #[inline]
     pub(super) fn handle_events(&mut self) -> bool {
-        let io = &mut (*self.io_devs);
         while let Some((event, event_time)) = self.scheduler.pop_pending_event() {
             // Since we only examine the scheduler queue every so often, most events will be handled late by a few cycles.
             // We sacrifice accuricy in favor of performance, otherwise we would have to check the event queue
@@ -379,17 +369,25 @@ impl GameBoyAdvance {
                     return true;
                 }
                 EventType::DmaActivateChannel(channel_id) => {
-                    io.dmac.activate_channel(channel_id);
+                    self.io_devs.dmac.activate_channel(channel_id);
                     None
                 }
                 EventType::TimerOverflow(channel_id) => {
+                    let io = &mut (*self.io_devs);
                     let timers = &mut io.timers;
                     let dmac = &mut io.dmac;
                     let apu = &mut io.sound;
                     Some(timers.handle_overflow_event(channel_id, event_time, apu, dmac))
                 }
-                EventType::Gpu(gpu_event) => Some(io.gpu.on_event(gpu_event, &mut *self.sysbus)),
-                EventType::Apu(event) => Some(io.sound.on_event(event, &mut self.audio_interface)),
+                EventType::Gpu(gpu_event) => {
+                    let io = &mut (*self.io_devs);
+                    Some(io.gpu.on_event(gpu_event, &mut io.dmac))
+                }
+                EventType::Apu(event) => Some(
+                    self.io_devs
+                        .sound
+                        .on_event(event, &mut self.audio_interface),
+                ),
             };
             if let Some((new_event, when)) = new_event {
                 // We schedule events added by event handlers relative to the handled event time
@@ -445,4 +443,3 @@ impl GameBoyAdvance {
         self.cpu.reset();
     }
 }
-
