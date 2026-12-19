@@ -19,8 +19,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
   <title>RustBoyAdvance</title>
-  <script type="module" crossorigin src="./assets/index-4PHqIzyH.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-Nq0b61Wi.css">
+  <script type="module" crossorigin src="./assets/index-C84PGxrd.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-CMknkaim.css">
 </head>
 <body>
   <noscript>JavaScript and WebAssembly are required to run RustBoyAdvance.</noscript>
@@ -28,6 +28,18 @@
   <div id="app" class="app-shell">
     <!-- Toast Notification -->
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- Actionable PWA Update Ready Banner (shown when a new version activates during active gameplay) -->
+    <button
+      id="sw-update-banner"
+      class="update-banner"
+      type="button"
+      role="status"
+      aria-live="polite"
+      hidden
+    >
+      New version ready. Tap to reload.
+    </button>
 
     <!-- LIBRARY & ONBOARDING VIEW -->
     <main id="library-view" class="library-view">
@@ -406,6 +418,16 @@
             </p>
           </section>
         </div>
+
+        <footer class="modal-footer">
+          <div class="build-meta">
+            <span id="settings-build-stamp" class="mono small muted">Build v0.2.0</span>
+            <span id="settings-update-status" class="small muted" hidden></span>
+          </div>
+          <button id="btn-check-update" class="btn btn--ghost btn--sm" type="button">
+            Check for update
+          </button>
+        </footer>
       </div>
     </div>
 

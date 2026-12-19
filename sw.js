@@ -1,9 +1,9 @@
 // Auto-generated offline PWA Service Worker for RustBoyAdvance
-const CACHE_NAME = "rba-pwa-dbf0ce0b94cd";
+const CACHE_NAME = "rba-pwa-90fc78ac85b6";
 const PRECACHE_URLS = [
   "./",
-  "./assets/index-4PHqIzyH.js",
-  "./assets/index-Nq0b61Wi.css",
+  "./assets/index-C84PGxrd.js",
+  "./assets/index-CMknkaim.css",
   "./assets/rustboyadvance_wasm_bg-DB4KWXrB.wasm",
   "./audio-worklet.js",
   "./icons/apple-touch-icon-180.png",
@@ -20,8 +20,10 @@ self.addEventListener('install', (event) => {
     caches
       .open(CACHE_NAME)
       .then((cache) => {
-        const scopedUrls = PRECACHE_URLS.map((u) => new URL(u, self.registration.scope).href);
-        return cache.addAll(scopedUrls);
+        const scopedRequests = PRECACHE_URLS.map(
+          (u) => new Request(new URL(u, self.registration.scope).href, { cache: 'no-cache' }),
+        );
+        return cache.addAll(scopedRequests);
       })
       .then(() => self.skipWaiting()),
   );
@@ -57,7 +59,7 @@ self.addEventListener('fetch', (event) => {
 
   if (isNavigation) {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-cache' })
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
@@ -93,7 +95,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   event.respondWith(
-    fetch(request)
+    fetch(request, { cache: 'no-cache' })
       .then((response) => {
         if (response.ok) {
           const copy = response.clone();
