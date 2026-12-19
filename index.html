@@ -19,8 +19,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
   <title>RustBoyAdvance</title>
-  <script type="module" crossorigin src="./assets/index-BBLoD8D5.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-D9wQruTy.css">
+  <script type="module" crossorigin src="./assets/index-DuDfoKqe.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-rzXWd4hJ.css">
 </head>
 <body>
   <noscript>JavaScript and WebAssembly are required to run RustBoyAdvance.</noscript>
@@ -77,7 +77,7 @@
           <div class="row-actions">
             <label class="btn btn--primary file-btn">
               Select BIOS File
-              <input id="bios-file-input" type="file" hidden />
+              <input id="bios-file-input" type="file" class="sr-only" />
             </label>
           </div>
         </div>
@@ -90,7 +90,7 @@
           <div class="row-actions">
             <label class="btn btn--secondary btn--sm file-btn">
               Replace BIOS
-              <input id="bios-replace-input" type="file" hidden />
+              <input id="bios-replace-input" type="file" class="sr-only" />
             </label>
           </div>
         </div>
@@ -106,7 +106,7 @@
           <label class="btn btn--primary btn--sm file-btn">
             + Add ROM
             <!-- Omit restrictive accept=".gba" so iOS Files app does not gray out .gba files -->
-            <input id="rom-file-input" type="file" multiple hidden />
+            <input id="rom-file-input" type="file" multiple class="sr-only" />
           </label>
         </div>
 
@@ -223,7 +223,7 @@
               <button id="btn-export-sav" class="btn btn--secondary btn--sm" type="button">Export .sav</button>
               <label class="btn btn--secondary btn--sm file-btn">
                 Import .sav
-                <input id="import-sav-input" type="file" hidden />
+                <input id="import-sav-input" type="file" class="sr-only" />
               </label>
               <button id="btn-soft-reset" class="btn btn--secondary btn--sm" type="button">Soft Reset</button>
             </div>
@@ -349,8 +349,8 @@
       </div>
     </div>
 
-    <!-- Hidden file input used for importing .sav from Library rows -->
-    <input id="library-import-sav-input" type="file" hidden />
+    <!-- Visually hidden file input used for importing .sav from Library rows (avoid display:none for iOS Safari) -->
+    <input id="library-import-sav-input" type="file" class="sr-only" />
   </div>
 
 </body>
