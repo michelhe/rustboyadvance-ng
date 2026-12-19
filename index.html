@@ -19,8 +19,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
   <title>RustBoyAdvance</title>
-  <script type="module" crossorigin src="./assets/index-DuDfoKqe.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-rzXWd4hJ.css">
+  <script type="module" crossorigin src="./assets/index-CdHbpHl3.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-Nq0b61Wi.css">
 </head>
 <body>
   <noscript>JavaScript and WebAssembly are required to run RustBoyAdvance.</noscript>
@@ -127,8 +127,8 @@
 
     <!-- PLAYER / HANDHELD VIEW -->
     <section id="player-view" class="player-view" hidden>
-      <!-- Top HUD Bar -->
-      <header class="player-hud">
+      <!-- Top HUD Bar (becomes floating auto-hiding tap overlay in fullscreen) -->
+      <header id="player-hud" class="player-hud">
         <div class="hud-left">
           <button id="btn-back-library" class="hud-btn" type="button" title="Library">Library</button>
           <span id="hud-game-title" class="hud-title">Game</span>
@@ -143,6 +143,9 @@
           <button id="btn-audio-unlock" class="hud-btn hud-btn--warn" type="button" hidden>
             Tap Audio
           </button>
+          <button id="btn-fullscreen" class="hud-btn hud-btn--accent" type="button" title="Fullscreen (Landscape + Gamepad)" aria-pressed="false" hidden>
+            Fullscreen
+          </button>
           <button id="btn-fast-forward" class="hud-btn" type="button" title="Fast Forward" aria-pressed="false">
             1x
           </button>
@@ -155,16 +158,35 @@
         </div>
       </header>
 
+      <!-- Non-intrusive iOS Safari browser-tab guidance shown only inside fullscreen tap overlay -->
+      <div id="fullscreen-ios-hint" class="fullscreen-ios-hint" hidden>
+        iOS Safari does not support browser Fullscreen API for games. For zero-chrome fullscreen, tap Share &rarr; <strong>Add to Home Screen</strong>.
+      </div>
+
       <!-- Handheld Play Stage (responsive portrait & landscape) -->
       <div id="play-stage" class="play-stage">
         <!-- GBA Screen -->
-        <div class="screen-stage">
-          <div class="screen-bezel">
+        <div id="screen-stage" class="screen-stage">
+          <div id="screen-bezel" class="screen-bezel">
             <canvas id="gba-screen" width="240" height="160"></canvas>
             <div id="pause-overlay" class="screen-overlay" hidden>
               <div class="overlay-card">
                 <p id="pause-overlay-title">Paused</p>
                 <button id="btn-resume-overlay" class="btn btn--primary" type="button">Resume</button>
+              </div>
+            </div>
+            <div id="crash-overlay" class="screen-overlay crash-overlay" hidden>
+              <div class="overlay-card crash-card">
+                <p class="crash-title">Emulator Stopped Unexpectedly</p>
+                <p id="crash-overlay-message" class="small muted">A debug replay bundle was captured automatically.</p>
+                <div class="row-actions">
+                  <button id="btn-crash-download-debug" class="btn btn--primary btn--sm" type="button">
+                    Download Debug Info (.zip)
+                  </button>
+                  <button id="btn-crash-back-library" class="btn btn--secondary btn--sm" type="button">
+                    Back to Library
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -335,6 +357,44 @@
             </label>
 
             <div id="gamepad-mapping-list" class="mapping-list"></div>
+          </section>
+
+          <!-- Debug & Deterministic Replay Bundle -->
+          <section id="settings-debug-section" class="settings-section">
+            <h3>Debug &amp; Replay</h3>
+            <p id="debug-replay-status" class="muted small">
+              Rolling replay buffer starts automatically when a game is running.
+            </p>
+
+            <label class="setting-row">
+              <span>Replay Buffer RAM Cap</span>
+              <select id="setting-replay-budget-mb">
+                <option value="8">8 MB (Min ~30s)</option>
+                <option value="16">16 MB (~60s)</option>
+                <option value="32">32 MB (Default, ~120s)</option>
+                <option value="64">64 MB (High Detail, ~120s)</option>
+              </select>
+            </label>
+
+            <div class="row-actions">
+              <button id="btn-download-debug" class="btn btn--primary btn--sm" type="button">
+                Download Debug Info (.zip)
+              </button>
+              <button id="btn-toggle-video-record" class="btn btn--secondary btn--sm" type="button">
+                Start Recording
+              </button>
+              <button id="btn-download-video" class="btn btn--secondary btn--sm" type="button" hidden>
+                Download Recording
+              </button>
+            </div>
+
+            <p id="video-record-status" class="muted small" hidden></p>
+
+            <p class="tip-box small">
+              <strong>Privacy note:</strong> The debug ZIP includes cartridge <code>.sav</code> backup data and
+              emulator RAM snapshots so bugs can be replayed deterministically. Your ROM binary is
+              <strong>never</strong> included (only ROM title, game code, and SHA-256).
+            </p>
           </section>
 
           <!-- Keyboard Reference -->
