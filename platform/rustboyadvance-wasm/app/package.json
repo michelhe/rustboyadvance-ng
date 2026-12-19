@@ -1,27 +1,18 @@
 {
-  "name": "rustboyadvance-wasm",
-  "collaborators": [
-    "Michel Heily <michelheily@gmail.com>"
-  ],
-  "version": "0.1.0",
-  "main": "index.js",
-  "bin": {
-    "create-wasm-app": ".bin/create-wasm-app.js"
-  },
+  "name": "rustboyadvance-pwa",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
   "scripts": {
-    "build": "webpack --config webpack.config.js",
-    "start": "webpack-dev-server",
-    "test": "node --test"
-  },
-  "dependencies": {
-    "rustboyadvance-wasm": "file:../pkg"
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "devDependencies": {
-    "copy-webpack-plugin": "^5.0.0",
-    "favicons-webpack-plugin": "^3.0.1",
-    "hello-wasm-pack": "^0.1.0",
-    "webpack": "^4.29.3",
-    "webpack-cli": "^3.1.0",
-    "webpack-dev-server": "^3.1.5"
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^5.1.2"
   }
 }

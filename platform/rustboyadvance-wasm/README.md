@@ -1,69 +1,36 @@
-<div align="center">
+# RustBoyAdvance WebAssembly PWA
 
-  <h1><code>wasm-pack-template</code></h1>
+Installable iOS Safari and desktop Progressive Web App for `rustboyadvance-core` compiled to WebAssembly.
 
-  <strong>A template for kick starting a Rust and WebAssembly project using <a href="https://github.com/rustwasm/wasm-pack">wasm-pack</a>.</strong>
+## Features
 
-  <p>
-    <a href="https://travis-ci.org/rustwasm/wasm-pack-template"><img src="https://img.shields.io/travis/rustwasm/wasm-pack-template.svg?style=flat-square" alt="Build Status" /></a>
-  </p>
+- Single-threaded WebAssembly (`wasm-pack --target web --release`) with Vite + TypeScript frontend.
+- Offline-capable Service Worker precaching the app shell, `.wasm`, `audio-worklet.js`, manifest, and opaque PNG icons.
+- iOS Safari standalone PWA support (`viewport-fit=cover`, safe-area insets, portrait & landscape handheld layouts, multi-touch D-pad with diagonal thumb sliding).
+- Bluetooth gamepad support (`navigator.getGamepads()` polled every frame, D-pad + left stick deadzone, auto-hide virtual controls, customizable button mapping with DualSense/iOS `Select` remap).
+- iOS Web Audio playback via `AudioWorklet` ring buffer, `navigator.audioSession.type = 'playback'`, silent-switch unlock, and `visibilitychange` suspend/resume.
+- IndexedDB storage for GBA BIOS, `.gba`/`.zip` ROM library, automatic `.sav` backup persistence (SRAM/Flash/EEPROM), `.sav` import/export, and 3 quick save-state slots.
 
-  <h3>
-    <a href="https://rustwasm.github.io/docs/wasm-pack/tutorials/npm-browser-packages/index.html">Tutorial</a>
-    <span> | </span>
-    <a href="https://discordapp.com/channels/442252698964721669/443151097398296587">Chat</a>
-  </h3>
+## Local Build & Development
 
-  <sub>Built with 🦀🕸 by <a href="https://rustwasm.github.io/">The Rust and WebAssembly Working Group</a></sub>
-</div>
+1. Build the WebAssembly package:
 
-## About
-
-[**📚 Read this template tutorial! 📚**][template-docs]
-
-This template is designed for compiling Rust libraries into WebAssembly and
-publishing the resulting package to NPM.
-
-Be sure to check out [other `wasm-pack` tutorials online][tutorials] for other
-templates and usages of `wasm-pack`.
-
-[tutorials]: https://rustwasm.github.io/docs/wasm-pack/tutorials/index.html
-[template-docs]: https://rustwasm.github.io/docs/wasm-pack/tutorials/npm-browser-packages/index.html
-
-## 🚴 Usage
-
-### 🐑 Use `cargo generate` to Clone this Template
-
-[Learn more about `cargo generate` here.](https://github.com/ashleygwilliams/cargo-generate)
-
-```
-cargo generate --git https://github.com/rustwasm/wasm-pack-template.git --name my-project
-cd my-project
+```bash
+wasm-pack build platform/rustboyadvance-wasm --target web --release
 ```
 
-### 🛠️ Build with `wasm-pack build`
+2. Install frontend dependencies, run unit tests, and start Vite:
 
-```
-wasm-pack build
-```
-
-### 🔬 Test in Headless Browsers with `wasm-pack test`
-
-```
-wasm-pack test --headless --firefox
+```bash
+cd platform/rustboyadvance-wasm/app
+npm install
+npm test
+npm run dev
 ```
 
-### 🎁 Publish to NPM with `wasm-pack publish`
+3. Production build & preview:
 
+```bash
+npm run build
+npm run preview
 ```
-wasm-pack publish
-```
-
-## 🔋 Batteries Included
-
-* [`wasm-bindgen`](https://github.com/rustwasm/wasm-bindgen) for communicating
-  between WebAssembly and JavaScript.
-* [`console_error_panic_hook`](https://github.com/rustwasm/console_error_panic_hook)
-  for logging panic messages to the developer console.
-* [`wee_alloc`](https://github.com/rustwasm/wee_alloc), an allocator optimized
-  for small code size.
