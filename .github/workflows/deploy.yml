@@ -1,39 +1,107 @@
-name: Deploy
+name: Deploy Web PWA
 
 on:
   push:
     branches:
       - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-web-pwa-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  deploy-web-app:
+  build-web-app:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
-      - name: Checkout 🛎️
-        uses: actions/checkout@master
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry, git, and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-wasm-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-wasm-cargo-
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
 
       - name: Setup Node.js
-        uses: actions/setup-node@v1
-
-      - name: Setup wasm-pack
-        run: |
-          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh -s -- -f
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: platform/rustboyadvance-wasm/app/package-lock.json
 
       - name: Build rustboyadvance-wasm
-        run: |
-          wasm-pack build platform/rustboyadvance-wasm  --release -- --features "wee_alloc"
+        run: wasm-pack build platform/rustboyadvance-wasm --target web --release
 
-      - name: Build WebApp
-        run: |
-          cd ./platform/rustboyadvance-wasm/app
-          npm install
-          npm run build
+      - name: Install frontend dependencies
+        working-directory: platform/rustboyadvance-wasm/app
+        run: npm ci
 
-      - name: "Deploy 🚀"
-        uses: peaceiris/actions-gh-pages@v3
+      - name: Run frontend unit tests
+        working-directory: platform/rustboyadvance-wasm/app
+        run: npm test
+
+      - name: Build Vite PWA bundle
+        working-directory: platform/rustboyadvance-wasm/app
+        run: npm run build
+
+      - name: Verify PWA build output
+        working-directory: platform/rustboyadvance-wasm/app
+        run: |
+          test -f dist/index.html
+          test -f dist/manifest.webmanifest
+          test -f dist/sw.js
+          test -f dist/audio-worklet.js
+          test -f dist/icons/apple-touch-icon-180.png
+          test -f dist/icons/icon-192.png
+          test -f dist/icons/icon-512.png
+          test -f dist/icons/icon-maskable-512.png
+          ls dist/assets/*.wasm
+
+      - name: Upload built PWA artifact
+        uses: actions/upload-artifact@v4
         with:
-          github_token: '${{ secrets.ACCESS_TOKEN }}'
+          name: rustboyadvance-pwa-dist
+          path: platform/rustboyadvance-wasm/app/dist
+          retention-days: 7
+
+  deploy-gh-pages:
+    needs: build-web-app
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built PWA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rustboyadvance-pwa-dist
+          path: platform/rustboyadvance-wasm/app/dist
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: gh-pages
           publish_dir: ./platform/rustboyadvance-wasm/app/dist
           keep_files: false
