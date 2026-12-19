@@ -206,4 +206,48 @@ describe('FullscreenController (landscape + gamepad fullscreen & 5s tap overlay)
     detector.reset();
     expect(detector.poll([makePad([10, 11])], rebound)).toBe(false);
   });
+
+  it('pins fullscreen overlay while dragging rewind scrub bar and resumes 5s auto-hide on release or exits cleanly on rotate', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter } = makeAdapter({ supported: false });
+      const cleanupReasons: string[] = [];
+      const ctrl = new FullscreenController({
+        adapter,
+        isIosDevice: true,
+        autoHideMs: OVERLAY_AUTO_HIDE_MS,
+        onExitCleanup: (reason) => cleanupReasons.push(reason),
+      });
+      ctrl.updateConditions({ inGame: true, isLandscape: true, gamepadConnected: true });
+      await ctrl.enter();
+
+      // User taps screen to reveal overlay, then starts dragging scrub bar -> pin overlay
+      ctrl.handleUserTap();
+      expect(ctrl.getState().overlayVisible).toBe(true);
+      ctrl.setOverlayPinned(true);
+
+      // Even after 10 seconds of dragging, overlay stays visible
+      vi.advanceTimersByTime(10_000);
+      expect(ctrl.getState().overlayVisible).toBe(true);
+
+      // Release scrub bar -> unpin and reset 5s timer
+      ctrl.setOverlayPinned(false);
+      ctrl.resetOverlayTimer();
+      vi.advanceTimersByTime(4_900);
+      expect(ctrl.getState().overlayVisible).toBe(true);
+      vi.advanceTimersByTime(200);
+      expect(ctrl.getState().overlayVisible).toBe(false);
+
+      // Rotating to portrait mid-scrub exits fullscreen cleanly and clears pinned state
+      ctrl.handleUserTap();
+      ctrl.setOverlayPinned(true);
+      ctrl.updateConditions({ isLandscape: false });
+      expect(ctrl.getState().active).toBe(false);
+      expect(ctrl.getState().overlayVisible).toBe(false);
+      expect(cleanupReasons).toEqual(['portrait']);
+      ctrl.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

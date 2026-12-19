@@ -13,6 +13,8 @@ class GbaAudioProcessor extends AudioWorkletProcessor {
     this.available = 0;
     this.lastLeft = 0;
     this.lastRight = 0;
+    this.fadeInRemaining = 0;
+    this.fadeInTotal = 96; // ~2ms smooth fade-in after clear/flush to prevent resume clicks
 
     this.port.onmessage = (event) => {
       const msg = event.data;
@@ -20,8 +22,9 @@ class GbaAudioProcessor extends AudioWorkletProcessor {
         this.readIndex = 0;
         this.writeIndex = 0;
         this.available = 0;
-        this.lastLeft = 0;
-        this.lastRight = 0;
+        // Preserve lastLeft/lastRight so the underrun decay smoothly ramps to zero
+        // without a single-sample discontinuity click, and arm a 2ms fade-in on resume.
+        this.fadeInRemaining = this.fadeInTotal;
         return;
       }
 
@@ -77,10 +80,16 @@ class GbaAudioProcessor extends AudioWorkletProcessor {
 
     for (let i = 0; i < frames; i++) {
       if (this.available >= 2) {
-        const l = this.buffer[this.readIndex];
-        const r = this.buffer[(this.readIndex + 1) % this.capacity];
+        let l = this.buffer[this.readIndex];
+        let r = this.buffer[(this.readIndex + 1) % this.capacity];
         this.readIndex = (this.readIndex + 2) % this.capacity;
         this.available -= 2;
+        if (this.fadeInRemaining > 0) {
+          const gain = 1 - this.fadeInRemaining / this.fadeInTotal;
+          l *= gain;
+          r *= gain;
+          this.fadeInRemaining -= 1;
+        }
         this.lastLeft = l;
         this.lastRight = r;
         left[i] = l;

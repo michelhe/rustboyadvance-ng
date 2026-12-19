@@ -4,8 +4,11 @@ export type GamepadButtonBindings = Record<GbaKeyName, number[]>;
 
 export interface GamepadConfig {
   bindings: GamepadButtonBindings;
+  rewindButtons: number[];
   deadzone: number;
 }
+
+export const DEFAULT_GAMEPAD_REWIND_BUTTON = 7; // R2 / RT (non-conflicting with L2=Select alt & L3+R3=Fullscreen)
 
 export interface GamepadStatus {
   connected: boolean;
@@ -49,6 +52,7 @@ export function formatGamepadButton(index: number): string {
 export function createDefaultGamepadConfig(): GamepadConfig {
   return {
     deadzone: 0.3,
+    rewindButtons: [DEFAULT_GAMEPAD_REWIND_BUTTON],
     bindings: {
       A: [1],
       B: [0],
@@ -86,6 +90,7 @@ export function cloneGamepadConfig(config: GamepadConfig): GamepadConfig {
   }
   return {
     deadzone: config.deadzone,
+    rewindButtons: [...(config.rewindButtons ?? [DEFAULT_GAMEPAD_REWIND_BUTTON])],
     bindings,
   };
 }
@@ -100,6 +105,7 @@ export function normalizeGamepadConfig(raw?: Partial<GamepadConfig> | null): Gam
       : defaults.deadzone;
 
   const bindings = {} as GamepadButtonBindings;
+  const boundToKeys = new Set<number>();
   for (const key of ALL_GBA_KEYS) {
     const candidate = raw.bindings?.[key];
     if (Array.isArray(candidate) && candidate.every((n) => Number.isInteger(n) && n >= 0 && n <= 31)) {
@@ -107,9 +113,20 @@ export function normalizeGamepadConfig(raw?: Partial<GamepadConfig> | null): Gam
     } else {
       bindings[key] = [...defaults.bindings[key]];
     }
+    for (const b of bindings[key]) boundToKeys.add(b);
   }
 
-  return { deadzone, bindings };
+  let rewindButtons: number[];
+  if (
+    Array.isArray(raw.rewindButtons) &&
+    raw.rewindButtons.every((n) => Number.isInteger(n) && n >= 0 && n <= 31)
+  ) {
+    rewindButtons = Array.from(new Set(raw.rewindButtons)).filter((b) => !boundToKeys.has(b));
+  } else {
+    rewindButtons = defaults.rewindButtons.filter((b) => !boundToKeys.has(b));
+  }
+
+  return { deadzone, rewindButtons, bindings };
 }
 
 export interface GamepadLike {
@@ -184,6 +201,27 @@ export function readGamepadKeyMask(
 }
 
 /**
+ * Pure helper: returns true if any configured gamepad Rewind button is currently held
+ * on any connected controller.
+ */
+export function isGamepadRewindHeld(
+  gamepads: ReadonlyArray<GamepadLike | null | undefined>,
+  config: GamepadConfig,
+): boolean {
+  const buttons = config.rewindButtons;
+  if (!buttons || buttons.length === 0) return false;
+  for (const pad of gamepads) {
+    if (!pad || !pad.connected) continue;
+    for (let i = 0; i < buttons.length; i++) {
+      if (isButtonPressed(pad.buttons[buttons[i]])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Assigns a primary button index to a GBA key while preserving optional alternate bindings
  * (or replacing all bindings when `keepAlternates` is false).
  */
@@ -194,6 +232,8 @@ export function remapGamepadButton(
   options: { addAlternate?: boolean } = {},
 ): GamepadConfig {
   const next = cloneGamepadConfig(config);
+  // Remove buttonIndex from rewindButtons so remapping a GBA key never triggers rewind.
+  next.rewindButtons = next.rewindButtons.filter((b) => b !== buttonIndex);
   if (options.addAlternate) {
     const existing = next.bindings[key];
     if (!existing.includes(buttonIndex)) {
@@ -209,6 +249,25 @@ export function remapGamepadButton(
     }
   }
   next.bindings[key] = [buttonIndex];
+  return next;
+}
+
+/**
+ * Assigns a dedicated non-conflicting gamepad button to Hold-to-Rewind (or clears it when null).
+ */
+export function remapGamepadRewindButton(
+  config: GamepadConfig,
+  buttonIndex: number | null,
+): GamepadConfig {
+  const next = cloneGamepadConfig(config);
+  if (buttonIndex === null) {
+    next.rewindButtons = [];
+    return next;
+  }
+  for (const key of ALL_GBA_KEYS) {
+    next.bindings[key] = next.bindings[key].filter((b) => b !== buttonIndex);
+  }
+  next.rewindButtons = [buttonIndex];
   return next;
 }
 
@@ -265,6 +324,11 @@ export class GamepadManager {
 
   getConnectedGamepadIds(): string[] {
     return this.getConnectedPads().map((p) => p.id || `Controller ${p.index + 1}`);
+  }
+
+  isRewindHeld(): boolean {
+    if (this.captureCallback) return false;
+    return isGamepadRewindHeld(this.getConnectedPads(), this.config);
   }
 
   onStatusChange(listener: (status: GamepadStatus) => void): () => void {

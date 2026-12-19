@@ -71,6 +71,8 @@ export interface AppSettings {
   muted: boolean;
   gamepad: GamepadConfig;
   replayBufferCapMb: number;
+  rewindEnabled: boolean;
+  rewindSpeed: number;
 }
 
 export function createDefaultSettings(): AppSettings {
@@ -82,6 +84,8 @@ export function createDefaultSettings(): AppSettings {
     muted: false,
     gamepad: createDefaultGamepadConfig(),
     replayBufferCapMb: 32,
+    rewindEnabled: true,
+    rewindSpeed: 2,
   };
 }
 
@@ -93,6 +97,13 @@ export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSetting
     typeof rawBudget === 'number' && Number.isFinite(rawBudget)
       ? Math.max(8, Math.min(64, Math.round(rawBudget)))
       : defaults.replayBufferCapMb;
+  const rewindSpeed =
+    typeof raw.rewindSpeed === 'number' &&
+    Number.isFinite(raw.rewindSpeed) &&
+    raw.rewindSpeed >= 2 &&
+    raw.rewindSpeed <= 4
+      ? Math.floor(raw.rewindSpeed)
+      : defaults.rewindSpeed;
   return {
     skipBios: typeof raw.skipBios === 'boolean' ? raw.skipBios : defaults.skipBios,
     touchControlsMode:
@@ -114,6 +125,9 @@ export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSetting
     muted: typeof raw.muted === 'boolean' ? raw.muted : defaults.muted,
     gamepad: normalizeGamepadConfig(raw.gamepad),
     replayBufferCapMb,
+    rewindEnabled:
+      typeof raw.rewindEnabled === 'boolean' ? raw.rewindEnabled : defaults.rewindEnabled,
+    rewindSpeed,
   };
 }
 

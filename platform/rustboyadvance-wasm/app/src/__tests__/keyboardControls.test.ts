@@ -7,6 +7,7 @@ function makeKeyEvent(
   init: {
     code?: string;
     key?: string;
+    repeat?: boolean;
     metaKey?: boolean;
     ctrlKey?: boolean;
     altKey?: boolean;
@@ -15,6 +16,7 @@ function makeKeyEvent(
   const ev = new Event(type, { cancelable: true }) as Event & Record<string, unknown>;
   ev.code = init.code ?? '';
   ev.key = init.key ?? '';
+  ev.repeat = init.repeat ?? false;
   ev.metaKey = init.metaKey ?? false;
   ev.ctrlKey = init.ctrlKey ?? false;
   ev.altKey = init.altKey ?? false;
@@ -105,6 +107,48 @@ describe('KeyboardControls stuck-key regression coverage', () => {
 
     target.dispatchEvent(makeKeyEvent('keyup', { code: '', key: 'ArrowUp' }));
     expect(kb.getMask()).toBe(0);
+    kb.destroy();
+  });
+
+  it('supports KeyR hold-to-rewind without key-repeat spam, ignores Cmd/Ctrl+R, and releases cleanly on modal/Meta/clearAll', () => {
+    const target = new EventTarget();
+    let active = true;
+    const states: boolean[] = [];
+    const kb = new KeyboardControls(target, {
+      isActive: () => active,
+      onRewindChange: (held) => states.push(held),
+    });
+
+    // Cmd+R / Ctrl+R browser reload shortcuts must not trigger rewind
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyR', key: 'r', metaKey: true }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyR', key: 'r', ctrlKey: true }));
+    expect(states).toEqual([]);
+    expect(kb.isRewindHeld()).toBe(false);
+
+    // Holding R triggers once even with OS key repeat
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyR', key: 'r' }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyR', key: 'r', repeat: true }));
+    expect(states).toEqual([true]);
+    expect(kb.isRewindHeld()).toBe(true);
+    expect(kb.getMask()).toBe(0); // R is rewind, never leaks a GBA button
+
+    // Releasing R exits rewind
+    target.dispatchEvent(makeKeyEvent('keyup', { code: 'KeyR', key: 'r' }));
+    expect(states).toEqual([true, false]);
+    expect(kb.isRewindHeld()).toBe(false);
+
+    // Ignored when modal is open (isActive = false)
+    active = false;
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyR', key: 'r' }));
+    expect(states).toEqual([true, false]);
+
+    // Held R releases cleanly on Meta press / clearAll
+    active = true;
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyR', key: 'r' }));
+    expect(kb.isRewindHeld()).toBe(true);
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'MetaLeft', key: 'Meta', metaKey: true }));
+    expect(kb.isRewindHeld()).toBe(false);
+    expect(states).toEqual([true, false, true, false]);
     kb.destroy();
   });
 });

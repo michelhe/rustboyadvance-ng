@@ -372,3 +372,299 @@ fn test_register_and_memory_dumps() {
     assert_eq!(gba.get_oam().len(), 1024);
     assert_eq!(gba.get_palette_ram().len(), 1024);
 }
+
+/// Build a synthetic ROM with detected 32KB SRAM (`SRAM_V113`) that writes a non-zero
+/// byte to SRAM[0] whenever Start (KEYINPUT bit 3 == 0) is held during VBlank.
+fn build_synthetic_sram_rom() -> Vec<u8> {
+    let mut sram_rom = vec![0u8; 0x1000];
+    let entry_branch = arm_branch(0xE, 48);
+    sram_rom[0..4].copy_from_slice(&entry_branch.to_le_bytes());
+    sram_rom[0xA0..0xAC].copy_from_slice(b"REWINDSRAM\0\0");
+    sram_rom[0xAC..0xB0].copy_from_slice(b"RWSR");
+    sram_rom[0xB2] = 0x96;
+    let mut chk: u8 = 0;
+    for &b in &sram_rom[0xA0..0xBD] {
+        chk = chk.wrapping_sub(b);
+    }
+    sram_rom[0xBD] = chk.wrapping_sub(0x19);
+    sram_rom[0x0800..0x0809].copy_from_slice(b"SRAM_V113");
+
+    // ARM code at 0xC0:
+    // r4 = 0x0400_0000 (IO), r5 = 0x0600_0000 (VRAM), r6 = 0x0E00_0000 (SRAM),
+    // r10 = 0x0400_0100 (KEYINPUT at +0x30), r8 = frame counter / accumulator.
+    let mut code: Vec<u32> = vec![
+        arm_mov_imm(4, 0x04, 4),       // r4 = 0x0400_0000
+        arm_mov_imm(5, 0x06, 4),       // r5 = 0x0600_0000
+        arm_mov_imm(6, 0x0E, 4),       // r6 = 0x0E00_0000 (SRAM)
+        arm_mov_imm(0, 0x03, 0),       // DISPCNT Mode 3 + BG2
+        arm_orr_imm(0, 0, 0x04, 12),   // 0x0403
+        arm_strh_imm(0, 4, 0x00),      // DISPCNT
+        arm_add_imm(10, 4, 0x00),      // r10 = 0x0400_0000
+        arm_orr_imm(10, 10, 0x01, 12), // r10 = 0x0400_0100
+        arm_mov_imm(8, 1, 0),          // r8 = 1
+    ];
+
+    let loop_start = code.len();
+    let wait_vblank = code.len();
+    code.push(arm_ldrh_imm(0, 4, 0x06));
+    code.push(arm_cmp_imm(0, 160));
+    code.push(arm_branch(0x1, wait_vblank as i32 - code.len() as i32));
+
+    // Read KEYINPUT (active-low): bit 3 == 0 means Start is pressed.
+    code.push(arm_ldrh_imm(1, 10, 0x30));
+    code.push(arm_add_imm(8, 8, 1));
+    code.push(arm_eor_reg(8, 8, 1));
+    // Draw r8 to VRAM[0] so framebuffer visibly reflects state
+    code.push(arm_strh_imm(8, 5, 0x00));
+
+    // TST r1, #8 (0xE311_0008): if Z==1 (Start pressed), store r8 low byte into SRAM[0]
+    code.push(0xE311_0008); // TST r1, #8
+    code.push(0x05C6_8000); // STRBEQ r8, [r6, #0]
+    // Also mirror SRAM[0] back into VRAM[2] so framebuffer depends on SRAM contents
+    code.push(0xE5D6_2000); // LDRB r2, [r6, #0]
+    code.push(arm_strh_imm(2, 5, 0x02));
+
+    let wait_draw = code.len();
+    code.push(arm_ldrh_imm(0, 4, 0x06));
+    code.push(arm_cmp_imm(0, 160));
+    code.push(arm_branch(0x0, wait_draw as i32 - code.len() as i32));
+    code.push(arm_branch(0xE, loop_start as i32 - code.len() as i32));
+
+    for (i, word) in code.iter().enumerate() {
+        let off = 0xC0 + i * 4;
+        sram_rom[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    sram_rom
+}
+
+#[test]
+fn test_rewind_resume_determinism_matches_framebuffer_hash_and_state() {
+    let rom = build_synthetic_test_rom();
+    let mut live = make_gba(&rom);
+
+    // Warm up 20 frames.
+    for f in 0..20u16 {
+        apply_pressed_mask(&mut live, (f * 3) & 0x03ff);
+        live.frame();
+    }
+
+    // Simulated rolling replay buffer with 60-frame (1s) keyframes.
+    let mut keyframes: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut input_log: Vec<u16> = Vec::new();
+
+    // Run 180 frames forward (3 seconds) with varied inputs.
+    for f in 0..180usize {
+        if f % 60 == 0 {
+            keyframes.push((f, live.save_state().expect("keyframe save_state")));
+        }
+        let mask = ((f as u16).wrapping_mul(13).wrapping_add(5)) & 0x03ff;
+        input_log.push(mask);
+        apply_pressed_mask(&mut live, mask);
+        live.frame();
+    }
+
+    let abandoned_future_hash = live.framebuffer_sha256_hex();
+
+    // Define the new timeline branch inputs to apply after rewinding to frame 75.
+    let rewind_target: usize = 75;
+    let new_branch_inputs: Vec<u16> = (0..105u16)
+        .map(|i| match i % 5 {
+            0 => 1 << 0,              // A
+            1 => 1 << 5,              // Left
+            2 => (1 << 5) | (1 << 1), // Left + B
+            3 => 1 << 7,              // Down
+            _ => 0,
+        })
+        .collect();
+
+    // Build an independent reference GBA that NEVER visited frames 75..180:
+    // restore keyframe 0, play original inputs 0..75, then play new_branch_inputs.
+    let mut reference = GameBoyAdvance::from_saved_state(
+        &keyframes[0].1,
+        vec![0u8; 0x4000].into_boxed_slice(),
+        rom.clone().into_boxed_slice(),
+        NullAudio::new(),
+    )
+    .expect("reference from_saved_state");
+    for &mask in &input_log[..rewind_target] {
+        apply_pressed_mask(&mut reference, mask);
+        reference.frame();
+    }
+    for &mask in &new_branch_inputs {
+        apply_pressed_mask(&mut reference, mask);
+        reference.frame();
+    }
+    let expected_branch_hash = reference.framebuffer_sha256_hex();
+    let expected_branch_fb = reference.get_frame_buffer().to_vec();
+    let expected_branch_iwram = reference.get_iwram().to_vec();
+    let expected_branch_ewram = reference.get_ewram().to_vec();
+    let expected_branch_vram = reference.get_vram().to_vec();
+    let expected_branch_cpu = reference.dump_cpu_registers_json();
+    let expected_branch_ppu = reference.dump_ppu_registers_json();
+    let expected_branch_apu = reference.dump_apu_registers_json();
+
+    assert_ne!(
+        abandoned_future_hash, expected_branch_hash,
+        "new timeline branch should diverge from abandoned future"
+    );
+
+    // Now perform rewind on `live` (which is currently at frame 180):
+    // 1. Locate latest keyframe <= rewind_target (frame 60).
+    let &(kf_frame, ref kf_bytes) = keyframes
+        .iter()
+        .rev()
+        .find(|(f, _)| *f <= rewind_target)
+        .expect("keyframe <= target");
+    assert_eq!(kf_frame, 60);
+
+    // 2. Restore keyframe and replay exact segment [60..75] (measure seek latency).
+    let t_seek = Instant::now();
+    live.restore_state(kf_bytes).expect("rewind restore_state");
+    for &mask in &input_log[kf_frame..rewind_target] {
+        apply_pressed_mask(&mut live, mask);
+        live.frame();
+    }
+    let seek_15f_elapsed = t_seek.elapsed();
+
+    // 3. Truncate abandoned future in the rolling buffer at frame 75.
+    keyframes.retain(|(f, _)| *f <= rewind_target);
+    input_log.truncate(rewind_target);
+
+    // 4. Resume normal gameplay with `new_branch_inputs`, continuing to log into the same buffer.
+    for &mask in &new_branch_inputs {
+        input_log.push(mask);
+        apply_pressed_mask(&mut live, mask);
+        live.frame();
+    }
+
+    // 5. Verify bit-exact match with independent reference run.
+    assert_eq!(
+        live.framebuffer_sha256_hex(),
+        expected_branch_hash,
+        "rewind-resume final framebuffer SHA-256 must match reference bit-for-bit"
+    );
+    assert_eq!(live.get_frame_buffer(), expected_branch_fb.as_slice());
+    assert_eq!(live.get_iwram(), expected_branch_iwram.as_slice());
+    assert_eq!(live.get_ewram(), expected_branch_ewram.as_slice());
+    assert_eq!(live.get_vram(), expected_branch_vram.as_slice());
+    assert_eq!(live.dump_cpu_registers_json(), expected_branch_cpu);
+    assert_eq!(live.dump_ppu_registers_json(), expected_branch_ppu);
+    assert_eq!(live.dump_apu_registers_json(), expected_branch_apu);
+
+    // 6. Verify cold replay from truncated buffer (start keyframe + truncated+resumed input_log)
+    // ALSO produces the exact same SHA-256 (proving debug zip determinism across rewind).
+    let mut cold_after_truncate = GameBoyAdvance::from_saved_state(
+        &keyframes[0].1,
+        vec![0u8; 0x4000].into_boxed_slice(),
+        rom.into_boxed_slice(),
+        NullAudio::new(),
+    )
+    .expect("cold replay after truncate");
+    for &mask in &input_log {
+        apply_pressed_mask(&mut cold_after_truncate, mask);
+        cold_after_truncate.frame();
+    }
+    assert_eq!(
+        cold_after_truncate.framebuffer_sha256_hex(),
+        expected_branch_hash,
+        "cold replay from truncated buffer must match final resumed framebuffer SHA-256"
+    );
+
+    // Benchmark a full 60-frame segment replay for report metrics.
+    let t_seg = Instant::now();
+    live.restore_state(&keyframes[0].1).expect("bench restore");
+    for &mask in &input_log[..60] {
+        apply_pressed_mask(&mut live, mask);
+        live.frame();
+    }
+    let seg_60f_elapsed = t_seg.elapsed();
+
+    eprintln!(
+        "[rewind determinism bench] seek_15f={:?}, segment_60f={:?}, hash={}",
+        seek_15f_elapsed, seg_60f_elapsed, expected_branch_hash
+    );
+}
+
+#[test]
+fn test_rewind_rolls_back_cartridge_sram_saves_from_abandoned_future() {
+    let rom = build_synthetic_sram_rom();
+    let mut live = make_gba(&rom);
+    assert!(live.has_backup(), "synthetic SRAM ROM must have backup RAM");
+
+    let mut keyframes: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut input_log: Vec<u16> = Vec::new();
+
+    // Frame 0..30: save initial value into SRAM on frame 10 (Start = bit 3).
+    for f in 0..30usize {
+        if f == 0 {
+            keyframes.push((f, live.save_state().expect("kf 0")));
+        }
+        let mask = if f == 10 { 1 << 3 } else { 0 };
+        input_log.push(mask);
+        apply_pressed_mask(&mut live, mask);
+        live.frame();
+    }
+    let sram_after_first_save = live.export_backup().expect("SRAM export");
+    assert_ne!(
+        sram_after_first_save[0], 0,
+        "first in-game save should write non-zero byte to SRAM[0]"
+    );
+
+    // Capture keyframe at frame 30 and step to frame 45 with no save.
+    keyframes.push((30, live.save_state().expect("kf 30")));
+    input_log.extend(std::iter::repeat_n(0u16, 15));
+    for _ in 30..45usize {
+        apply_pressed_mask(&mut live, 0);
+        live.frame();
+    }
+    let expected_sram_at_45 = live.export_backup().expect("SRAM at 45");
+    assert_eq!(expected_sram_at_45, sram_after_first_save);
+
+    // Abandoned future (frames 45..90): trigger a SECOND in-game save at frame 60.
+    live.clear_backup_dirty();
+    for f in 45..90usize {
+        let mask = if f == 60 { (1 << 3) | (1 << 0) } else { 1 << 1 };
+        input_log.push(mask);
+        apply_pressed_mask(&mut live, mask);
+        live.frame();
+    }
+    let future_sram = live.export_backup().expect("SRAM at 90");
+    assert!(
+        live.is_backup_dirty(),
+        "future save should mark backup dirty"
+    );
+    assert_ne!(
+        future_sram[0], expected_sram_at_45[0],
+        "future save must overwrite SRAM[0]"
+    );
+
+    // Rewind back to frame 45 (before frame 60 save): restore keyframe 30 + replay 30..45.
+    let &(kf_frame, ref kf_bytes) = keyframes
+        .iter()
+        .rev()
+        .find(|(f, _)| *f <= 45)
+        .expect("kf <= 45");
+    assert_eq!(kf_frame, 30);
+    live.restore_state(kf_bytes).expect("restore keyframe 30");
+    for &mask in &input_log[kf_frame..45] {
+        apply_pressed_mask(&mut live, mask);
+        live.frame();
+    }
+
+    let rolled_back_sram = live.export_backup().expect("rolled-back SRAM");
+    assert_eq!(
+        rolled_back_sram, expected_sram_at_45,
+        "rewinding past an in-game save must completely discard the abandoned future .sav write"
+    );
+
+    // Resume 20 frames without pressing Start and verify SRAM remains rolled back.
+    for _ in 0..20 {
+        apply_pressed_mask(&mut live, 0);
+        live.frame();
+    }
+    assert_eq!(
+        live.export_backup().expect("post-resume SRAM"),
+        expected_sram_at_45
+    );
+}

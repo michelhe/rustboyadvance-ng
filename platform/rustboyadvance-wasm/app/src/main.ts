@@ -33,6 +33,7 @@ import {
   formatGamepadButton,
   GamepadManager,
   remapGamepadButton,
+  remapGamepadRewindButton,
 } from './gamepad';
 import {
   ALL_GBA_KEYS,
@@ -41,6 +42,11 @@ import {
 } from './gbaKeys';
 import { KeyboardControls } from './keyboardControls';
 import { RollingReplayBuffer } from './replayBuffer';
+import {
+  RewindController,
+  type RewindStatus,
+  Rgb565CanvasRenderer,
+} from './rewindController';
 import {
   buildSaveFileName,
   computeRomId,
@@ -52,6 +58,7 @@ import {
   validateRomOrZipBytes,
 } from './romUtils';
 import { importSaveForLibraryRom, importSaveIntoActiveGame } from './saveImport';
+import { SaveRollbackCoordinator } from './saveSync';
 import {
   type AppSettings,
   createDefaultSettings,
@@ -124,6 +131,9 @@ class RustBoyAdvanceApp {
   private keyboardControls: KeyboardControls;
   private debugLog = new DebugLogRing(500);
   private replayBuffer = new RollingReplayBuffer();
+  private rewind: RewindController | null = null;
+  private rgb565Renderer = new Rgb565CanvasRenderer();
+  private saveSync: SaveRollbackCoordinator;
   private fullscreen: FullscreenController;
   private gamepadCombo = new GamepadFullscreenComboDetector();
   private videoRecorder: CanvasVideoRecorder;
@@ -146,17 +156,27 @@ class RustBoyAdvanceApp {
   private pausedBeforeModal = false;
   private fastForward = false;
   private lastAutoSaveCheck = 0;
+  private lastScrubUiUpdateMs = 0;
   private lastSaveTime: number | null = null;
   private saveErrorMessage: string | null = null;
-  private remappingKey: GbaKeyName | null = null;
+  private remappingKey: GbaKeyName | 'Rewind' | null = null;
   private pendingImportSaveRomId: string | null = null;
   private toastTimer: number | null = null;
+  private hudRewindPointerId: number | null = null;
+  private rewindSources = {
+    touch: false,
+    keyboard: false,
+    gamepad: false,
+    hudButton: false,
+    scrub: false,
+  };
 
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
 
   constructor() {
     this.storage = typeof indexedDB !== 'undefined' ? new IndexedDbStorage() : new MemoryStorage();
+    this.saveSync = new SaveRollbackCoordinator(this.storage);
     this.canvas = byId<HTMLCanvasElement>('gba-screen');
     const ctx = this.canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Could not acquire 2D canvas context');
@@ -174,6 +194,10 @@ class RustBoyAdvanceApp {
         this.applyFullscreenUi(state);
       },
       onExitCleanup: (reason) => {
+        this.clearPointerRewindSources();
+        if (reason === 'gamepad-disconnect') {
+          this.setRewindSource('gamepad', false);
+        }
         this.releaseAllInputs();
         this.debugLog.logLifecycle(`Fullscreen exited (${reason})`);
       },
@@ -184,6 +208,9 @@ class RustBoyAdvanceApp {
         void this.audio.unlockFromUserGesture();
         this.gamepad.poll();
       },
+      onRewindChange: (held) => {
+        this.setRewindSource('touch', held);
+      },
     });
 
     this.keyboardControls = new KeyboardControls(window, {
@@ -192,11 +219,15 @@ class RustBoyAdvanceApp {
         void this.audio.unlockFromUserGesture();
       },
       onTogglePause: () => {
+        if (this.rewind?.isActive()) return;
         this.setPaused(!this.paused);
       },
       onToggleFastForward: () => {
         this.fastForward = !this.fastForward;
         this.updateFastForwardButton();
+      },
+      onRewindChange: (held) => {
+        this.setRewindSource('keyboard', held);
       },
     });
   }
@@ -232,6 +263,7 @@ class RustBoyAdvanceApp {
       this.settings = await this.storage.getSettings();
     } catch {
       this.storage = new MemoryStorage();
+      this.saveSync = new SaveRollbackCoordinator(this.storage);
       this.settings = createDefaultSettings();
       this.showToast('IndexedDB unavailable; using temporary session storage.', 'error');
     }
@@ -353,6 +385,11 @@ class RustBoyAdvanceApp {
 
   private startGamepadWatcher(): void {
     this.gamepad.onStatusChange((status) => {
+      if (!status.connected) {
+        // Exit gamepad-driven rewind cleanly and ensure zero stuck inputs on disconnect.
+        this.setRewindSource('gamepad', false);
+        this.releaseAllInputs();
+      }
       this.updateGamepadPills(status.connected, status.primaryName);
       this.updateTouchControlsVisibility();
       this.updateSettingsGamepadStatus();
@@ -394,8 +431,227 @@ class RustBoyAdvanceApp {
   private releaseAllInputs(): void {
     this.keyboardControls.clearAll();
     this.touchControls.clearAll();
+    this.clearPointerRewindSources();
     if (this.emulator) {
       this.emulator.set_pressed_keys(0);
+    }
+  }
+
+  private createRewindController(emu: Emulator): RewindController {
+    return new RewindController(
+      this.replayBuffer,
+      {
+        restoreSnapshot: (stateBytes) => emu.restore_snapshot(stateBytes),
+        stepFrameHeadless: (mask) => emu.step_frame_headless(mask),
+        stepFramesHeadless: (inputs) => emu.step_frames_headless(inputs),
+        saveState: () => emu.save_state(),
+        captureFrameRgb565: () => emu.get_framebuffer_rgb565(),
+        renderCurrentFrame: () => {
+          emu.render_frame(this.ctx);
+        },
+        discardAudioSamples: () => emu.discard_audio_samples(),
+      },
+      {
+        speed: this.settings.rewindSpeed,
+        renderRgb565: (pixels) => this.rgb565Renderer.render(pixels, this.ctx),
+      },
+    );
+  }
+
+  private isAnyRewindSourceHeld(): boolean {
+    const s = this.rewindSources;
+    return s.touch || s.keyboard || s.gamepad || s.hudButton || s.scrub;
+  }
+
+  private clearPointerRewindSources(): void {
+    const hadHud = this.rewindSources.hudButton;
+    const hadScrub = this.rewindSources.scrub;
+    this.hudRewindPointerId = null;
+    if (hadHud) {
+      this.setRewindSource('hudButton', false);
+    }
+    if (hadScrub) {
+      this.finishScrubBarDrag();
+    }
+  }
+
+  private setRewindSource(
+    source: 'touch' | 'keyboard' | 'gamepad' | 'hudButton' | 'scrub',
+    held: boolean,
+  ): void {
+    if (this.rewindSources[source] === held) return;
+
+    if (held) {
+      if (
+        !this.settings.rewindEnabled ||
+        !this.emulator ||
+        !this.rewind ||
+        !byId('settings-modal').hidden
+      ) {
+        return;
+      }
+      this.rewindSources[source] = true;
+      if (source !== 'scrub' && !this.rewind.isActive()) {
+        const started = this.rewind.beginHold(this.paused);
+        if (!started) {
+          this.rewindSources[source] = false;
+          this.updateRewindUi();
+          return;
+        }
+        this.onRewindEntered();
+      }
+      this.updateRewindUi();
+      return;
+    }
+
+    this.rewindSources[source] = false;
+    if (!this.isAnyRewindSourceHeld() && this.rewind?.isActive()) {
+      this.commitRewind();
+    } else {
+      this.updateRewindUi();
+    }
+  }
+
+  private onRewindEntered(): void {
+    this.audio.setRewindMuted(true);
+    if (this.emulator) {
+      this.emulator.set_pressed_keys(0);
+      this.emulator.discard_audio_samples();
+    }
+    if (this.paused) {
+      // Temporarily hide pause overlay so the player sees the rewound frames clearly.
+      byId('pause-overlay').hidden = true;
+    }
+  }
+
+  private commitRewind(): void {
+    if (!this.rewind || !this.rewind.isActive()) {
+      this.resetRewindSources();
+      this.audio.setRewindMuted(false);
+      this.updateRewindUi();
+      return;
+    }
+
+    const result = this.rewind.commitAndExit();
+    this.resetRewindSources();
+
+    if (this.fullscreen.getState().active && byId('settings-modal').hidden) {
+      this.fullscreen.setOverlayPinned(false);
+    }
+
+    if (this.emulator) {
+      this.emulator.discard_audio_samples();
+      const { result: saveResult } = this.saveSync.syncAfterRewindCommit(this.emulator);
+      if (saveResult.action === 'restored') {
+        this.lastSaveTime = saveResult.updatedAt;
+        this.updateSaveStatusText();
+      } else if (saveResult.action === 'deleted') {
+        this.lastSaveTime = null;
+        this.updateSaveStatusText();
+      }
+    }
+
+    this.audio.setRewindMuted(false);
+    this.pacer.reset();
+
+    if (result?.wasPausedBeforeRewind && this.paused) {
+      byId('pause-overlay').hidden = false;
+    }
+
+    this.updateRewindUi();
+    this.updateDebugReplayStatusText();
+  }
+
+  private abortRewind(): void {
+    this.rewind?.abort();
+    this.resetRewindSources();
+    this.audio.setRewindMuted(false);
+    if (this.fullscreen.getState().active && byId('settings-modal').hidden) {
+      this.fullscreen.setOverlayPinned(false);
+    }
+    this.updateRewindUi();
+  }
+
+  private resetRewindSources(): void {
+    this.hudRewindPointerId = null;
+    this.rewindSources.touch = false;
+    this.rewindSources.keyboard = false;
+    this.rewindSources.gamepad = false;
+    this.rewindSources.hudButton = false;
+    this.rewindSources.scrub = false;
+  }
+
+  private finishScrubBarDrag(): void {
+    if (!this.rewindSources.scrub) return;
+    this.rewindSources.scrub = false;
+    const scrubber = byId<HTMLInputElement>('rewind-scrubber');
+    scrubber.blur();
+    if (this.fullscreen.getState().active && byId('settings-modal').hidden) {
+      this.fullscreen.setOverlayPinned(false);
+      this.fullscreen.resetOverlayTimer();
+    }
+    if (!this.isAnyRewindSourceHeld() && this.rewind?.isActive()) {
+      this.commitRewind();
+    } else {
+      this.updateRewindUi();
+    }
+  }
+
+  private updateRewindUi(statusOverride?: RewindStatus): void {
+    const scrubBar = byId('rewind-scrub-bar');
+    const touchRewindBtn = byId<HTMLButtonElement>('btn-touch-rewind');
+    const hudRewindBtn = byId<HTMLButtonElement>('btn-hud-rewind');
+    const scrubber = byId<HTMLInputElement>('rewind-scrubber');
+    const boundEl = byId('rewind-window-start');
+    const timeEl = byId('rewind-time-label');
+    const statusPill = byId('rewind-status-pill');
+
+    const enabled = this.settings.rewindEnabled;
+    scrubBar.hidden = !enabled;
+    touchRewindBtn.hidden = !enabled;
+
+    if (!enabled || !this.emulator || !this.rewind) {
+      statusPill.hidden = true;
+      hudRewindBtn.disabled = true;
+      hudRewindBtn.setAttribute('aria-pressed', 'false');
+      hudRewindBtn.classList.remove('is-active');
+      scrubber.disabled = true;
+      boundEl.textContent = '-0.0s';
+      timeEl.textContent = 'Live';
+      return;
+    }
+
+    const status = statusOverride ?? this.rewind.getStatus();
+    const canRewind = status.anchorEndFrame > status.startFrame;
+
+    hudRewindBtn.disabled = !canRewind;
+    hudRewindBtn.setAttribute('aria-pressed', String(status.active));
+    hudRewindBtn.classList.toggle('is-active', status.active);
+
+    scrubber.disabled = !canRewind;
+    scrubber.min = String(status.startFrame);
+    scrubber.max = String(status.anchorEndFrame);
+    if (!this.rewindSources.scrub) {
+      scrubber.value = String(status.currentFrame);
+    }
+
+    boundEl.textContent = `-${status.windowSeconds.toFixed(1)}s`;
+    if (status.active) {
+      const rel = `-${status.relativeSeconds.toFixed(1)}s`;
+      timeEl.textContent = status.clampedAtStart ? `START` : rel;
+      statusPill.hidden = false;
+      statusPill.classList.toggle('rewind-status-pill--clamped', status.clampedAtStart);
+      if (status.clampedAtStart) {
+        statusPill.textContent = `\u21BA START (${rel})`;
+      } else if (status.mode === 'scrubbing') {
+        statusPill.textContent = `\u21BA SCRUB \u00B7 ${rel}`;
+      } else {
+        statusPill.textContent = `\u21BA REW ${status.speed}x \u00B7 ${rel}`;
+      }
+    } else {
+      timeEl.textContent = 'Live';
+      statusPill.hidden = true;
+      statusPill.classList.remove('rewind-status-pill--clamped');
     }
   }
 
@@ -403,9 +659,15 @@ class RustBoyAdvanceApp {
     this.audio.setVolume(this.settings.volume);
     this.audio.setMuted(this.settings.muted);
     this.gamepad.setConfig(this.settings.gamepad);
+    if (!this.settings.rewindEnabled && this.rewind?.isActive()) {
+      this.commitRewind();
+    }
+    this.replayBuffer.setRewindOptimized(this.settings.rewindEnabled);
     this.replayBuffer.setMaxBytes(this.settings.replayBufferCapMb * 1024 * 1024);
+    this.rewind?.setSpeed(this.settings.rewindSpeed);
     this.updateTouchControlsVisibility();
     this.updateFastForwardButton();
+    this.updateRewindUi();
     this.updateVideoRecorderUi();
   }
 
@@ -530,6 +792,7 @@ class RustBoyAdvanceApp {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
       }
+      this.abortRewind();
       this.paused = true;
       this.releaseAllInputs();
       void this.audio.suspend();
@@ -918,6 +1181,7 @@ class RustBoyAdvanceApp {
       const emu = new Emulator(biosBytes, romBytes, this.audio.getSampleRate());
 
       const existingSave = await this.storage.getSave(rom.id);
+      let loadedExistingSaveBytes: Uint8Array | null = null;
       this.saveErrorMessage = null;
       if (existingSave) {
         if (!emu.has_backup()) {
@@ -927,7 +1191,9 @@ class RustBoyAdvanceApp {
           this.showToast(this.saveErrorMessage, 'error');
         } else {
           try {
-            emu.import_backup(new Uint8Array(existingSave.bytes));
+            const existingBytes = new Uint8Array(existingSave.bytes);
+            emu.import_backup(existingBytes);
+            loadedExistingSaveBytes = emu.export_backup() ?? existingBytes;
             this.lastSaveTime = existingSave.updatedAt;
           } catch (err) {
             this.lastSaveTime = null;
@@ -953,11 +1219,20 @@ class RustBoyAdvanceApp {
       this.lastCrashSnapshot = null;
       this.debugLog.clearCrash();
       this.replayBuffer.reset();
+      this.replayBuffer.setRewindOptimized(this.settings.rewindEnabled);
+      this.rewind = this.createRewindController(emu);
+      this.saveSync.beginSession(
+        rom.id,
+        loadedExistingSaveBytes,
+        emu.has_backup() ? (emu.export_backup() ?? null) : null,
+      );
+      this.resetRewindSources();
       this.gamepadCombo.reset();
       this.paused = false;
       this.fastForward = false;
       this.releaseAllInputs();
       this.pacer.reset();
+      this.audio.setRewindMuted(false);
       this.audio.clearBuffer();
 
       void sha256Hex(romBytes).then((digest) => {
@@ -988,6 +1263,7 @@ class RustBoyAdvanceApp {
     this.updateTouchControlsVisibility();
     this.updateSaveStatusText();
     this.updateFullscreenConditions();
+    this.updateRewindUi();
     this.updateVideoRecorderUi();
     this.updateDebugReplayStatusText();
   }
@@ -1007,23 +1283,34 @@ class RustBoyAdvanceApp {
       this.rafId = null;
     }
 
+    if (this.rewind?.isActive()) {
+      this.commitRewind();
+    } else {
+      this.abortRewind();
+    }
+
     this.videoRecorder.abort();
     await this.fullscreen.exit('exit-game');
 
     if (flushSave) {
       this.flushDirtyBackupSync();
     }
+    await this.saveSync.waitForPendingWrites();
+    this.saveSync.endSession();
 
+    this.audio.setRewindMuted(false);
     this.audio.clearBuffer();
     this.releaseAllInputs();
     if (this.emulator) {
       this.emulator.free();
       this.emulator = null;
     }
+    this.rewind = null;
     this.activeRomId = null;
     this.activeRomSha256 = null;
     this.activeRomSizeBytes = 0;
     this.saveErrorMessage = null;
+    this.updateRewindUi();
     this.updateVideoRecorderUi();
     this.updateDebugReplayStatusText();
   }
@@ -1038,8 +1325,9 @@ class RustBoyAdvanceApp {
       if (!this.emulator) return;
 
       const padMask = this.gamepad.poll();
+      const modalHidden = byId('settings-modal').hidden;
       if (
-        byId('settings-modal').hidden &&
+        modalHidden &&
         this.gamepadCombo.poll(this.gamepad.getConnectedPads(), this.settings.gamepad)
       ) {
         if (this.fullscreen.getState().active) {
@@ -1049,11 +1337,26 @@ class RustBoyAdvanceApp {
         }
       }
 
+      // Poll gamepad hold-to-rewind button (exits cleanly if disconnected or modal opens).
+      const padRewindHeld =
+        modalHidden && this.settings.rewindEnabled && this.gamepad.isRewindHeld();
+      this.setRewindSource('gamepad', padRewindHeld);
+
       const touchMask = this.touchControls.getMask();
       const keyboardMask = this.keyboardControls.getMask();
       const combinedMask = sanitizeDpadMask(keyboardMask | touchMask | padMask);
 
-      if (!this.paused) {
+      if (this.rewind?.isActive()) {
+        try {
+          const status = this.rewind.tick();
+          this.updateRewindUi(status);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const stack = err instanceof Error ? err.stack : undefined;
+          this.handleCrash('emulator-error', msg, stack);
+          return;
+        }
+      } else if (!this.paused) {
         this.emulator.set_pressed_keys(combinedMask);
 
         const speed = this.fastForward ? this.settings.fastForwardSpeed : 1;
@@ -1094,6 +1397,11 @@ class RustBoyAdvanceApp {
         const fps = this.pacer.getFps();
         byId('hud-fps').textContent = fps > 0 ? `${fps} FPS` : '-- FPS';
 
+        if (timestamp - this.lastScrubUiUpdateMs >= 200) {
+          this.lastScrubUiUpdateMs = timestamp;
+          this.updateRewindUi();
+        }
+
         if (timestamp - this.lastAutoSaveCheck >= AUTOSAVE_INTERVAL_MS) {
           this.lastAutoSaveCheck = timestamp;
           this.flushDirtyBackupSync();
@@ -1109,25 +1417,22 @@ class RustBoyAdvanceApp {
   /**
    * Synchronously starts persisting dirty cartridge backup RAM to IndexedDB so
    * pagehide / visibilitychange hooks on iOS Safari complete before suspension.
+   * Skipped during active rewind scrubbing so transient frames never touch IndexedDB.
    */
   private flushDirtyBackupSync(force = false): void {
-    if (!this.emulator || !this.activeRomId || !this.emulator.has_backup()) return;
-    if (!force && !this.emulator.is_backup_dirty()) return;
-
-    const bytes = this.emulator.export_backup();
-    if (!bytes) return;
-    this.emulator.clear_backup_dirty();
-    const romId = this.activeRomId;
-    this.lastSaveTime = Date.now();
-    this.updateSaveStatusText();
-
-    void this.storage.putSave(romId, bytes).catch(() => {
-      // Best-effort persistence
-    });
+    if (!this.emulator || !this.activeRomId || this.rewind?.isActive()) return;
+    const { queued, timestamp } = this.saveSync.flushDirtySync(this.emulator, force);
+    if (queued && timestamp !== null) {
+      this.lastSaveTime = timestamp;
+      this.updateSaveStatusText();
+    }
   }
 
   private setPaused(paused: boolean, reason = 'Paused'): void {
     if (!this.emulator) return;
+    if (paused && this.rewind?.isActive()) {
+      this.commitRewind();
+    }
     this.paused = paused;
     const pauseBtn = byId<HTMLButtonElement>('btn-pause');
     const overlay = byId('pause-overlay');
@@ -1175,6 +1480,7 @@ class RustBoyAdvanceApp {
     const bytes = this.emulator.export_backup();
     if (!bytes) return;
     await this.storage.putSave(this.activeRomId, bytes);
+    this.saveSync.recordPersistedBytes(bytes);
     this.emulator.clear_backup_dirty();
     const fileName = buildSaveFileName(this.activeRomTitle, this.activeRomCode);
     triggerBinaryDownload(bytes, fileName);
@@ -1229,6 +1535,7 @@ class RustBoyAdvanceApp {
 
     // Swap in the freshly cold-booted emulator WITHOUT flushing the old emulator's
     // dirty backup, so stale RAM cannot overwrite the newly imported save.
+    this.abortRewind();
     const previousEmulator = this.emulator;
     this.emulator = result.emulator;
     previousEmulator.free();
@@ -1236,10 +1543,15 @@ class RustBoyAdvanceApp {
     this.lastSaveTime = result.updatedAt;
     this.saveErrorMessage = null;
     this.replayBuffer.reset();
+    this.rewind = this.createRewindController(this.emulator);
+    const importedBackup = this.emulator.has_backup() ? (this.emulator.export_backup() ?? null) : null;
+    this.saveSync.beginSession(this.activeRomId, importedBackup, importedBackup);
     this.pacer.reset();
+    this.audio.setRewindMuted(false);
     this.audio.clearBuffer();
     this.releaseAllInputs();
     this.updateSaveStatusText();
+    this.updateRewindUi();
     this.pausedBeforeModal = false;
     this.closeSettingsModal();
     this.debugLog.logLifecycle('Imported .sav and cold-restarted emulator');
@@ -1321,9 +1633,12 @@ class RustBoyAdvanceApp {
       this.emulator.restore_state(stateBytes, backupBytes);
       if (backupBytes) {
         await this.storage.putSave(this.activeRomId, backupBytes);
+        this.saveSync.recordPersistedBytes(backupBytes);
       }
+      this.abortRewind();
       this.replayBuffer.reset();
       this.audio.clearBuffer();
+      this.updateRewindUi();
       this.debugLog.logLifecycle(`Loaded save state Slot ${slot}`);
       this.showToast(`Loaded Slot ${slot}.`, 'success');
       this.closeSettingsModal();
@@ -1333,6 +1648,9 @@ class RustBoyAdvanceApp {
   }
 
   private openSettingsModal(): void {
+    if (this.rewind?.isActive()) {
+      this.commitRewind();
+    }
     this.fullscreen.setOverlayPinned(true);
     const inGame = this.emulator !== null;
     if (inGame) {
@@ -1373,6 +1691,9 @@ class RustBoyAdvanceApp {
     byId<HTMLSelectElement>('setting-touch-mode').value = this.settings.touchControlsMode;
     byId<HTMLInputElement>('setting-skip-bios').checked = this.settings.skipBios;
     byId<HTMLSelectElement>('setting-ff-speed').value = String(this.settings.fastForwardSpeed);
+    byId<HTMLInputElement>('setting-rewind-enabled').checked = this.settings.rewindEnabled;
+    byId<HTMLSelectElement>('setting-rewind-speed').value = String(this.settings.rewindSpeed);
+    byId<HTMLSelectElement>('setting-rewind-speed').disabled = !this.settings.rewindEnabled;
     byId<HTMLSelectElement>('setting-replay-budget-mb').value = String(
       this.settings.replayBufferCapMb,
     );
@@ -1454,6 +1775,79 @@ class RustBoyAdvanceApp {
       row.appendChild(btn);
       container.appendChild(row);
     }
+
+    // Dedicated Hold-to-Rewind gamepad mapping row (non-conflicting with GBA keys)
+    const rewRow = document.createElement('div');
+    rewRow.className = 'mapping-row';
+
+    const rewLeft = document.createElement('div');
+    const rewName = document.createElement('div');
+    rewName.className = 'mapping-key';
+    rewName.textContent = 'Rewind (Hold)';
+
+    const rewBind = document.createElement('div');
+    rewBind.className = 'mapping-binding';
+    const rewButtons = this.settings.gamepad.rewindButtons;
+    rewBind.textContent =
+      rewButtons.length > 0
+        ? rewButtons.map((b) => formatGamepadButton(b)).join(' / ')
+        : 'Unbound';
+
+    rewLeft.appendChild(rewName);
+    rewLeft.appendChild(rewBind);
+
+    const rewActions = document.createElement('div');
+    rewActions.className = 'row-actions';
+
+    const rewBtn = document.createElement('button');
+    rewBtn.type = 'button';
+    const isListeningRew = this.remappingKey === 'Rewind';
+    rewBtn.className = `btn btn--secondary btn--sm ${isListeningRew ? 'mapping-btn--listening' : ''}`;
+    rewBtn.textContent = isListeningRew ? 'Press Button…' : 'Remap';
+    rewBtn.addEventListener('click', () => {
+      if (this.remappingKey === 'Rewind') {
+        this.remappingKey = null;
+        this.gamepad.cancelButtonCapture();
+        this.renderGamepadMappings();
+        return;
+      }
+      this.remappingKey = 'Rewind';
+      this.renderGamepadMappings();
+      this.gamepad.startButtonCapture((buttonIndex) => {
+        this.remappingKey = null;
+        this.settings = {
+          ...this.settings,
+          gamepad: remapGamepadRewindButton(this.settings.gamepad, buttonIndex),
+        };
+        this.applySettingsToRuntime();
+        void this.persistSettings();
+        this.gamepad.pulseHaptics();
+        this.renderGamepadMappings();
+        this.showToast(`Mapped Rewind -> ${formatGamepadButton(buttonIndex)}`, 'success');
+      });
+    });
+
+    const rewClearBtn = document.createElement('button');
+    rewClearBtn.type = 'button';
+    rewClearBtn.className = 'btn btn--ghost btn--sm';
+    rewClearBtn.textContent = 'Clear';
+    rewClearBtn.disabled = rewButtons.length === 0;
+    rewClearBtn.addEventListener('click', () => {
+      this.settings = {
+        ...this.settings,
+        gamepad: remapGamepadRewindButton(this.settings.gamepad, null),
+      };
+      this.applySettingsToRuntime();
+      void this.persistSettings();
+      this.renderGamepadMappings();
+      this.showToast('Cleared gamepad Rewind button.');
+    });
+
+    rewActions.appendChild(rewBtn);
+    rewActions.appendChild(rewClearBtn);
+    rewRow.appendChild(rewLeft);
+    rewRow.appendChild(rewActions);
+    container.appendChild(rewRow);
   }
 
   private bindUiEvents(): void {
@@ -1575,6 +1969,89 @@ class RustBoyAdvanceApp {
       }
     });
 
+    // HUD Hold-to-Rewind button (mouse/touch/fullscreen overlay)
+    const hudRewindBtn = byId<HTMLButtonElement>('btn-hud-rewind');
+    hudRewindBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      void this.audio.unlockFromUserGesture();
+      if (this.fullscreen.getState().active) {
+        this.fullscreen.setOverlayPinned(true);
+        this.fullscreen.resetOverlayTimer();
+      }
+      this.hudRewindPointerId = e.pointerId;
+      try {
+        hudRewindBtn.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore
+      }
+      this.setRewindSource('hudButton', true);
+    });
+    const endHudRewind = (pointerId?: number) => {
+      if (pointerId !== undefined && this.hudRewindPointerId !== null && pointerId !== this.hudRewindPointerId) {
+        return;
+      }
+      if (this.rewindSources.hudButton) {
+        this.hudRewindPointerId = null;
+        this.setRewindSource('hudButton', false);
+        hudRewindBtn.blur();
+        if (this.fullscreen.getState().active && byId('settings-modal').hidden) {
+          this.fullscreen.setOverlayPinned(false);
+          this.fullscreen.resetOverlayTimer();
+        }
+      }
+    };
+    hudRewindBtn.addEventListener('lostpointercapture', (e) => endHudRewind(e.pointerId));
+    window.addEventListener('pointerup', (e) => endHudRewind(e.pointerId));
+    window.addEventListener('pointercancel', (e) => endHudRewind(e.pointerId));
+
+    // Compact Scrub Bar (drag-to-seek across full rolling buffer window)
+    const scrubber = byId<HTMLInputElement>('rewind-scrubber');
+    scrubber.addEventListener('pointerdown', () => {
+      void this.audio.unlockFromUserGesture();
+      if (this.fullscreen.getState().active) {
+        this.fullscreen.setOverlayPinned(true);
+        this.fullscreen.resetOverlayTimer();
+      }
+    });
+    scrubber.addEventListener('input', () => {
+      if (
+        !this.settings.rewindEnabled ||
+        !this.emulator ||
+        !this.rewind ||
+        !byId('settings-modal').hidden
+      ) {
+        return;
+      }
+      if (this.fullscreen.getState().active) {
+        this.fullscreen.setOverlayPinned(true);
+        this.fullscreen.resetOverlayTimer();
+      }
+      const wasActive = this.rewind.isActive();
+      const targetFrame = Number(scrubber.value);
+      this.rewindSources.scrub = true;
+      const started = this.rewind.scrubToFrame(targetFrame, this.paused);
+      if (!started) {
+        this.rewindSources.scrub = false;
+        return;
+      }
+      if (!wasActive) {
+        this.onRewindEntered();
+      }
+      this.updateRewindUi();
+    });
+    scrubber.addEventListener('change', () => {
+      this.finishScrubBarDrag();
+    });
+    scrubber.addEventListener('pointerup', () => {
+      this.finishScrubBarDrag();
+    });
+    scrubber.addEventListener('pointercancel', () => {
+      this.finishScrubBarDrag();
+    });
+    scrubber.addEventListener('blur', () => {
+      this.finishScrubBarDrag();
+    });
+
     // Crash recovery overlay actions
     byId('btn-crash-download-debug').addEventListener('click', () => {
       void this.downloadDebugInfo();
@@ -1663,6 +2140,7 @@ class RustBoyAdvanceApp {
 
     byId('btn-soft-reset').addEventListener('click', () => {
       if (!this.emulator) return;
+      this.abortRewind();
       this.flushDirtyBackupSync();
       this.releaseAllInputs();
       this.emulator.soft_reset();
@@ -1671,6 +2149,7 @@ class RustBoyAdvanceApp {
       }
       this.replayBuffer.reset();
       this.audio.clearBuffer();
+      this.updateRewindUi();
       this.closeSettingsModal();
       this.debugLog.logLifecycle('Emulator soft reset');
       this.showToast('Emulator reset.');
@@ -1703,6 +2182,20 @@ class RustBoyAdvanceApp {
     byId<HTMLSelectElement>('setting-ff-speed').addEventListener('change', (e) => {
       this.settings.fastForwardSpeed = Number((e.target as HTMLSelectElement).value);
       this.updateFastForwardButton();
+      void this.persistSettings();
+    });
+
+    byId<HTMLInputElement>('setting-rewind-enabled').addEventListener('change', (e) => {
+      this.settings.rewindEnabled = (e.target as HTMLInputElement).checked;
+      byId<HTMLSelectElement>('setting-rewind-speed').disabled = !this.settings.rewindEnabled;
+      this.applySettingsToRuntime();
+      this.updateDebugReplayStatusText();
+      void this.persistSettings();
+    });
+
+    byId<HTMLSelectElement>('setting-rewind-speed').addEventListener('change', (e) => {
+      this.settings.rewindSpeed = Number((e.target as HTMLSelectElement).value);
+      this.applySettingsToRuntime();
       void this.persistSettings();
     });
 
@@ -1782,6 +2275,9 @@ class RustBoyAdvanceApp {
         const finalSelect = nextSelect.length > 0 ? nextSelect : [8];
         this.settings.gamepad = {
           ...this.settings.gamepad,
+          rewindButtons: this.settings.gamepad.rewindButtons.filter(
+            (b) => !finalSelect.includes(b),
+          ),
           bindings: {
             ...this.settings.gamepad.bindings,
             Select: finalSelect,
@@ -1796,6 +2292,9 @@ class RustBoyAdvanceApp {
     // iOS Safari / standalone PWA lifecycle & gamepad recovery hooks
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
+        if (this.rewind?.isActive()) {
+          this.commitRewind();
+        }
         this.flushDirtyBackupSync();
         this.releaseAllInputs();
         void this.audio.suspend();
@@ -1809,16 +2308,23 @@ class RustBoyAdvanceApp {
     });
 
     window.addEventListener('pagehide', () => {
+      if (this.rewind?.isActive()) {
+        this.commitRewind();
+      }
       this.flushDirtyBackupSync();
       this.releaseAllInputs();
       void this.audio.suspend();
     });
 
     window.addEventListener('blur', () => {
+      if (this.rewind?.isActive()) {
+        this.commitRewind();
+      }
       this.releaseAllInputs();
     });
 
     window.addEventListener('orientationchange', () => {
+      this.clearPointerRewindSources();
       this.releaseAllInputs();
       this.updateFullscreenConditions();
     });

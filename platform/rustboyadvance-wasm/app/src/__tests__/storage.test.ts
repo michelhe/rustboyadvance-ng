@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createDefaultSettings,
   MemoryStorage,
+  normalizeSettings,
   parseLegacyBiosLocalStorage,
 } from '../storage';
 
@@ -75,5 +77,27 @@ describe('storage & legacy migration helpers', () => {
     expect(await storage.listRoms()).toHaveLength(0);
     expect(await storage.getSave('BPEE-1234')).toBeNull();
     expect(await storage.getSaveState('BPEE-1234', 1)).toBeNull();
+  });
+
+  it('persists and normalizes rewindEnabled, rewindSpeed, and gamepad rewindButtons settings', async () => {
+    const defaults = createDefaultSettings();
+    expect(defaults.rewindEnabled).toBe(true);
+    expect(defaults.rewindSpeed).toBe(2);
+    expect(defaults.gamepad.rewindButtons).toEqual([7]);
+
+    // Invalid/out-of-range values fall back safely
+    const normalized = normalizeSettings({ rewindEnabled: false, rewindSpeed: 99 });
+    expect(normalized.rewindEnabled).toBe(false);
+    expect(normalized.rewindSpeed).toBe(2);
+
+    const storage = new MemoryStorage();
+    await storage.saveSettings({
+      ...defaults,
+      rewindEnabled: false,
+      rewindSpeed: 4,
+    });
+    const loaded = await storage.getSettings();
+    expect(loaded.rewindEnabled).toBe(false);
+    expect(loaded.rewindSpeed).toBe(4);
   });
 });
