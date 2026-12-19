@@ -319,3 +319,80 @@ jobs:
             } catch (err) {
               core.warning(`Unable to post/update PR comment (check permissions): ${err.message}`);
             }
+
+  wasm-test-suite:
+    name: WASM Release Test Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-wasm-test-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-wasm-test-cargo-registry-
+
+      - name: Cache Cargo git index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-wasm-test-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-wasm-test-cargo-git-
+
+      - name: Cache Cargo target directory
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-wasm-test-cargo-target-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-wasm-test-cargo-target-
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache open-source test assets
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rba-test-assets
+          key: rba-test-assets-v1-61158c3ca3
+
+      - name: Download open-source test assets (mGBA suite & Cult-of-GBA BIOS)
+        run: |
+          python3 scripts/ci_test_suite.py \
+            --download-assets \
+            --assets-dir "$HOME/.cache/rba-test-assets"
+
+      - name: Build rustboyadvance-wasm (--release, nodejs target)
+        run: |
+          wasm-pack build platform/rustboyadvance-wasm \
+            --target nodejs \
+            --release \
+            --out-dir "${{ runner.temp }}/wasm-pkg"
+
+      - name: Run WASM release test suite in Node.js
+        run: |
+          node scripts/test_wasm.mjs \
+            --pkg-dir "${{ runner.temp }}/wasm-pkg" \
+            --bios "$HOME/.cache/rba-test-assets/bios.bin" \
+            --suite "$HOME/.cache/rba-test-assets/suite.gba" \
+            --gba-tests-dir external/gba-tests \
+            --regression-roms-dir tests/roms
