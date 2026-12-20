@@ -19,8 +19,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
   <title>RustBoyAdvance</title>
-  <script type="module" crossorigin src="./assets/index-nGf9wbPv.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-BxY24CyO.css">
+  <script type="module" crossorigin src="./assets/index-v7hF-wAO.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-B7_pT9I2.css">
 </head>
 <body>
   <noscript>JavaScript and WebAssembly are required to run RustBoyAdvance.</noscript>
@@ -171,7 +171,7 @@
             <button id="btn-fullscreen" class="hud-btn hud-btn--accent" type="button" title="Fullscreen (Landscape + Gamepad)" aria-pressed="false" hidden>
               Fullscreen
             </button>
-            <button id="btn-fast-forward" class="hud-btn" type="button" title="Fast-Forward (Hold L2/LT or F · Toggle Tab)" aria-pressed="false">
+            <button id="btn-fast-forward" class="hud-btn" type="button" title="Fast Forward" aria-pressed="false">
               1x
             </button>
             <button id="btn-pause" class="hud-btn" type="button" title="Pause" aria-pressed="false">
@@ -225,9 +225,6 @@
             <div id="rewind-status-pill" class="rewind-status-pill mono" aria-live="polite" hidden>
               &#8634; REW 2x &middot; -0.0s
             </div>
-            <div id="ff-status-pill" class="ff-status-pill mono" aria-live="polite" hidden>
-              &raquo; FF 3x
-            </div>
             <div id="pause-overlay" class="screen-overlay" hidden>
               <div class="overlay-card">
                 <p id="pause-overlay-title">Paused</p>
@@ -256,28 +253,16 @@
           <!-- Shoulder Row -->
           <div class="controls-shoulders">
             <button class="vbtn vbtn--shoulder vbtn--l" type="button" data-gba-key="L" aria-label="L Shoulder">L</button>
-            <div class="controls-utility">
-              <button
-                id="btn-touch-rewind"
-                class="vbtn vbtn--rewind"
-                type="button"
-                data-rewind-hold
-                aria-label="Hold to Rewind"
-                aria-pressed="false"
-              >
-                &#8634; REW
-              </button>
-              <button
-                id="btn-touch-fast-forward"
-                class="vbtn vbtn--ff"
-                type="button"
-                data-ff-hold
-                aria-label="Hold to Fast-Forward"
-                aria-pressed="false"
-              >
-                &raquo; FF
-              </button>
-            </div>
+            <button
+              id="btn-touch-rewind"
+              class="vbtn vbtn--rewind"
+              type="button"
+              data-rewind-hold
+              aria-label="Hold to Rewind"
+              aria-pressed="false"
+            >
+              &#8634; REW
+            </button>
             <button class="vbtn vbtn--shoulder vbtn--r" type="button" data-gba-key="R" aria-label="R Shoulder">R</button>
           </div>
 
@@ -388,9 +373,8 @@
               <span>Fast-Forward Speed</span>
               <select id="setting-ff-speed">
                 <option value="2">2x</option>
-                <option value="3" selected>3x (Default)</option>
+                <option value="3">3x</option>
                 <option value="4">4x</option>
-                <option value="unlimited">Unlimited</option>
               </select>
             </label>
 
@@ -430,8 +414,7 @@
             </p>
             <p class="tip-box small">
               <strong>iOS DualSense / DualShock tip:</strong> The Create/Share button triggers iOS screenshot by default.
-              <strong>North (Triangle/Y)</strong> is pre-bound as an alternate <strong>Select</strong> button so
-              <strong>L2/LT</strong> stays free for Hold Fast-Forward and <strong>R2/RT</strong> for Hold Rewind.
+              <strong>L2</strong> is pre-bound as an alternate <strong>Select</strong> button, or pick any button below.
             </p>
 
             <div class="row-actions preset-row">
@@ -442,11 +425,11 @@
 
             <div class="select-quick-row">
               <span class="small muted">Quick Select Alt:</span>
-              <button class="chip-btn" type="button" data-select-alt="3">North (Y/Tri)</button>
-              <button class="chip-btn" type="button" data-select-alt="2">West (X/Sq)</button>
-              <button class="chip-btn" type="button" data-select-alt="10">L3</button>
               <button class="chip-btn" type="button" data-select-alt="6">L2</button>
               <button class="chip-btn" type="button" data-select-alt="7">R2</button>
+              <button class="chip-btn" type="button" data-select-alt="2">West (X/Sq)</button>
+              <button class="chip-btn" type="button" data-select-alt="3">North (Y/Tri)</button>
+              <button class="chip-btn" type="button" data-select-alt="10">L3</button>
             </div>
 
             <label class="setting-row">
@@ -500,7 +483,7 @@
             <h3>Keyboard Shortcuts</h3>
             <p class="muted small">
               Arrows / WASD: D-Pad &middot; X / K: A &middot; Z / J: B &middot; Q / [: L &middot; E / ]: R &middot;
-              Enter: Start &middot; Backspace / Shift: Select &middot; R: Hold Rewind &middot; F: Hold Fast-Forward &middot; Tab: Toggle Fast-Forward &middot; Space: Pause
+              Enter: Start &middot; Backspace / Shift: Select &middot; R: Hold Rewind &middot; Space: Pause &middot; Tab: Fast-Forward
             </p>
           </section>
         </div>
