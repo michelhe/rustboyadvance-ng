@@ -402,7 +402,7 @@ impl GameBoyAdvance {
         }
 
         let elapsed = self.scheduler.timestamp() - start_time;
-        *overshoot = CYCLES_FULL_REFRESH.saturating_sub(elapsed);
+        *overshoot = elapsed.saturating_sub(cycles_to_run);
         stopped
     }
 

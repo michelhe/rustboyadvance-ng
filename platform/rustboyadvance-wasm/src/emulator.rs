@@ -1,5 +1,5 @@
 use bit::BitIndex;
-use js_sys::{Float32Array, Uint8Array, Uint16Array};
+use js_sys::{Float32Array, Reflect, Uint8Array, Uint8ClampedArray, Uint16Array};
 use rustboyadvance_core::keypad as gba_keypad;
 use rustboyadvance_core::prelude::*;
 use rustboyadvance_utils::audio::SampleConsumer;
@@ -16,6 +16,7 @@ pub struct Emulator {
     gba: GameBoyAdvance,
     audio_consumer: SampleConsumer,
     frame: Option<Box<[u8]>>,
+    image_data: Option<(web_sys::ImageData, Uint8ClampedArray)>,
 }
 
 fn translate_frame_to_u8(input_fb: &[u32], out_fb: &mut [u8]) {
@@ -65,6 +66,7 @@ impl Emulator {
             gba,
             audio_consumer,
             frame: Some(vec![0; 240 * 160 * 4].into_boxed_slice()),
+            image_data: None,
         })
     }
 
@@ -99,9 +101,25 @@ impl Emulator {
     pub fn render_frame(&mut self, ctx: &CanvasRenderingContext2d) -> Result<(), JsValue> {
         let mut frame = self.frame.take().unwrap();
         translate_frame_to_u8(self.gba.get_frame_buffer(), &mut frame);
-        let result =
-            web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&frame), 240, 160)
-                .and_then(|data| ctx.put_image_data(&data, 0.0, 0.0));
+
+        let result = (|| -> Result<(), JsValue> {
+            if let Some((image_data, data_view)) = &self.image_data {
+                data_view.copy_from(&frame);
+                ctx.put_image_data(image_data, 0.0, 0.0)?;
+            } else {
+                let image_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+                    Clamped(&frame),
+                    240,
+                    160,
+                )?;
+                let data_view: Uint8ClampedArray =
+                    Reflect::get(&image_data, &JsValue::from_str("data"))?.dyn_into()?;
+                ctx.put_image_data(&image_data, 0.0, 0.0)?;
+                self.image_data = Some((image_data, data_view));
+            }
+            Ok(())
+        })();
+
         self.frame.replace(frame);
         result
     }

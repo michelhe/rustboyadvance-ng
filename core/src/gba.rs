@@ -134,6 +134,7 @@ impl GameBoyAdvance {
         let interrupts = Rc::new(Cell::new(IrqBitmask(decoded.interrupt_flags)));
         let scheduler = decoded.scheduler.make_shared();
         let mut io_devs = Shared::new(decoded.io_devs);
+        io_devs.gpu.sync_front_buffer();
         let mut cartridge = decoded.cartridge;
         cartridge.set_rom_bytes(rom);
         io_devs.connect_irq(interrupts.clone());
@@ -188,6 +189,7 @@ impl GameBoyAdvance {
         self.scheduler = Scheduler::make_shared(decoded.scheduler);
         self.interrupt_flags = Rc::new(Cell::new(IrqBitmask(decoded.interrupt_flags)));
         self.io_devs = Shared::new(decoded.io_devs);
+        self.io_devs.gpu.sync_front_buffer();
         // Restore memory state
         self.cpu.set_memory_interface(self.sysbus.clone());
         self.sysbus.set_iwram(decoded.iwram);
@@ -224,14 +226,16 @@ impl GameBoyAdvance {
 
     /// Advance the emulation for one frame worth of time
     pub fn frame(&mut self) {
-        self.overshoot = CYCLES_FULL_REFRESH
-            .saturating_sub(self.run::<false>(CYCLES_FULL_REFRESH - self.overshoot));
+        let cycles_to_run = CYCLES_FULL_REFRESH.saturating_sub(self.overshoot);
+        let cycles_ran = self.run::<false>(cycles_to_run);
+        self.overshoot = cycles_ran.saturating_sub(cycles_to_run);
     }
 
     /// like frame() but stop if a breakpoint is reached
     fn frame_interruptible(&mut self) {
-        self.overshoot = CYCLES_FULL_REFRESH
-            .saturating_sub(self.run::<true>(CYCLES_FULL_REFRESH - self.overshoot));
+        let cycles_to_run = CYCLES_FULL_REFRESH.saturating_sub(self.overshoot);
+        let cycles_ran = self.run::<true>(cycles_to_run);
+        self.overshoot = cycles_ran.saturating_sub(cycles_to_run);
     }
 
     pub fn start_gdbserver(&mut self, port: u16) {
