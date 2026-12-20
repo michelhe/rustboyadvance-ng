@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use sdl2::controller::Button;
 use sdl2::event::Event;
 use sdl2::keyboard::Scancode;
@@ -85,7 +87,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let mut renderer = video::init(&sdl_context)?;
+    let mut video_ctx = video::init(&sdl_context)?;
+    let mut renderer = video_ctx.renderer()?;
     let (audio_interface, mut _sdl_audio_device) = audio::create_audio_player(&sdl_context)?;
     let rom_name = opts.rom_name();
 

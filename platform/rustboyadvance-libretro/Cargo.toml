@@ -16,7 +16,7 @@ log = "0.4.8"
 libc = "0.2"
 libretro-sys = "0.1.1"
 bit = "^0.1"
-unsafe_unwrap = "0.1.0"
+bytemuck = "1.23"
 
 [dependencies.libretro-backend]
 git = "https://github.com/michelhe/libretro-backend.git"

@@ -1,9 +1,9 @@
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io;
 use std::io::prelude::*;
-use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::ptr;
 use std::time;
 
 pub use ringbuf::traits::*;
@@ -79,16 +79,6 @@ macro_rules! index2d {
     };
 }
 
-#[allow(unused_macros)]
-macro_rules! host_breakpoint {
-    () => {
-        #[cfg(debug_assertions)]
-        unsafe {
-            ::std::intrinsics::breakpoint()
-        }
-    };
-}
-
 pub mod audio {
     pub use ringbuf::HeapRb;
     use ringbuf::{HeapCons, HeapProd, traits::*};
@@ -125,42 +115,6 @@ pub mod audio {
 
         pub fn split(self) -> (SampleProducer, SampleConsumer) {
             (self.prod, self.cons)
-        }
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone)]
-/// Wrapper for passing raw pointers around.
-/// Breaks compiler safety guaranties, so must be used with care.
-pub struct WeakPointer<T: ?Sized> {
-    ptr: *mut T,
-}
-
-impl<T> WeakPointer<T> {
-    pub fn new(ptr: *mut T) -> Self {
-        WeakPointer { ptr }
-    }
-}
-
-impl<T> Deref for WeakPointer<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        unsafe { &(*self.ptr) }
-    }
-}
-
-impl<T> DerefMut for WeakPointer<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut (*self.ptr) }
-    }
-}
-
-impl<T> Default for WeakPointer<T> {
-    fn default() -> Self {
-        WeakPointer {
-            ptr: ptr::null_mut(),
         }
     }
 }

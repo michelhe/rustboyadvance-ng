@@ -22,7 +22,7 @@ use env_logger;
 
 use rustboyadvance_core::prelude::*;
 
-static mut DID_LOAD: bool = false;
+static INIT: std::sync::Once = std::sync::Once::new();
 
 const NATIVE_EXCEPTION_CLASS: &'static str =
     "com/mrmichel/rustboyadvance/EmulatorBindings/NativeBindingException";
@@ -59,18 +59,15 @@ pub mod bindings {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn JNI_OnLoad(vm: *mut JavaVM, _reserved: *mut c_void) -> jint {
-        if unsafe { DID_LOAD } {
-            return JNI_VERSION_1_6;
-        }
-        #[cfg(target_os = "android")]
-        android_log::init("EmulatorBindings").unwrap();
-        #[cfg(not(target_os = "android"))]
-        env_logger::init();
+        INIT.call_once(|| {
+            #[cfg(target_os = "android")]
+            android_log::init("EmulatorBindings").unwrap();
+            #[cfg(not(target_os = "android"))]
+            env_logger::init();
 
-        debug!("library loaded and logger initialized!");
-        debug!("JVM: {:?}", vm);
-
-        unsafe { DID_LOAD = true };
+            debug!("library loaded and logger initialized!");
+            debug!("JVM: {:?}", vm);
+        });
 
         JNI_VERSION_1_6
     }

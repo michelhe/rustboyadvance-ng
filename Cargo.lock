@@ -2460,6 +2460,7 @@ name = "rustboyadvance-jni"
 version = "0.1.0"
 dependencies = [
  "android_log",
+ "bytemuck",
  "env_logger",
  "jni",
  "log 0.4.27",
@@ -2472,13 +2473,13 @@ name = "rustboyadvance-libretro"
 version = "0.1.0"
 dependencies = [
  "bit",
+ "bytemuck",
  "libc",
  "libretro-backend",
  "libretro-sys",
  "log 0.4.27",
  "rustboyadvance-core",
  "rustboyadvance-utils",
- "unsafe_unwrap",
 ]
 
 [[package]]
@@ -2486,6 +2487,7 @@ name = "rustboyadvance-sdl2"
 version = "0.1.0"
 dependencies = [
  "bit",
+ "bytemuck",
  "bytesize",
  "clap",
  "flexi_logger",
@@ -3181,12 +3183,6 @@ name = "unicode-xid"
 version = "0.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c1f860d7d29cf02cb2f3f359fd35991af3d30bac52c57d265a3c461074cb4dc"
-
-[[package]]
-name = "unsafe_unwrap"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1230ec65f13e0f9b28d789da20d2d419511893ea9dac2c1f4ef67b8b14e5da80"
 
 [[package]]
 name = "unty"
