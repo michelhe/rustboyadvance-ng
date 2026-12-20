@@ -139,10 +139,12 @@ function createHarness() {
   btnL.dataset.gbaKey = 'L';
 
   const btnRewind = new FakeElement();
+  const btnFastForward = new FakeElement();
 
   root.registerSelector('[data-dpad]', dpad);
   root.registerSelector('[data-ab-pad]', abPad);
   root.registerSelector('[data-rewind-hold]', btnRewind);
+  root.registerSelector('[data-ff-hold]', btnFastForward);
   root.registerSelector('[data-dpad-dir="Up"]', upArrow);
   root.registerSelector('[data-dpad-dir="Down"]', downArrow);
   root.registerSelector('[data-dpad-dir="Left"]', leftArrow);
@@ -150,9 +152,11 @@ function createHarness() {
   root.registerKeyButtons([btnA, btnB, btnL]);
 
   const rewindEvents: boolean[] = [];
+  const ffEvents: boolean[] = [];
   const controls = new TouchControls(root as unknown as HTMLElement, {
     globalTarget,
     onRewindChange: (held) => rewindEvents.push(held),
+    onFastForwardChange: (held) => ffEvents.push(held),
   });
 
   return {
@@ -164,7 +168,9 @@ function createHarness() {
     btnB,
     btnL,
     btnRewind,
+    btnFastForward,
     rewindEvents,
+    ffEvents,
     arrows: { Up: upArrow, Down: downArrow, Left: leftArrow, Right: rightArrow },
     controls,
   };
@@ -343,6 +349,46 @@ describe('TouchControls stuck-arrow regression coverage', () => {
     expect(controls.isRewindHeld()).toBe(true);
     controls.clearAll();
     expect(controls.isRewindHeld()).toBe(false);
+    controls.destroy();
+  });
+
+  it('tracks touch Fast-Forward hold cleanly across pointerup, pointercancel, touchend/touchcancel, and clearAll with zero stuck state', () => {
+    const { btnFastForward, dpad, globalTarget, ffEvents, controls } = createHarness();
+
+    btnFastForward.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 50, pointerType: 'touch' }));
+    expect(controls.isFastForwardHeld()).toBe(true);
+    expect(controls.getMask()).toBe(0);
+    expect(btnFastForward.classList.contains('is-active')).toBe(true);
+    expect(ffEvents).toEqual([true]);
+
+    // Slide off & release on window
+    globalTarget.dispatchEvent(makePointerEvent('pointerup', { pointerId: 50, pointerType: 'touch' }));
+    expect(controls.isFastForwardHeld()).toBe(false);
+    expect(btnFastForward.classList.contains('is-active')).toBe(false);
+    expect(ffEvents).toEqual([true, false]);
+
+    // pointercancel releases cleanly
+    btnFastForward.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 51, pointerType: 'touch' }));
+    expect(controls.isFastForwardHeld()).toBe(true);
+    globalTarget.dispatchEvent(makePointerEvent('pointercancel', { pointerId: 51, pointerType: 'touch' }));
+    expect(controls.isFastForwardHeld()).toBe(false);
+
+    // Multi-touch: holding D-pad + FF, lifting FF finger while D-pad stays active reconciles cleanly
+    dpad.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 52, clientX: 120, clientY: 70, pointerType: 'touch' }));
+    btnFastForward.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 53, pointerType: 'touch' }));
+    expect(controls.getMask()).toBe(GBA_KEY_BIT.Right);
+    expect(controls.isFastForwardHeld()).toBe(true);
+
+    globalTarget.dispatchEvent(makeTouchEvent('touchend', [{ target: dpad }]));
+    expect(controls.isFastForwardHeld()).toBe(false);
+    expect(controls.getMask()).toBe(GBA_KEY_BIT.Right);
+
+    // touchcancel drops remaining touches cleanly
+    btnFastForward.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 54, pointerType: 'touch' }));
+    expect(controls.isFastForwardHeld()).toBe(true);
+    globalTarget.dispatchEvent(makeTouchEvent('touchcancel', []));
+    expect(controls.isFastForwardHeld()).toBe(false);
+    expect(controls.getMask()).toBe(0);
     controls.destroy();
   });
 });

@@ -1,4 +1,9 @@
 import {
+  DEFAULT_FAST_FORWARD_SPEED,
+  type FastForwardSpeed,
+  normalizeFastForwardSpeed,
+} from './fastForwardController';
+import {
   createDefaultGamepadConfig,
   type GamepadConfig,
   normalizeGamepadConfig,
@@ -91,7 +96,7 @@ export interface SaveStateRecord {
 export interface AppSettings {
   skipBios: boolean;
   touchControlsMode: TouchControlsMode;
-  fastForwardSpeed: number;
+  fastForwardSpeed: FastForwardSpeed;
   volume: number;
   muted: boolean;
   gamepad: GamepadConfig;
@@ -104,7 +109,7 @@ export function createDefaultSettings(): AppSettings {
   return {
     skipBios: true,
     touchControlsMode: 'auto',
-    fastForwardSpeed: 2,
+    fastForwardSpeed: DEFAULT_FAST_FORWARD_SPEED,
     volume: 1.0,
     muted: false,
     gamepad: createDefaultGamepadConfig(),
@@ -137,12 +142,7 @@ export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSetting
       raw.touchControlsMode === 'hidden'
         ? raw.touchControlsMode
         : defaults.touchControlsMode,
-    fastForwardSpeed:
-      typeof raw.fastForwardSpeed === 'number' &&
-      raw.fastForwardSpeed >= 2 &&
-      raw.fastForwardSpeed <= 4
-        ? Math.floor(raw.fastForwardSpeed)
-        : defaults.fastForwardSpeed,
+    fastForwardSpeed: normalizeFastForwardSpeed(raw.fastForwardSpeed),
     volume:
       typeof raw.volume === 'number' && Number.isFinite(raw.volume)
         ? Math.max(0, Math.min(1, raw.volume))

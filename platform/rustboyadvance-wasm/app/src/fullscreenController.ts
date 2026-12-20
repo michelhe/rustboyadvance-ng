@@ -150,6 +150,15 @@ export class GamepadFullscreenComboDetector {
         return false;
       }
     }
+    if (
+      config.rewindButtons?.includes(10) ||
+      config.rewindButtons?.includes(11) ||
+      config.fastForwardButtons?.includes(10) ||
+      config.fastForwardButtons?.includes(11)
+    ) {
+      this.wasComboHeld = false;
+      return false;
+    }
 
     let held = false;
     for (const pad of gamepads) {

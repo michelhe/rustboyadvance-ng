@@ -23,6 +23,13 @@ import {
   matchSaveToLibraryRoms,
   type SaveMatchResult,
 } from './libraryImportHelpers';
+import {
+  type EmulationStepTarget,
+  FastForwardController,
+  type FastForwardStatus,
+  parseFastForwardSpeedSelectValue,
+  stepEmulationTick,
+} from './fastForwardController';
 import { FramePacer } from './framePacer';
 import {
   computeGbaCanvasRect,
@@ -37,6 +44,7 @@ import {
   formatGamepadButton,
   GamepadManager,
   remapGamepadButton,
+  remapGamepadFastForwardButton,
   remapGamepadRewindButton,
 } from './gamepad';
 import {
@@ -212,12 +220,13 @@ class RustBoyAdvanceApp {
   private rafId: number | null = null;
   private paused = false;
   private pausedBeforeModal = false;
-  private fastForward = false;
+  private fastForward: FastForwardController;
+  private stepTarget: EmulationStepTarget | null = null;
   private lastAutoSaveCheck = 0;
   private lastScrubUiUpdateMs = 0;
   private lastSaveTime: number | null = null;
   private saveErrorMessage: string | null = null;
-  private remappingKey: GbaKeyName | 'Rewind' | null = null;
+  private remappingKey: GbaKeyName | 'Rewind' | 'FastForward' | null = null;
   private pendingImportSaveRomId: string | null = null;
   private toastTimer: number | null = null;
   private hudRewindPointerId: number | null = null;
@@ -245,6 +254,13 @@ class RustBoyAdvanceApp {
 
     this.videoRecorder = new CanvasVideoRecorder(this.canvas);
 
+    this.fastForward = new FastForwardController({
+      speed: this.settings.fastForwardSpeed,
+      onStatusChange: (status, prevActive) => {
+        this.onFastForwardStatusChange(status, prevActive);
+      },
+    });
+
     this.fullscreen = new FullscreenController({
       adapter: createDomFullscreenAdapter(document, byId('player-view')),
       isIosDevice: isIosDevice(),
@@ -255,6 +271,7 @@ class RustBoyAdvanceApp {
         this.clearPointerRewindSources();
         if (reason === 'gamepad-disconnect') {
           this.setRewindSource('gamepad', false);
+          this.fastForward.setSource('gamepad', false);
         }
         this.releaseAllInputs();
         this.debugLog.logLifecycle(`Fullscreen exited (${reason})`);
@@ -268,6 +285,9 @@ class RustBoyAdvanceApp {
       },
       onRewindChange: (held) => {
         this.setRewindSource('touch', held);
+      },
+      onFastForwardChange: (held) => {
+        this.fastForward.setSource('touch', held);
       },
     });
 
@@ -285,8 +305,11 @@ class RustBoyAdvanceApp {
         this.setPaused(!this.paused);
       },
       onToggleFastForward: () => {
-        this.fastForward = !this.fastForward;
-        this.updateFastForwardButton();
+        if (this.rewind?.isActive()) return;
+        this.fastForward.toggleSource('keyboardToggle');
+      },
+      onFastForwardHoldChange: (held) => {
+        this.fastForward.setSource('keyboardHold', held);
       },
       onRewindChange: (held) => {
         this.setRewindSource('keyboard', held);
@@ -448,8 +471,9 @@ class RustBoyAdvanceApp {
   private startGamepadWatcher(): void {
     this.gamepad.onStatusChange((status) => {
       if (!status.connected) {
-        // Exit gamepad-driven rewind cleanly and ensure zero stuck inputs on disconnect.
+        // Exit gamepad-driven rewind & fast-forward cleanly and ensure zero stuck inputs on disconnect.
         this.setRewindSource('gamepad', false);
+        this.fastForward.setSource('gamepad', false);
         this.releaseAllInputs();
       }
       this.updateGamepadPills(status.connected, status.primaryName);
@@ -494,6 +518,7 @@ class RustBoyAdvanceApp {
     this.keyboardControls.clearAll();
     this.touchControls.clearAll();
     this.clearPointerRewindSources();
+    this.fastForward.clearHoldSources();
     if (this.emulator) {
       this.emulator.set_pressed_keys(0);
     }
@@ -576,6 +601,7 @@ class RustBoyAdvanceApp {
 
   private onRewindEntered(): void {
     this.audio.setRewindMuted(true);
+    this.fastForward.setContext({ rewinding: true });
     if (this.emulator) {
       this.emulator.set_pressed_keys(0);
       this.emulator.discard_audio_samples();
@@ -589,6 +615,7 @@ class RustBoyAdvanceApp {
   private commitRewind(): void {
     if (!this.rewind || !this.rewind.isActive()) {
       this.resetRewindSources();
+      this.fastForward.setContext({ rewinding: false });
       this.audio.setRewindMuted(false);
       this.updateRewindUi();
       return;
@@ -613,6 +640,9 @@ class RustBoyAdvanceApp {
       }
     }
 
+    // Update FF context BEFORE releasing rewind mute so if LT/F is still held,
+    // AudioEngine transitions seamlessly without an audible unmute/remute blip.
+    this.fastForward.setContext({ rewinding: false });
     this.audio.setRewindMuted(false);
     this.pacer.reset();
 
@@ -627,6 +657,7 @@ class RustBoyAdvanceApp {
   private abortRewind(): void {
     this.rewind?.abort();
     this.resetRewindSources();
+    this.fastForward.setContext({ rewinding: false });
     this.audio.setRewindMuted(false);
     if (this.fullscreen.getState().active && byId('settings-modal').hidden) {
       this.fullscreen.setOverlayPinned(false);
@@ -727,8 +758,9 @@ class RustBoyAdvanceApp {
     this.replayBuffer.setRewindOptimized(this.settings.rewindEnabled);
     this.replayBuffer.setMaxBytes(this.settings.replayBufferCapMb * 1024 * 1024);
     this.rewind?.setSpeed(this.settings.rewindSpeed);
+    this.fastForward.setSpeed(this.settings.fastForwardSpeed);
     this.updateTouchControlsVisibility();
-    this.updateFastForwardButton();
+    this.updateFastForwardUi();
     this.updateRewindUi();
     this.updateVideoRecorderUi();
   }
@@ -855,6 +887,9 @@ class RustBoyAdvanceApp {
         this.rafId = null;
       }
       this.abortRewind();
+      this.fastForward.clearAll();
+      this.fastForward.setContext({ inGame: false, paused: true, rewinding: false });
+      this.audio.setFastForwardMuted(false);
       this.paused = true;
       this.releaseAllInputs();
       void this.audio.suspend();
@@ -1009,10 +1044,36 @@ class RustBoyAdvanceApp {
     }
   }
 
-  private updateFastForwardButton(): void {
+  private onFastForwardStatusChange(status: FastForwardStatus, prevActive: boolean): void {
+    if (status.active !== prevActive) {
+      if (status.active) {
+        this.audio.setFastForwardMuted(true);
+        this.emulator?.discard_audio_samples();
+      } else {
+        this.emulator?.discard_audio_samples();
+        this.audio.setFastForwardMuted(false);
+        if (!status.context.rewinding) {
+          this.pacer.resetAccumulator();
+        }
+      }
+    }
+    this.updateFastForwardUi(status);
+  }
+
+  private updateFastForwardUi(statusOverride?: FastForwardStatus): void {
+    const status = statusOverride ?? this.fastForward.getStatus();
     const btn = byId<HTMLButtonElement>('btn-fast-forward');
-    btn.setAttribute('aria-pressed', String(this.fastForward));
-    btn.textContent = this.fastForward ? `${this.settings.fastForwardSpeed}x` : '1x';
+    const isPressed = status.active || this.fastForward.isToggleActive();
+    btn.setAttribute('aria-pressed', String(isPressed));
+    btn.textContent = isPressed ? status.badgeText : '1x';
+
+    const pill = byId('ff-status-pill');
+    // Only show the FF badge while fast-forward is actively running (automatically
+    // hidden when Rewind is active, paused, modal is open, or in library).
+    pill.hidden = !status.active;
+    if (status.active) {
+      pill.textContent = status.pillText;
+    }
   }
 
   private async refreshBiosUi(): Promise<void> {
@@ -1410,6 +1471,17 @@ class RustBoyAdvanceApp {
       }
 
       this.emulator = emu;
+      this.stepTarget = {
+        setPressedKeys: (mask) => emu.set_pressed_keys(mask),
+        stepFrame: () => emu.step_frame(),
+        renderFrame: () => {
+          emu.render_frame(this.ctx);
+        },
+        saveState: () => emu.save_state(),
+        getFramebufferRgb24: () => emu.get_framebuffer_rgb24(),
+        collectAudioSamples: () => emu.collect_audio_samples(),
+        discardAudioSamples: () => emu.discard_audio_samples(),
+      };
       this.activeRomId = rom.id;
       this.activeRomTitle = rom.title;
       this.activeRomCode = rom.gameCode;
@@ -1429,10 +1501,17 @@ class RustBoyAdvanceApp {
       this.resetRewindSources();
       this.gamepadCombo.reset();
       this.paused = false;
-      this.fastForward = false;
+      this.fastForward.clearAll();
+      this.fastForward.setContext({
+        inGame: true,
+        paused: false,
+        modalOpen: !byId('settings-modal').hidden,
+        rewinding: false,
+      });
       this.releaseAllInputs();
       this.pacer.reset();
       this.audio.setRewindMuted(false);
+      this.audio.setFastForwardMuted(false);
       this.audio.clearBuffer();
 
       void sha256Hex(romBytes).then((digest) => {
@@ -1459,7 +1538,7 @@ class RustBoyAdvanceApp {
     byId('crash-overlay').hidden = true;
     byId('btn-pause').setAttribute('aria-pressed', 'false');
     byId('btn-pause').textContent = 'Pause';
-    this.updateFastForwardButton();
+    this.updateFastForwardUi();
     this.updateTouchControlsVisibility();
     this.updateSaveStatusText();
     this.updateFullscreenConditions();
@@ -1498,18 +1577,23 @@ class RustBoyAdvanceApp {
     await this.saveSync.waitForPendingWrites();
     this.saveSync.endSession();
 
+    this.fastForward.clearAll();
+    this.fastForward.setContext({ inGame: false, paused: false, rewinding: false });
     this.audio.setRewindMuted(false);
+    this.audio.setFastForwardMuted(false);
     this.audio.clearBuffer();
     this.releaseAllInputs();
     if (this.emulator) {
       this.emulator.free();
       this.emulator = null;
     }
+    this.stepTarget = null;
     this.rewind = null;
     this.activeRomId = null;
     this.activeRomSha256 = null;
     this.activeRomSizeBytes = 0;
     this.saveErrorMessage = null;
+    this.updateFastForwardUi();
     this.updateRewindUi();
     this.updateVideoRecorderUi();
     this.updateDebugReplayStatusText();
@@ -1525,7 +1609,10 @@ class RustBoyAdvanceApp {
       if (!this.emulator) return;
 
       const padMask = this.gamepad.poll();
-      const modalHidden = byId('settings-modal').hidden;
+      const modalHidden =
+        byId('settings-modal').hidden &&
+        byId('batch-save-modal').hidden &&
+        byId('save-overwrite-modal').hidden;
       if (
         modalHidden &&
         this.gamepadCombo.poll(this.gamepad.getConnectedPads(), this.settings.gamepad)
@@ -1537,10 +1624,14 @@ class RustBoyAdvanceApp {
         }
       }
 
-      // Poll gamepad hold-to-rewind button (exits cleanly if disconnected or modal opens).
+      // Poll gamepad hold-to-rewind (R2/RT) and hold-to-fast-forward (L2/LT).
+      // Both exit cleanly when disconnected, when no pad holds the button, or when a modal opens.
       const padRewindHeld =
         modalHidden && this.settings.rewindEnabled && this.gamepad.isRewindHeld();
       this.setRewindSource('gamepad', padRewindHeld);
+
+      const padFastForwardHeld = modalHidden && this.gamepad.isFastForwardHeld();
+      this.fastForward.setSource('gamepad', padFastForwardHeld);
 
       const touchMask = this.touchControls.getMask();
       const keyboardMask = this.keyboardControls.getMask();
@@ -1556,42 +1647,25 @@ class RustBoyAdvanceApp {
           this.handleCrash('emulator-error', msg, stack);
           return;
         }
-      } else if (!this.paused) {
-        this.emulator.set_pressed_keys(combinedMask);
-
-        const speed = this.fastForward ? this.settings.fastForwardSpeed : 1;
-        const frames = this.pacer.tick(timestamp, speed);
-
-        if (frames > 0) {
-          try {
-            for (let i = 0; i < frames; i++) {
-              if (this.replayBuffer.shouldCaptureKeyframe()) {
-                const t0 = performance.now();
-                const stateBytes = this.emulator.save_state();
-                this.replayBuffer.recordKeyframe(stateBytes, performance.now() - t0);
-              }
-              this.replayBuffer.recordFrameInput(combinedMask);
-              this.emulator.step_frame();
-              if (this.replayBuffer.shouldCaptureScreenshot()) {
-                this.replayBuffer.recordScreenshot(this.emulator.get_framebuffer_rgb24());
-              }
-              if (this.fastForward && i < frames - 1) {
-                // Drop intermediate fast-forward audio chunks so latency stays tight.
-                this.emulator.discard_audio_samples();
-              } else if (this.audio.getState() === 'running') {
-                const samples = this.emulator.collect_audio_samples();
-                this.audio.pushSamples(samples);
-              } else {
-                this.emulator.discard_audio_samples();
-              }
-            }
-            this.emulator.render_frame(this.ctx);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            const stack = err instanceof Error ? err.stack : undefined;
-            this.handleCrash('emulator-error', msg, stack);
-            return;
-          }
+      } else if (!this.paused && this.stepTarget) {
+        const ffStatus = this.fastForward.getStatus();
+        try {
+          stepEmulationTick({
+            emulator: this.stepTarget,
+            replayBuffer: this.replayBuffer,
+            pacer: this.pacer,
+            timestampMs: timestamp,
+            pressedMask: combinedMask,
+            fastForwardActive: ffStatus.active,
+            fastForwardSpeed: ffStatus.speed,
+            audioRunning: this.audio.getState() === 'running',
+            pushAudioSamples: (samples) => this.audio.pushSamples(samples),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const stack = err instanceof Error ? err.stack : undefined;
+          this.handleCrash('emulator-error', msg, stack);
+          return;
         }
 
         const fps = this.pacer.getFps();
@@ -1642,11 +1716,14 @@ class RustBoyAdvanceApp {
     overlay.hidden = !paused;
 
     if (paused) {
+      this.fastForward.clearHoldSources();
+      this.fastForward.setContext({ paused: true });
       this.flushDirtyBackupSync();
       this.releaseAllInputs();
       void this.audio.suspend();
     } else {
       this.pacer.reset();
+      this.fastForward.setContext({ paused: false });
       void this.audio.unlockFromUserGesture();
     }
   }
@@ -1978,6 +2055,8 @@ class RustBoyAdvanceApp {
     if (this.rewind?.isActive()) {
       this.commitRewind();
     }
+    this.fastForward.clearHoldSources();
+    this.fastForward.setContext({ modalOpen: true });
     this.fullscreen.setOverlayPinned(true);
     const inGame = this.emulator !== null;
     if (inGame) {
@@ -2008,6 +2087,7 @@ class RustBoyAdvanceApp {
     this.gamepad.cancelButtonCapture();
     this.remappingKey = null;
     byId('settings-modal').hidden = true;
+    this.fastForward.setContext({ modalOpen: false });
     this.fullscreen.setOverlayPinned(false);
     if (this.emulator && !this.pausedBeforeModal) {
       this.setPaused(false);
@@ -2431,6 +2511,79 @@ class RustBoyAdvanceApp {
     rewRow.appendChild(rewLeft);
     rewRow.appendChild(rewActions);
     container.appendChild(rewRow);
+
+    // Dedicated Hold-to-Fast-Forward gamepad mapping row (default LT/L2 = button 6)
+    const ffRow = document.createElement('div');
+    ffRow.className = 'mapping-row';
+
+    const ffLeft = document.createElement('div');
+    const ffName = document.createElement('div');
+    ffName.className = 'mapping-key';
+    ffName.textContent = 'Fast-Forward (Hold)';
+
+    const ffBind = document.createElement('div');
+    ffBind.className = 'mapping-binding';
+    const ffButtons = this.settings.gamepad.fastForwardButtons;
+    ffBind.textContent =
+      ffButtons.length > 0
+        ? ffButtons.map((b) => formatGamepadButton(b)).join(' / ')
+        : 'Unbound';
+
+    ffLeft.appendChild(ffName);
+    ffLeft.appendChild(ffBind);
+
+    const ffActions = document.createElement('div');
+    ffActions.className = 'row-actions';
+
+    const ffBtn = document.createElement('button');
+    ffBtn.type = 'button';
+    const isListeningFf = this.remappingKey === 'FastForward';
+    ffBtn.className = `btn btn--secondary btn--sm ${isListeningFf ? 'mapping-btn--listening' : ''}`;
+    ffBtn.textContent = isListeningFf ? 'Press Button…' : 'Remap';
+    ffBtn.addEventListener('click', () => {
+      if (this.remappingKey === 'FastForward') {
+        this.remappingKey = null;
+        this.gamepad.cancelButtonCapture();
+        this.renderGamepadMappings();
+        return;
+      }
+      this.remappingKey = 'FastForward';
+      this.renderGamepadMappings();
+      this.gamepad.startButtonCapture((buttonIndex) => {
+        this.remappingKey = null;
+        this.settings = {
+          ...this.settings,
+          gamepad: remapGamepadFastForwardButton(this.settings.gamepad, buttonIndex),
+        };
+        this.applySettingsToRuntime();
+        void this.persistSettings();
+        this.gamepad.pulseHaptics();
+        this.renderGamepadMappings();
+        this.showToast(`Mapped Fast-Forward -> ${formatGamepadButton(buttonIndex)}`, 'success');
+      });
+    });
+
+    const ffClearBtn = document.createElement('button');
+    ffClearBtn.type = 'button';
+    ffClearBtn.className = 'btn btn--ghost btn--sm';
+    ffClearBtn.textContent = 'Clear';
+    ffClearBtn.disabled = ffButtons.length === 0;
+    ffClearBtn.addEventListener('click', () => {
+      this.settings = {
+        ...this.settings,
+        gamepad: remapGamepadFastForwardButton(this.settings.gamepad, null),
+      };
+      this.applySettingsToRuntime();
+      void this.persistSettings();
+      this.renderGamepadMappings();
+      this.showToast('Cleared gamepad Fast-Forward button.');
+    });
+
+    ffActions.appendChild(ffBtn);
+    ffActions.appendChild(ffClearBtn);
+    ffRow.appendChild(ffLeft);
+    ffRow.appendChild(ffActions);
+    container.appendChild(ffRow);
   }
 
   private bindUiEvents(): void {
@@ -2765,8 +2918,8 @@ class RustBoyAdvanceApp {
 
     byId('btn-fast-forward').addEventListener('click', () => {
       void this.audio.unlockFromUserGesture();
-      this.fastForward = !this.fastForward;
-      this.updateFastForwardButton();
+      if (this.rewind?.isActive()) return;
+      this.fastForward.toggleSource('hudButton');
     });
 
     byId('lib-settings-btn').addEventListener('click', () => this.openSettingsModal());
@@ -2802,6 +2955,7 @@ class RustBoyAdvanceApp {
     byId('btn-soft-reset').addEventListener('click', () => {
       if (!this.emulator) return;
       this.abortRewind();
+      this.fastForward.clearAll();
       this.flushDirtyBackupSync();
       this.releaseAllInputs();
       this.emulator.soft_reset();
@@ -2841,8 +2995,10 @@ class RustBoyAdvanceApp {
     });
 
     byId<HTMLSelectElement>('setting-ff-speed').addEventListener('change', (e) => {
-      this.settings.fastForwardSpeed = Number((e.target as HTMLSelectElement).value);
-      this.updateFastForwardButton();
+      this.settings.fastForwardSpeed = parseFastForwardSpeedSelectValue(
+        (e.target as HTMLSelectElement).value,
+      );
+      this.fastForward.setSpeed(this.settings.fastForwardSpeed);
       void this.persistSettings();
     });
 
@@ -2937,6 +3093,9 @@ class RustBoyAdvanceApp {
         this.settings.gamepad = {
           ...this.settings.gamepad,
           rewindButtons: this.settings.gamepad.rewindButtons.filter(
+            (b) => !finalSelect.includes(b),
+          ),
+          fastForwardButtons: this.settings.gamepad.fastForwardButtons.filter(
             (b) => !finalSelect.includes(b),
           ),
           bindings: {

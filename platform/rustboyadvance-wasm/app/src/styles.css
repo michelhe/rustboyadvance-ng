@@ -590,6 +590,24 @@ body {
   color: #fecaca;
 }
 
+.ff-status-pill {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 20;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(19, 18, 29, 0.84);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  color: #e0f2fe;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  pointer-events: none;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+}
+
 .hud-left,
 .hud-right {
   display: flex;
@@ -731,7 +749,13 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 16px;
+  gap: 8px;
+}
+
+.controls-utility {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .controls-main {
@@ -776,12 +800,12 @@ body {
 }
 
 .vbtn--rewind {
-  min-width: 82px;
+  min-width: 72px;
   height: 34px;
-  padding: 0 12px;
+  padding: 0 10px;
   border-radius: 999px;
   font-size: 0.74rem;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(245, 158, 11, 0.42);
   color: #fde68a;
@@ -790,6 +814,24 @@ body {
 .vbtn--rewind.is-active {
   background: rgba(245, 158, 11, 0.52);
   border-color: #fbbf24;
+  color: #fff;
+}
+
+.vbtn--ff {
+  min-width: 64px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  letter-spacing: 0.05em;
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.42);
+  color: #bae6fd;
+}
+
+.vbtn--ff.is-active {
+  background: rgba(56, 189, 248, 0.52);
+  border-color: #38bdf8;
   color: #fff;
 }
 
@@ -1110,12 +1152,22 @@ body.fullscreen-scroll-lock {
     padding: 0 18px;
   }
 
-  /* In landscape touch mode, tuck Rewind neatly under L in the left gutter so it never covers the 3:2 screen */
+  /* In landscape touch mode, tuck Rewind under L (left gutter) and Fast-Forward under R (right gutter) so neither covers the 3:2 screen */
   .play-stage:not(.play-stage--controls-hidden) .vbtn--rewind {
     position: absolute;
     top: 52px;
     left: calc(var(--safe-left) + 12px);
     min-width: 72px;
+    height: 30px;
+    padding: 0 8px;
+    font-size: 0.68rem;
+  }
+
+  .play-stage:not(.play-stage--controls-hidden) .vbtn--ff {
+    position: absolute;
+    top: 52px;
+    right: calc(var(--safe-right) + 12px);
+    min-width: 66px;
     height: 30px;
     padding: 0 8px;
     font-size: 0.68rem;

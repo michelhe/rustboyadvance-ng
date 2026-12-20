@@ -5,10 +5,14 @@ export type GamepadButtonBindings = Record<GbaKeyName, number[]>;
 export interface GamepadConfig {
   bindings: GamepadButtonBindings;
   rewindButtons: number[];
+  fastForwardButtons: number[];
   deadzone: number;
 }
 
-export const DEFAULT_GAMEPAD_REWIND_BUTTON = 7; // R2 / RT (non-conflicting with L2=Select alt & L3+R3=Fullscreen)
+export const DEFAULT_GAMEPAD_SELECT_ALT_BUTTON = 3; // North (Y / Triangle / X) — iOS DualSense-safe Select alt
+export const DEFAULT_GAMEPAD_FAST_FORWARD_BUTTON = 6; // L2 / LT (hold-to-fast-forward)
+export const DEFAULT_GAMEPAD_REWIND_BUTTON = 7; // R2 / RT (hold-to-rewind, non-conflicting with L2 & L3+R3=Fullscreen)
+export const DEFAULT_GAMEPAD_BUTTON_THRESHOLD = 0.5;
 
 export interface GamepadStatus {
   connected: boolean;
@@ -46,20 +50,22 @@ export function formatGamepadButton(index: number): string {
 /**
  * Default Nintendo/GBA ergonomic standard mapping:
  * - East (1) = GBA A, South (0) = GBA B (matches physical GBA right-A / left-B layout)
- * - Select binds BOTH standard Select (8) AND L2 (6) by default because DualSense/DS4
- *   Create/Share triggers iOS OS screenshot/capture by default.
+ * - Select binds BOTH standard Select (8) AND North (3: Triangle/Y/X) by default because
+ *   DualSense/DS4 Create/Share triggers iOS OS screenshot/capture by default, while keeping
+ *   L2/LT (6) free for Hold-to-Fast-Forward and R2/RT (7) free for Hold-to-Rewind.
  */
 export function createDefaultGamepadConfig(): GamepadConfig {
   return {
     deadzone: 0.3,
     rewindButtons: [DEFAULT_GAMEPAD_REWIND_BUTTON],
+    fastForwardButtons: [DEFAULT_GAMEPAD_FAST_FORWARD_BUTTON],
     bindings: {
       A: [1],
       B: [0],
       L: [4],
       R: [5],
       Start: [9],
-      Select: [8, 6],
+      Select: [8, DEFAULT_GAMEPAD_SELECT_ALT_BUTTON],
       Up: [12],
       Down: [13],
       Left: [14],
@@ -75,7 +81,7 @@ export function createXboxPlayStationPreset(): GamepadButtonBindings {
     L: [4],
     R: [5],
     Start: [9],
-    Select: [8, 6],
+    Select: [8, DEFAULT_GAMEPAD_SELECT_ALT_BUTTON],
     Up: [12],
     Down: [13],
     Left: [14],
@@ -91,8 +97,13 @@ export function cloneGamepadConfig(config: GamepadConfig): GamepadConfig {
   return {
     deadzone: config.deadzone,
     rewindButtons: [...(config.rewindButtons ?? [DEFAULT_GAMEPAD_REWIND_BUTTON])],
+    fastForwardButtons: [...(config.fastForwardButtons ?? [DEFAULT_GAMEPAD_FAST_FORWARD_BUTTON])],
     bindings,
   };
+}
+
+function isLegacyDefaultSelectBinding(buttons: ReadonlyArray<number>): boolean {
+  return buttons.length === 2 && buttons.includes(8) && buttons.includes(6);
 }
 
 export function normalizeGamepadConfig(raw?: Partial<GamepadConfig> | null): GamepadConfig {
@@ -105,7 +116,6 @@ export function normalizeGamepadConfig(raw?: Partial<GamepadConfig> | null): Gam
       : defaults.deadzone;
 
   const bindings = {} as GamepadButtonBindings;
-  const boundToKeys = new Set<number>();
   for (const key of ALL_GBA_KEYS) {
     const candidate = raw.bindings?.[key];
     if (Array.isArray(candidate) && candidate.every((n) => Number.isInteger(n) && n >= 0 && n <= 31)) {
@@ -113,6 +123,27 @@ export function normalizeGamepadConfig(raw?: Partial<GamepadConfig> | null): Gam
     } else {
       bindings[key] = [...defaults.bindings[key]];
     }
+  }
+
+  // Legacy migration: prior releases bound Select to [8, 6] (Create + L2) before L2 (6) became
+  // the default Hold-to-Fast-Forward button. If fastForwardButtons has not been explicitly set
+  // yet and Select is still the untouched legacy [8, 6] default (and button 3 is free), migrate
+  // the DualSense-safe Select fallback to North (3) so existing users get LT/L2 fast-forward out
+  // of the box without losing iOS DualSense Select.
+  if (raw.fastForwardButtons === undefined && isLegacyDefaultSelectBinding(bindings.Select)) {
+    const rawRewind = Array.isArray(raw.rewindButtons) ? raw.rewindButtons : [];
+    const altInUse =
+      rawRewind.includes(DEFAULT_GAMEPAD_SELECT_ALT_BUTTON) ||
+      ALL_GBA_KEYS.some(
+        (k) => k !== 'Select' && bindings[k].includes(DEFAULT_GAMEPAD_SELECT_ALT_BUTTON),
+      );
+    if (!altInUse) {
+      bindings.Select = [8, DEFAULT_GAMEPAD_SELECT_ALT_BUTTON];
+    }
+  }
+
+  const boundToKeys = new Set<number>();
+  for (const key of ALL_GBA_KEYS) {
     for (const b of bindings[key]) boundToKeys.add(b);
   }
 
@@ -126,7 +157,23 @@ export function normalizeGamepadConfig(raw?: Partial<GamepadConfig> | null): Gam
     rewindButtons = defaults.rewindButtons.filter((b) => !boundToKeys.has(b));
   }
 
-  return { deadzone, rewindButtons, bindings };
+  const reservedForRewind = new Set<number>(rewindButtons);
+
+  let fastForwardButtons: number[];
+  if (
+    Array.isArray(raw.fastForwardButtons) &&
+    raw.fastForwardButtons.every((n) => Number.isInteger(n) && n >= 0 && n <= 31)
+  ) {
+    fastForwardButtons = Array.from(new Set(raw.fastForwardButtons)).filter(
+      (b) => !boundToKeys.has(b) && !reservedForRewind.has(b),
+    );
+  } else {
+    fastForwardButtons = defaults.fastForwardButtons.filter(
+      (b) => !boundToKeys.has(b) && !reservedForRewind.has(b),
+    );
+  }
+
+  return { deadzone, rewindButtons, fastForwardButtons, bindings };
 }
 
 export interface GamepadLike {
@@ -141,13 +188,12 @@ export interface GamepadLike {
   } | null;
 }
 
-const BUTTON_PRESS_THRESHOLD = 0.5;
-
 export function isButtonPressed(
   button: { readonly pressed: boolean; readonly value: number } | undefined,
+  threshold = DEFAULT_GAMEPAD_BUTTON_THRESHOLD,
 ): boolean {
   if (!button) return false;
-  return button.pressed || button.value >= BUTTON_PRESS_THRESHOLD;
+  return button.pressed || button.value >= threshold;
 }
 
 /**
@@ -222,6 +268,28 @@ export function isGamepadRewindHeld(
 }
 
 /**
+ * Pure helper: returns true if any configured gamepad Fast-Forward button (default LT/L2 = 6)
+ * is currently held on any connected controller (supports analog trigger threshold detection).
+ */
+export function isGamepadFastForwardHeld(
+  gamepads: ReadonlyArray<GamepadLike | null | undefined>,
+  config: GamepadConfig,
+  threshold = DEFAULT_GAMEPAD_BUTTON_THRESHOLD,
+): boolean {
+  const buttons = config.fastForwardButtons;
+  if (!buttons || buttons.length === 0) return false;
+  for (const pad of gamepads) {
+    if (!pad || !pad.connected) continue;
+    for (let i = 0; i < buttons.length; i++) {
+      if (isButtonPressed(pad.buttons[buttons[i]], threshold)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Assigns a primary button index to a GBA key while preserving optional alternate bindings
  * (or replacing all bindings when `keepAlternates` is false).
  */
@@ -232,8 +300,9 @@ export function remapGamepadButton(
   options: { addAlternate?: boolean } = {},
 ): GamepadConfig {
   const next = cloneGamepadConfig(config);
-  // Remove buttonIndex from rewindButtons so remapping a GBA key never triggers rewind.
+  // Remove buttonIndex from rewind/fast-forward buttons so remapping a GBA key never triggers them.
   next.rewindButtons = next.rewindButtons.filter((b) => b !== buttonIndex);
+  next.fastForwardButtons = next.fastForwardButtons.filter((b) => b !== buttonIndex);
   if (options.addAlternate) {
     const existing = next.bindings[key];
     if (!existing.includes(buttonIndex)) {
@@ -267,7 +336,28 @@ export function remapGamepadRewindButton(
   for (const key of ALL_GBA_KEYS) {
     next.bindings[key] = next.bindings[key].filter((b) => b !== buttonIndex);
   }
+  next.fastForwardButtons = next.fastForwardButtons.filter((b) => b !== buttonIndex);
   next.rewindButtons = [buttonIndex];
+  return next;
+}
+
+/**
+ * Assigns a dedicated non-conflicting gamepad button to Hold-to-Fast-Forward (or clears it when null).
+ */
+export function remapGamepadFastForwardButton(
+  config: GamepadConfig,
+  buttonIndex: number | null,
+): GamepadConfig {
+  const next = cloneGamepadConfig(config);
+  if (buttonIndex === null) {
+    next.fastForwardButtons = [];
+    return next;
+  }
+  for (const key of ALL_GBA_KEYS) {
+    next.bindings[key] = next.bindings[key].filter((b) => b !== buttonIndex);
+  }
+  next.rewindButtons = next.rewindButtons.filter((b) => b !== buttonIndex);
+  next.fastForwardButtons = [buttonIndex];
   return next;
 }
 
@@ -329,6 +419,11 @@ export class GamepadManager {
   isRewindHeld(): boolean {
     if (this.captureCallback) return false;
     return isGamepadRewindHeld(this.getConnectedPads(), this.config);
+  }
+
+  isFastForwardHeld(): boolean {
+    if (this.captureCallback) return false;
+    return isGamepadFastForwardHeld(this.getConnectedPads(), this.config);
   }
 
   onStatusChange(listener: (status: GamepadStatus) => void): () => void {

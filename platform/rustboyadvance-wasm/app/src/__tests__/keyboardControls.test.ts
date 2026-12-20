@@ -151,4 +151,71 @@ describe('KeyboardControls stuck-key regression coverage', () => {
     expect(states).toEqual([true, false, true, false]);
     kb.destroy();
   });
+
+  it('supports KeyF hold-to-fast-forward alongside Tab toggle and Space pause, ignoring modifier chords and preventing stuck state', () => {
+    const target = new EventTarget();
+    let active = true;
+    const ffHoldStates: boolean[] = [];
+    const onToggleFastForward = vi.fn();
+    const onTogglePause = vi.fn();
+
+    const kb = new KeyboardControls(target, {
+      isActive: () => active,
+      onFastForwardHoldChange: (held) => ffHoldStates.push(held),
+      onToggleFastForward,
+      onTogglePause,
+    });
+
+    // Ctrl+F / Cmd+F / Alt+F browser shortcuts must NEVER trigger fast-forward
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyF', key: 'f', ctrlKey: true }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyF', key: 'f', metaKey: true }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyF', key: 'f', altKey: true }));
+    expect(ffHoldStates).toEqual([]);
+    expect(kb.isFastForwardHeld()).toBe(false);
+
+    // Holding F triggers once even with OS key repeat and never leaks a GBA button
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyF', key: 'f' }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyF', key: 'f', repeat: true }));
+    expect(ffHoldStates).toEqual([true]);
+    expect(kb.isFastForwardHeld()).toBe(true);
+    expect(kb.getMask()).toBe(0);
+
+    // Tab toggle and Space pause still work cleanly alongside F
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'Tab', key: 'Tab' }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'Space', key: ' ' }));
+    expect(onToggleFastForward).toHaveBeenCalledTimes(1);
+    expect(onTogglePause).toHaveBeenCalledTimes(1);
+
+    // Releasing F exits hold fast-forward
+    target.dispatchEvent(makeKeyEvent('keyup', { code: 'KeyF', key: 'f' }));
+    expect(ffHoldStates).toEqual([true, false]);
+    expect(kb.isFastForwardHeld()).toBe(false);
+
+    // Pressing Ctrl or Alt mid-hold releases F cleanly (guards Ctrl+Tab / Alt+Tab)
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyF', key: 'f' }));
+    expect(kb.isFastForwardHeld()).toBe(true);
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'ControlLeft', key: 'Control', ctrlKey: true }));
+    expect(kb.isFastForwardHeld()).toBe(false);
+    expect(ffHoldStates).toEqual([true, false, true, false]);
+
+    // Pressing Meta mid-hold releases F cleanly
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyF', key: 'f' }));
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'MetaLeft', key: 'Meta', metaKey: true }));
+    expect(kb.isFastForwardHeld()).toBe(false);
+    expect(ffHoldStates).toEqual([true, false, true, false, true, false]);
+
+    // Releases cleanly if modal opens mid-hold and keyup arrives while inactive, or on clearAll
+    target.dispatchEvent(makeKeyEvent('keydown', { code: '', key: 'f' }));
+    expect(kb.isFastForwardHeld()).toBe(true);
+    active = false;
+    target.dispatchEvent(makeKeyEvent('keyup', { code: '', key: 'F' }));
+    expect(kb.isFastForwardHeld()).toBe(false);
+
+    active = true;
+    target.dispatchEvent(makeKeyEvent('keydown', { code: 'KeyF', key: 'f' }));
+    expect(kb.isFastForwardHeld()).toBe(true);
+    kb.clearAll();
+    expect(kb.isFastForwardHeld()).toBe(false);
+    kb.destroy();
+  });
 });
