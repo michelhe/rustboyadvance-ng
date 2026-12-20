@@ -350,7 +350,7 @@ impl GameBoyAdvance {
     {
         let cycles_to_run = CYCLES_FULL_REFRESH.saturating_sub(*overshoot);
         let start_time = self.cpu.bus.scheduler.timestamp();
-        let end_time = start_time + cycles_to_run;
+        let end_time = start_time.wrapping_add(cycles_to_run);
 
         self.cpu
             .bus
@@ -360,9 +360,12 @@ impl GameBoyAdvance {
         let mut stopped = false;
 
         'running: loop {
-            while self.cpu.bus.scheduler.timestamp()
-                <= unsafe { self.cpu.bus.scheduler.timestamp_of_next_event_unchecked() }
-            {
+            while unsafe {
+                self.cpu
+                    .bus
+                    .scheduler
+                    .is_before_or_at_next_event_unchecked()
+            } {
                 match self.get_bus_master() {
                     Some(BusMaster::Dma) => self.dma_step(),
                     Some(BusMaster::Cpu) => {
@@ -406,7 +409,7 @@ impl GameBoyAdvance {
             }
         }
 
-        let elapsed = self.cpu.bus.scheduler.timestamp() - start_time;
+        let elapsed = self.cpu.bus.scheduler.timestamp().wrapping_sub(start_time);
         *overshoot = elapsed.saturating_sub(cycles_to_run);
         stopped
     }
@@ -601,7 +604,7 @@ impl GameBoyAdvance {
         let ts = sched.timestamp();
         match sched.peek_next_with_time() {
             Some((ev, ev_time)) => {
-                let delta = (ev_time as i128) - (ts as i128);
+                let delta = ev_time.wrapping_sub(ts) as isize;
                 let _ = writeln!(
                     out,
                     "timestamp={} pending={} next={:?} at={} (delta={:+})",

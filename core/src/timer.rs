@@ -50,8 +50,11 @@ impl Timer {
 
     #[inline]
     fn sync_timer_data(&mut self, timestamp: usize) {
-        let ticks_passed = (timestamp - self.start_time) >> self.prescalar_shift;
-        self.data += ticks_passed as u16;
+        let elapsed = timestamp.wrapping_sub(self.start_time) as isize;
+        if elapsed > 0 {
+            let ticks_passed = (elapsed as usize) >> self.prescalar_shift;
+            self.data = self.data.wrapping_add(ticks_passed as u16);
+        }
     }
 
     #[inline]
@@ -275,4 +278,51 @@ bitfield! {
     cascade, _ : 2;
     irq_enabled, _ : 6;
     enabled, set_enabled : 7;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::interrupt::IrqBitmask;
+
+    #[test]
+    fn test_timer_sync_and_overflow_across_usize_max() {
+        let irq_flags = Rc::new(Cell::new(IrqBitmask(0)));
+        let mut sched = Scheduler::new();
+        let mut timers = Timers::new(irq_flags.clone());
+        let mut dmac = DmaController::new(irq_flags.clone());
+        let mut apu = SoundController::new(&mut sched, 48_000.0);
+
+        // Start 1,000 cycles below usize::MAX
+        let start = usize::MAX - 999;
+        sched.update(start);
+
+        // Reload = 0xF800 => 0x0800 (2,048) cycles to overflow, wrapping past 0
+        timers.handle_write(REG_TM0CNT_L, 0xF800, &mut sched);
+        timers.handle_write(REG_TM0CNT_H, 0x00C0, &mut sched); // enable + IRQ, prescaler /1
+
+        // Advance 1,500 cycles (timestamp wraps to 500, before overflow at 1,048)
+        sched.update(1_500);
+        assert_eq!(sched.timestamp(), 500);
+        assert_eq!(timers.handle_read(REG_TM0CNT_L, &sched), 0xF800 + 1_500);
+
+        // Fire the overflow event at start.wrapping_add(2_048) (wrapped past 0)
+        let overflow_time = start.wrapping_add(2_048);
+        assert_eq!(overflow_time, 1_048);
+        let (next_ev, next_delay) =
+            timers.handle_overflow_event(0, overflow_time, &mut apu, &mut dmac);
+        assert_eq!(next_ev, EventType::TimerOverflow(0));
+        assert_eq!(next_delay, 2_048);
+        assert!(irq_flags.get().Timer0_Overflow());
+        assert_eq!(timers[0].data, 0xF800);
+
+        // Disabled timer sitting across a wrap must keep its counter value untouched
+        timers.handle_write(REG_TM1CNT_L, 0x1234, &mut sched);
+        timers.handle_write(REG_TM1CNT_H, 0x0000, &mut sched);
+        sched.update(usize::MAX - sched.timestamp() + 100);
+        assert_eq!(timers.handle_read(REG_TM1CNT_L, &sched), 0x1234);
+    }
 }

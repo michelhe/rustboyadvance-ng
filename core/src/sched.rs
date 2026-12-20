@@ -54,9 +54,8 @@ pub type FutureEvent = (EventType, usize);
 impl Ord for Event {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .time
-            .cmp(&self.time)
+        (other.time.wrapping_sub(self.time) as isize)
+            .cmp(&0)
             .then_with(|| other.typ.cmp(&self.typ))
     }
 }
@@ -114,7 +113,7 @@ impl Scheduler {
     /// Schedule an event to be executed in `when` cycles from now
     pub fn schedule(&mut self, event: FutureEvent) {
         let (typ, when) = event;
-        let event = Event::new(typ, self.timestamp + when);
+        let event = Event::new(typ, self.timestamp.wrapping_add(when));
         self.events.push(event);
     }
 
@@ -137,12 +136,12 @@ impl Scheduler {
     /// Updates the scheduler timestamp
     #[inline]
     pub fn update(&mut self, cycles: usize) {
-        self.timestamp += cycles;
+        self.timestamp = self.timestamp.wrapping_add(cycles);
     }
 
     pub fn pop_pending_event(&mut self) -> Option<(EventType, usize)> {
         if let Some(event) = self.events.peek() {
-            if self.timestamp >= event.time {
+            if (self.timestamp.wrapping_sub(event.time) as isize) >= 0 {
                 // remove the event
                 let event = self.events.pop().unwrap_or_else(|| unreachable!());
                 Some((event.get_type(), event.time))
@@ -156,13 +155,14 @@ impl Scheduler {
 
     #[inline]
     pub fn fast_forward_to_next(&mut self) {
-        self.timestamp += self.get_cycles_to_next_event();
+        self.timestamp = self.timestamp.wrapping_add(self.get_cycles_to_next_event());
     }
 
     #[inline]
     pub fn get_cycles_to_next_event(&self) -> usize {
         if let Some(event) = self.events.peek() {
-            event.time - self.timestamp
+            let delta = event.time.wrapping_sub(self.timestamp) as isize;
+            if delta > 0 { delta as usize } else { 0 }
         } else {
             0
         }
@@ -178,6 +178,15 @@ impl Scheduler {
     }
 
     #[inline]
+    /// Returns whether `self.timestamp` is before or at the next event's timestamp using
+    /// wrap-safe modular half-range comparison.
+    /// Safety - Only safe to call when we know the event queue is not empty
+    pub unsafe fn is_before_or_at_next_event_unchecked(&self) -> bool {
+        let next_time = unsafe { self.timestamp_of_next_event_unchecked() };
+        (next_time.wrapping_sub(self.timestamp) as isize) >= 0
+    }
+
+    #[inline]
     pub fn timestamp(&self) -> usize {
         self.timestamp
     }
@@ -190,7 +199,7 @@ impl Scheduler {
     pub fn measure_cycles<F: FnMut()>(&mut self, mut f: F) -> usize {
         let start = self.timestamp;
         f();
-        self.timestamp - start
+        self.timestamp.wrapping_sub(start)
     }
 }
 
@@ -335,5 +344,59 @@ mod test {
             let typ = e.get_type();
             println!("{:?}", typ);
         }
+    }
+
+    #[test]
+    fn test_scheduler_wraps_across_usize_max() {
+        let mut sched = Scheduler::new();
+        // Position 100 cycles below usize::MAX (exercises wraparound on both 32-bit and 64-bit)
+        let start = usize::MAX - 99;
+        sched.update(start);
+
+        let pre_wrap = start.wrapping_add(40); // usize::MAX - 59
+        let post_wrap_early = start.wrapping_add(150); // 50
+        let post_wrap_limit = start.wrapping_add(280_896); // 280_796
+
+        // Insert wrapped events before pre-wrap event to verify BinaryHeap modular ordering
+        sched.schedule_at(EventType::RunLimitReached, post_wrap_limit);
+        sched.schedule((EventType::Apu(ApuEvent::Sample), 150));
+        sched.schedule((EventType::Gpu(GpuEvent::VBlankHBlank), 150)); // equal timestamp tie
+        sched.schedule((EventType::Gpu(GpuEvent::HBlank), 40));
+
+        assert_eq!(sched.pop_pending_event(), None);
+        assert!(unsafe { sched.is_before_or_at_next_event_unchecked() });
+        assert_eq!(sched.get_cycles_to_next_event(), 40);
+
+        // 1. Pre-wrap event pops first
+        sched.fast_forward_to_next();
+        assert_eq!(sched.timestamp(), pre_wrap);
+        assert_eq!(
+            sched.pop_pending_event(),
+            Some((EventType::Gpu(GpuEvent::HBlank), pre_wrap))
+        );
+
+        // 2. Post-wrap events pop next in deterministic EventType tie-break order (Gpu < Apu)
+        assert_eq!(sched.get_cycles_to_next_event(), 110);
+        let before_wrap = sched.timestamp();
+        sched.fast_forward_to_next();
+        assert_eq!(sched.timestamp().wrapping_sub(before_wrap), 110);
+        assert_eq!(sched.timestamp(), post_wrap_early);
+        assert_eq!(
+            sched.pop_pending_event(),
+            Some((EventType::Gpu(GpuEvent::VBlankHBlank), post_wrap_early))
+        );
+        assert_eq!(
+            sched.pop_pending_event(),
+            Some((EventType::Apu(ApuEvent::Sample), post_wrap_early))
+        );
+
+        // 3. Overdue check across wrap boundary: step 2 cycles past RunLimitReached
+        sched.update(post_wrap_limit.wrapping_sub(sched.timestamp()) + 2);
+        assert!(!unsafe { sched.is_before_or_at_next_event_unchecked() });
+        assert_eq!(sched.get_cycles_to_next_event(), 0);
+        assert_eq!(
+            sched.pop_pending_event(),
+            Some((EventType::RunLimitReached, post_wrap_limit))
+        );
     }
 }

@@ -263,6 +263,96 @@ export function buildSyntheticIrqRom() {
   return rom;
 }
 
+/**
+ * Builds a minimal 4 KiB synthetic GBA ROM that:
+ *  - Enables Mode 3 + VBlank IRQ and increments [0x0300_0200] every VBlank,
+ *    writing a changing RGB555 color into Mode 3 VRAM pixel (0, 0).
+ *  - On VBlank #6 (right below the 2^32 cycle boundary), enables Timer 0
+ *    (TM0CNT_L = 0, TM0CNT_H = 0x00C0: /1 prescaler + IRQ), counting Timer 0
+ *    overflow IRQs at [0x0300_0204] and reading live TM0CNT_L into [0x0300_0208].
+ */
+export function buildSchedulerWrapRom() {
+  const rom = new Uint8Array(0x1000);
+  writeU32LE(rom, 0x0000, 0xea00_003e); // B 0x0100
+  const title = 'SCHED64WRAP';
+  for (let i = 0; i < title.length; i++) rom[0xa0 + i] = title.charCodeAt(i);
+  let chk = 0;
+  for (let i = 0xa0; i <= 0xbc; i++) chk = (chk - rom[i]) & 0xff;
+  rom[0xbd] = (chk - 0x19) & 0xff;
+
+  const handler = [
+    0xe3a0_0301, // 0x200: MOV  r0, #0x04000000
+    0xe280_0c02, // 0x204: ADD  r0, r0, #0x200       (0x0400_0200)
+    0xe1d0_10b2, // 0x208: LDRH r1, [r0, #2]         (IF)
+    0xe1c0_10b2, // 0x20c: STRH r1, [r0, #2]         (ack all)
+    0xe3a0_2403, // 0x210: MOV  r2, #0x03000000
+    // VBlank (bit 0)
+    0xe311_0001, // 0x214: TST  r1, #1
+    0x0a00_000c, // 0x218: BEQ  0x250
+    0xe592_3200, // 0x21c: LDR  r3, [r2, #0x200]
+    0xe283_3001, // 0x220: ADD  r3, r3, #1
+    0xe582_3200, // 0x224: STR  r3, [r2, #0x200]
+    0xe3a0_c406, // 0x228: MOV  r12, #0x06000000     (VRAM pixel 0,0)
+    0xe1cc_30b0, // 0x22c: STRH r3, [r12, #0]        (visible color changes each VBlank)
+    0xe353_0006, // 0x230: CMP  r3, #6               (enable Timer 0 on VBlank #6)
+    0x1a00_0005, // 0x234: BNE  0x250
+    0xe240_cc01, // 0x238: SUB  r12, r0, #0x100      (0x0400_0100)
+    0xe3a0_3000, // 0x23c: MOV  r3, #0
+    0xe1cc_30b0, // 0x240: STRH r3, [r12, #0]        (TM0CNT_L = 0)
+    0xe3a0_30c0, // 0x244: MOV  r3, #0xC0            (enable + IRQ, /1)
+    0xe1cc_30b2, // 0x248: STRH r3, [r12, #2]        (TM0CNT_H = 0x00C0)
+    0xe1a0_0000, // 0x24c: NOP
+    // Timer 0 (bit 3) at 0x250
+    0xe311_0008, // 0x250: TST  r1, #8
+    0x0a00_0005, // 0x254: BEQ  0x270
+    0xe592_3204, // 0x258: LDR  r3, [r2, #0x204]
+    0xe283_3001, // 0x25c: ADD  r3, r3, #1
+    0xe582_3204, // 0x260: STR  r3, [r2, #0x204]
+    0xe240_cc01, // 0x264: SUB  r12, r0, #0x100
+    0xe1dc_30b0, // 0x268: LDRH r3, [r12, #0]        (live TM0CNT_L read)
+    0xe582_3208, // 0x26c: STR  r3, [r2, #0x208]
+    // 0x270
+    0xe12f_ff1e, // 0x270: BX   lr
+  ];
+  handler.forEach((w, i) => writeU32LE(rom, 0x0200 + i * 4, w));
+
+  const main = [
+    0xe3a0_0408, // MOV  r0, #0x08000000
+    0xe280_0c02, // ADD  r0, r0, #0x200
+    0xe3a0_1301, // MOV  r1, #0x04000000
+    0xe501_0004, // STR  r0, [r1, #-4]               ([0x0300_7ffc] = handler)
+    0xe3a0_2c04, // MOV  r2, #0x400
+    0xe382_2003, // ORR  r2, r2, #3                  (DISPCNT = Mode 3 + BG2)
+    0xe1c1_20b0, // STRH r2, [r1, #0]
+    0xe3a0_2008, // MOV  r2, #8
+    0xe1c1_20b4, // STRH r2, [r1, #4]                (DISPSTAT = VBlank IRQ)
+    0xe281_3c02, // ADD  r3, r1, #0x200
+    0xe3a0_2009, // MOV  r2, #9                      (IE = VBlank | Timer0)
+    0xe1c3_20b0, // STRH r2, [r3, #0]
+    0xe3a0_2001, // MOV  r2, #1
+    0xe1c3_20b8, // STRH r2, [r3, #8]                (IME = 1)
+    0xeaff_fffe, // B .
+  ];
+  main.forEach((w, i) => writeU32LE(rom, 0x0100 + i * 4, w));
+  return rom;
+}
+
+function shiftSavestateSchedulerCycles(stateBytes, deltaCycles) {
+  const dv = new DataView(stateBytes.buffer, stateBytes.byteOffset, stateBytes.byteLength);
+  dv.setBigUint64(0, dv.getBigUint64(0, true) + deltaCycles, true);
+  const evCount = Number(dv.getBigUint64(8, true));
+  let off = 16;
+  for (let i = 0; i < evCount; i++) {
+    const variant = dv.getUint32(off, true);
+    off += 4;
+    if (variant === 1 || variant === 2) off += 4;
+    else if (variant === 3 || variant === 4) off += 8;
+    else if (variant !== 0) throw new Error(`Unexpected EventType discriminant ${variant}`);
+    dv.setBigUint64(off, dv.getBigUint64(off, true) + deltaCycles, true);
+    off += 8;
+  }
+}
+
 function installBrowserMocks() {
   if (typeof globalThis.AudioContext === 'undefined') {
     globalThis.AudioContext = class AudioContext {
@@ -365,6 +455,91 @@ export function runSuiteWithEmulator(Emulator, opts) {
       );
       assert(totalSamples > 0, `expected audio samples > 0, got ${totalSamples}`);
       return `pixel=(${r},${g},${b}) samples=${totalSamples}`;
+    } finally {
+      emu.free();
+    }
+  });
+
+  // 1b. 32-bit scheduler/timer wraparound regression test on wasm32 (crosses u32::MAX -> 0 at frame 15,290)
+  runCase('synthetic/scheduler-u32-wraparound (crosses 2^32 cycles)', () => {
+    const CYCLES_FULL_REFRESH = 280896;
+    const bios = buildRegressionBios();
+    const rom = buildSchedulerWrapRom();
+    const { ctx, state } = makeMockCanvasCtx();
+    const emu = new Emulator(bios, rom, 48000);
+    try {
+      emu.skip_bios();
+      for (let f = 0; f < 5; f++) {
+        emu.step_frame();
+        emu.discard_audio_samples();
+      }
+
+      // Advance serialized scheduler cleanly to frame 15,288 (2 frames below u32::MAX)
+      const stateBytes = new Uint8Array(emu.save_state());
+      shiftSavestateSchedulerCycles(stateBytes, BigInt(15283) * BigInt(CYCLES_FULL_REFRESH));
+      emu.restore_snapshot(stateBytes);
+
+      let prevTs = JSON.parse(emu.dump_cpu_registers_json()).scheduler_timestamp;
+      let prevVblanks = 5;
+      let prevTm0 = 0;
+      let prevPixel0 = -1;
+      let wrapped = false;
+
+      for (let step = 1; step <= 8; step++) {
+        emu.run_frame(ctx);
+        const samples = emu.collect_audio_samples().length;
+        const cpu = JSON.parse(emu.dump_cpu_registers_json());
+        const iwram = emu.dump_iwram();
+        const dv = new DataView(iwram.buffer, iwram.byteOffset, iwram.byteLength);
+        const vblanks = dv.getUint32(0x200, true);
+        const tm0 = dv.getUint32(0x204, true);
+        const pixel0 = state.lastImg.data[0];
+        const elapsed = (cpu.scheduler_timestamp - prevTs) >>> 0;
+
+        if (cpu.scheduler_timestamp < prevTs) {
+          wrapped = true;
+        }
+
+        assert(
+          elapsed >= CYCLES_FULL_REFRESH - 64 && elapsed <= CYCLES_FULL_REFRESH + 64,
+          `step ${step}: scheduler stalled/miscalculated across wrap (prev=${prevTs}, cur=${cpu.scheduler_timestamp}, elapsed=${elapsed})`
+        );
+        assert(
+          vblanks === prevVblanks + 1,
+          `step ${step}: VBlank IRQ stopped firing (prev=${prevVblanks}, cur=${vblanks})`
+        );
+        assert(samples > 0, `step ${step}: audio stopped generating samples across u32::MAX wrap`);
+        assert(pixel0 !== prevPixel0, `step ${step}: framebuffer froze across u32::MAX wrap`);
+        if (step >= 2) {
+          assert(
+            tm0 >= prevTm0 + 4,
+            `step ${step}: Timer 0 IRQs stopped firing (prev=${prevTm0}, cur=${tm0})`
+          );
+        }
+
+        prevTs = cpu.scheduler_timestamp;
+        prevVblanks = vblanks;
+        prevTm0 = tm0;
+        prevPixel0 = pixel0;
+      }
+
+      assert(wrapped, `expected 32-bit scheduler_timestamp to wrap across u32::MAX -> 0 (final=${prevTs})`);
+
+      // Verify save/restore after wrapping past 0 continues running cleanly on wasm32
+      const postWrapState = new Uint8Array(emu.save_state());
+      emu.restore_snapshot(postWrapState);
+      emu.run_frame(ctx);
+      const afterRestoreTs = JSON.parse(emu.dump_cpu_registers_json()).scheduler_timestamp;
+      const afterRestoreElapsed = (afterRestoreTs - prevTs) >>> 0;
+      const afterRestoreSamples = emu.collect_audio_samples().length;
+      assert(
+        afterRestoreElapsed >= CYCLES_FULL_REFRESH - 64 &&
+          afterRestoreElapsed <= CYCLES_FULL_REFRESH + 64,
+        `post-wrap restore stalled (prev=${prevTs}, cur=${afterRestoreTs}, elapsed=${afterRestoreElapsed})`
+      );
+      assert(afterRestoreSamples > 0, 'post-wrap restore produced 0 audio samples');
+
+      return `wrapped_ts=${afterRestoreTs} vblanks=${prevVblanks + 1} tm0_irqs=${prevTm0}`;
     } finally {
       emu.free();
     }
