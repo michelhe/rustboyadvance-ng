@@ -19,8 +19,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
   <title>RustBoyAdvance</title>
-  <script type="module" crossorigin src="./assets/index-xF-6ZGUS.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-BxY24CyO.css">
+  <script type="module" crossorigin src="./assets/index-CpKAA3_A.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-7GmTYmAQ.css">
 </head>
 <body>
   <noscript>JavaScript and WebAssembly are required to run RustBoyAdvance.</noscript>
@@ -222,6 +222,7 @@
         <div id="screen-stage" class="screen-stage">
           <div id="screen-bezel" class="screen-bezel">
             <canvas id="gba-screen" width="240" height="160"></canvas>
+            <div id="rewind-effect-overlay" class="rewind-effect-overlay" aria-hidden="true"></div>
             <div id="rewind-status-pill" class="rewind-status-pill mono" aria-live="polite" hidden>
               &#8634; REW 2x &middot; -0.0s
             </div>
@@ -406,6 +407,14 @@
                 <option value="3">3x</option>
                 <option value="4">4x</option>
               </select>
+            </label>
+
+            <label class="setting-row setting-row--with-desc">
+              <span class="setting-label-group">
+                <span>Black &amp; white rewind effect</span>
+                <span class="setting-desc muted">Fade screen to monochrome while rewinding (Sands of Time style)</span>
+              </span>
+              <input id="setting-rewind-visual-effect" type="checkbox" checked />
             </label>
 
             <label class="setting-row">
