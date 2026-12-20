@@ -61,6 +61,7 @@ import {
   type RewindStatus,
   Rgb565CanvasRenderer,
 } from './rewindController';
+import { RewindVisualEffectController } from './rewindVisualEffect';
 import {
   buildSaveFileName,
   formatBytes,
@@ -188,6 +189,7 @@ class RustBoyAdvanceApp {
   private debugLog = new DebugLogRing(500);
   private replayBuffer = new RollingReplayBuffer();
   private rewind: RewindController | null = null;
+  private rewindVisualEffect: RewindVisualEffectController;
   private rgb565Renderer = new Rgb565CanvasRenderer();
   private saveSync: SaveRollbackCoordinator;
   private fullscreen: FullscreenController;
@@ -248,6 +250,18 @@ class RustBoyAdvanceApp {
     const ctx = this.canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Could not acquire 2D canvas context');
     this.ctx = ctx;
+
+    this.rewindVisualEffect = new RewindVisualEffectController(
+      {
+        bezel: byId('screen-bezel'),
+        canvas: this.canvas,
+        overlay: byId('rewind-effect-overlay'),
+      },
+      {
+        rewindEnabled: this.settings.rewindEnabled,
+        effectEnabled: this.settings.rewindVisualEffect,
+      },
+    );
 
     this.debugLog.installConsoleCapture();
     this.installGlobalCrashHandlers();
@@ -475,6 +489,9 @@ class RustBoyAdvanceApp {
         this.setRewindSource('gamepad', false);
         this.fastForward.setSource('gamepad', false);
         this.releaseAllInputs();
+        if (!this.rewind?.isActive()) {
+          this.rewindVisualEffect.reset('gamepad-disconnect');
+        }
       }
       this.updateGamepadPills(status.connected, status.primaryName);
       this.updateTouchControlsVisibility();
@@ -602,6 +619,11 @@ class RustBoyAdvanceApp {
   private onRewindEntered(): void {
     this.audio.setRewindMuted(true);
     this.fastForward.setContext({ rewinding: true });
+    this.rewindVisualEffect.sync({
+      rewindEnabled: this.settings.rewindEnabled,
+      effectEnabled: this.settings.rewindVisualEffect,
+      rewinding: true,
+    });
     if (this.emulator) {
       this.emulator.set_pressed_keys(0);
       this.emulator.discard_audio_samples();
@@ -615,6 +637,7 @@ class RustBoyAdvanceApp {
   private commitRewind(): void {
     if (!this.rewind || !this.rewind.isActive()) {
       this.resetRewindSources();
+      this.rewindVisualEffect.reset('commit');
       this.fastForward.setContext({ rewinding: false });
       this.audio.setRewindMuted(false);
       this.updateRewindUi();
@@ -623,6 +646,7 @@ class RustBoyAdvanceApp {
 
     const result = this.rewind.commitAndExit();
     this.resetRewindSources();
+    this.rewindVisualEffect.reset('commit');
 
     if (this.fullscreen.getState().active && byId('settings-modal').hidden) {
       this.fullscreen.setOverlayPinned(false);
@@ -657,6 +681,7 @@ class RustBoyAdvanceApp {
   private abortRewind(): void {
     this.rewind?.abort();
     this.resetRewindSources();
+    this.rewindVisualEffect.reset('abort');
     this.fastForward.setContext({ rewinding: false });
     this.audio.setRewindMuted(false);
     if (this.fullscreen.getState().active && byId('settings-modal').hidden) {
@@ -704,6 +729,11 @@ class RustBoyAdvanceApp {
     touchRewindBtn.hidden = !enabled;
 
     if (!enabled || !this.emulator || !this.rewind) {
+      this.rewindVisualEffect.sync({
+        rewindEnabled: enabled,
+        effectEnabled: this.settings.rewindVisualEffect,
+        rewinding: false,
+      });
       statusPill.hidden = true;
       hudRewindBtn.disabled = true;
       hudRewindBtn.setAttribute('aria-pressed', 'false');
@@ -715,6 +745,11 @@ class RustBoyAdvanceApp {
     }
 
     const status = statusOverride ?? this.rewind.getStatus();
+    this.rewindVisualEffect.sync({
+      rewindEnabled: enabled,
+      effectEnabled: this.settings.rewindVisualEffect,
+      rewinding: status.active,
+    });
     const canRewind = status.anchorEndFrame > status.startFrame;
 
     hudRewindBtn.disabled = !canRewind;
@@ -758,6 +793,11 @@ class RustBoyAdvanceApp {
     this.replayBuffer.setRewindOptimized(this.settings.rewindEnabled);
     this.replayBuffer.setMaxBytes(this.settings.replayBufferCapMb * 1024 * 1024);
     this.rewind?.setSpeed(this.settings.rewindSpeed);
+    this.rewindVisualEffect.sync({
+      rewindEnabled: this.settings.rewindEnabled,
+      effectEnabled: this.settings.rewindVisualEffect,
+      rewinding: Boolean(this.rewind?.isActive()),
+    });
     this.fastForward.setSpeed(this.settings.fastForwardSpeed);
     this.updateTouchControlsVisibility();
     this.updateFastForwardUi();
@@ -887,6 +927,7 @@ class RustBoyAdvanceApp {
         this.rafId = null;
       }
       this.abortRewind();
+      this.rewindVisualEffect.reset('crash');
       this.fastForward.clearAll();
       this.fastForward.setContext({ inGame: false, paused: true, rewinding: false });
       this.audio.setFastForwardMuted(false);
@@ -1499,6 +1540,7 @@ class RustBoyAdvanceApp {
         emu.has_backup() ? (emu.export_backup() ?? null) : null,
       );
       this.resetRewindSources();
+      this.rewindVisualEffect.reset('stop');
       this.gamepadCombo.reset();
       this.paused = false;
       this.fastForward.clearAll();
@@ -1567,6 +1609,7 @@ class RustBoyAdvanceApp {
     } else {
       this.abortRewind();
     }
+    this.rewindVisualEffect.reset('stop');
 
     this.videoRecorder.abort();
     await this.fullscreen.exit('exit-game');
@@ -1706,6 +1749,9 @@ class RustBoyAdvanceApp {
     if (!this.emulator) return;
     if (paused && this.rewind?.isActive()) {
       this.commitRewind();
+    }
+    if (paused) {
+      this.rewindVisualEffect.reset('pause');
     }
     this.paused = paused;
     const pauseBtn = byId<HTMLButtonElement>('btn-pause');
@@ -1929,6 +1975,7 @@ class RustBoyAdvanceApp {
     // Swap in the freshly cold-booted emulator WITHOUT flushing the old emulator's
     // dirty backup, so stale RAM cannot overwrite the newly imported save.
     this.abortRewind();
+    this.rewindVisualEffect.reset('import-save');
     const previousEmulator = this.emulator;
     this.emulator = result.emulator;
     previousEmulator.free();
@@ -2040,6 +2087,7 @@ class RustBoyAdvanceApp {
         void this.captureActiveSaveThumbnailBestEffort(this.activeRomId, savedRec.updatedAt);
       }
       this.abortRewind();
+      this.rewindVisualEffect.reset('load-state');
       this.replayBuffer.reset();
       this.audio.clearBuffer();
       this.updateRewindUi();
@@ -2055,6 +2103,7 @@ class RustBoyAdvanceApp {
     if (this.rewind?.isActive()) {
       this.commitRewind();
     }
+    this.rewindVisualEffect.reset('menu');
     this.fastForward.clearHoldSources();
     this.fastForward.setContext({ modalOpen: true });
     this.fullscreen.setOverlayPinned(true);
@@ -2101,6 +2150,9 @@ class RustBoyAdvanceApp {
     byId<HTMLInputElement>('setting-rewind-enabled').checked = this.settings.rewindEnabled;
     byId<HTMLSelectElement>('setting-rewind-speed').value = String(this.settings.rewindSpeed);
     byId<HTMLSelectElement>('setting-rewind-speed').disabled = !this.settings.rewindEnabled;
+    const rewindVisualEl = byId<HTMLInputElement>('setting-rewind-visual-effect');
+    rewindVisualEl.checked = this.settings.rewindVisualEffect;
+    rewindVisualEl.disabled = !this.settings.rewindEnabled;
     byId<HTMLSelectElement>('setting-replay-budget-mb').value = String(
       this.settings.replayBufferCapMb,
     );
@@ -2797,8 +2849,18 @@ class RustBoyAdvanceApp {
       }
     };
     hudRewindBtn.addEventListener('lostpointercapture', (e) => endHudRewind(e.pointerId));
+    hudRewindBtn.addEventListener('touchend', () => endHudRewind(), { passive: true });
+    hudRewindBtn.addEventListener('touchcancel', () => endHudRewind(), { passive: true });
     window.addEventListener('pointerup', (e) => endHudRewind(e.pointerId));
     window.addEventListener('pointercancel', (e) => endHudRewind(e.pointerId));
+    window.addEventListener(
+      'touchcancel',
+      () => {
+        endHudRewind();
+        this.finishScrubBarDrag();
+      },
+      { passive: true },
+    );
 
     // Compact Scrub Bar (drag-to-seek across full rolling buffer window)
     const scrubber = byId<HTMLInputElement>('rewind-scrubber');
@@ -2844,6 +2906,20 @@ class RustBoyAdvanceApp {
     scrubber.addEventListener('pointercancel', () => {
       this.finishScrubBarDrag();
     });
+    scrubber.addEventListener(
+      'touchend',
+      () => {
+        this.finishScrubBarDrag();
+      },
+      { passive: true },
+    );
+    scrubber.addEventListener(
+      'touchcancel',
+      () => {
+        this.finishScrubBarDrag();
+      },
+      { passive: true },
+    );
     scrubber.addEventListener('blur', () => {
       this.finishScrubBarDrag();
     });
@@ -2955,6 +3031,7 @@ class RustBoyAdvanceApp {
     byId('btn-soft-reset').addEventListener('click', () => {
       if (!this.emulator) return;
       this.abortRewind();
+      this.rewindVisualEffect.reset('soft-reset');
       this.fastForward.clearAll();
       this.flushDirtyBackupSync();
       this.releaseAllInputs();
@@ -3005,6 +3082,7 @@ class RustBoyAdvanceApp {
     byId<HTMLInputElement>('setting-rewind-enabled').addEventListener('change', (e) => {
       this.settings.rewindEnabled = (e.target as HTMLInputElement).checked;
       byId<HTMLSelectElement>('setting-rewind-speed').disabled = !this.settings.rewindEnabled;
+      byId<HTMLInputElement>('setting-rewind-visual-effect').disabled = !this.settings.rewindEnabled;
       this.applySettingsToRuntime();
       this.updateDebugReplayStatusText();
       void this.persistSettings();
@@ -3012,6 +3090,12 @@ class RustBoyAdvanceApp {
 
     byId<HTMLSelectElement>('setting-rewind-speed').addEventListener('change', (e) => {
       this.settings.rewindSpeed = Number((e.target as HTMLSelectElement).value);
+      this.applySettingsToRuntime();
+      void this.persistSettings();
+    });
+
+    byId<HTMLInputElement>('setting-rewind-visual-effect').addEventListener('change', (e) => {
+      this.settings.rewindVisualEffect = (e.target as HTMLInputElement).checked;
       this.applySettingsToRuntime();
       void this.persistSettings();
     });
@@ -3115,6 +3199,7 @@ class RustBoyAdvanceApp {
         if (this.rewind?.isActive()) {
           this.commitRewind();
         }
+        this.rewindVisualEffect.reset('visibility-hidden');
         this.flushDirtyBackupSync();
         this.releaseAllInputs();
         void this.audio.suspend();
@@ -3131,6 +3216,7 @@ class RustBoyAdvanceApp {
       if (this.rewind?.isActive()) {
         this.commitRewind();
       }
+      this.rewindVisualEffect.reset('pagehide');
       this.flushDirtyBackupSync();
       this.releaseAllInputs();
       void this.audio.suspend();
@@ -3140,11 +3226,16 @@ class RustBoyAdvanceApp {
       if (this.rewind?.isActive()) {
         this.commitRewind();
       }
+      this.rewindVisualEffect.reset('blur');
       this.releaseAllInputs();
     });
 
     window.addEventListener('orientationchange', () => {
       this.clearPointerRewindSources();
+      if (this.rewind?.isActive()) {
+        this.commitRewind();
+      }
+      this.rewindVisualEffect.reset('orientationchange');
       this.releaseAllInputs();
       this.updateFullscreenConditions();
     });

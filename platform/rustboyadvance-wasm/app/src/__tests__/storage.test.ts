@@ -183,26 +183,49 @@ describe('storage & legacy migration helpers', () => {
     expect(await storage.getSaveState('BPEE-1234', 1)).toBeNull();
   });
 
-  it('persists and normalizes rewindEnabled, rewindSpeed, and gamepad rewindButtons settings', async () => {
+  it('persists and normalizes rewindEnabled, rewindSpeed, rewindVisualEffect, and gamepad rewindButtons settings', async () => {
     const defaults = createDefaultSettings();
     expect(defaults.rewindEnabled).toBe(true);
     expect(defaults.rewindSpeed).toBe(2);
+    expect(defaults.rewindVisualEffect).toBe(true);
     expect(defaults.gamepad.rewindButtons).toEqual([7]);
 
+    // Missing rewindVisualEffect in legacy stored settings defaults to true
+    expect(normalizeSettings({}).rewindVisualEffect).toBe(true);
+    expect(normalizeSettings({ rewindEnabled: true }).rewindVisualEffect).toBe(true);
+
     // Invalid/out-of-range values fall back safely
-    const normalized = normalizeSettings({ rewindEnabled: false, rewindSpeed: 99 });
+    const normalized = normalizeSettings({
+      rewindEnabled: false,
+      rewindSpeed: 99,
+      rewindVisualEffect: 'no' as unknown as boolean,
+    });
     expect(normalized.rewindEnabled).toBe(false);
     expect(normalized.rewindSpeed).toBe(2);
+    expect(normalized.rewindVisualEffect).toBe(true);
+
+    // Explicit false and true values are preserved
+    expect(normalizeSettings({ rewindVisualEffect: false }).rewindVisualEffect).toBe(false);
+    expect(normalizeSettings({ rewindVisualEffect: true }).rewindVisualEffect).toBe(true);
 
     const storage = new MemoryStorage();
     await storage.saveSettings({
       ...defaults,
       rewindEnabled: false,
       rewindSpeed: 4,
+      rewindVisualEffect: false,
     });
-    const loaded = await storage.getSettings();
-    expect(loaded.rewindEnabled).toBe(false);
-    expect(loaded.rewindSpeed).toBe(4);
+    const loadedFalse = await storage.getSettings();
+    expect(loadedFalse.rewindEnabled).toBe(false);
+    expect(loadedFalse.rewindSpeed).toBe(4);
+    expect(loadedFalse.rewindVisualEffect).toBe(false);
+
+    await storage.saveSettings({
+      ...defaults,
+      rewindVisualEffect: true,
+    });
+    const loadedTrue = await storage.getSettings();
+    expect(loadedTrue.rewindVisualEffect).toBe(true);
   });
 
   it('defaults fastForwardSpeed to 3, preserves saved 2/4/unlimited, normalizes invalid values, and migrates legacy gamepad Select [8, 6]', async () => {

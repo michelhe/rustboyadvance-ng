@@ -8,6 +8,10 @@ import {
   type GamepadConfig,
   normalizeGamepadConfig,
 } from './gamepad';
+import {
+  DEFAULT_REWIND_VISUAL_EFFECT,
+  normalizeRewindVisualEffect,
+} from './rewindVisualEffect';
 import { OFFICIAL_BIOS_SHA256, sha256Hex } from './romUtils';
 
 const DB_NAME = 'rustboyadvance-pwa';
@@ -103,6 +107,7 @@ export interface AppSettings {
   replayBufferCapMb: number;
   rewindEnabled: boolean;
   rewindSpeed: number;
+  rewindVisualEffect: boolean;
 }
 
 export function createDefaultSettings(): AppSettings {
@@ -116,6 +121,7 @@ export function createDefaultSettings(): AppSettings {
     replayBufferCapMb: 32,
     rewindEnabled: true,
     rewindSpeed: 2,
+    rewindVisualEffect: DEFAULT_REWIND_VISUAL_EFFECT,
   };
 }
 
@@ -153,6 +159,7 @@ export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSetting
     rewindEnabled:
       typeof raw.rewindEnabled === 'boolean' ? raw.rewindEnabled : defaults.rewindEnabled,
     rewindSpeed,
+    rewindVisualEffect: normalizeRewindVisualEffect(raw.rewindVisualEffect),
   };
 }
 
