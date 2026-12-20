@@ -31,6 +31,8 @@ export type RewindVisualResetReason =
   | 'blur'
   | 'visibility-hidden'
   | 'pagehide'
+  | 'freeze'
+  | 'beforeunload'
   | 'orientationchange'
   | 'gamepad-disconnect'
   | 'pointer-cancel'

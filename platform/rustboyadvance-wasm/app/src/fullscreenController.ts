@@ -354,6 +354,14 @@ export class FullscreenController {
     }
   }
 
+  /**
+   * Cancels any pending 5-second auto-hide timer without exiting fullscreen
+   * (used when background-suspending so zero timers fire in the background).
+   */
+  cancelAutoHideTimer(): void {
+    this.clearHideTimer();
+  }
+
   destroy(): void {
     this.clearHideTimer();
   }

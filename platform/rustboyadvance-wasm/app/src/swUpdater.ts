@@ -210,7 +210,9 @@ export class ServiceWorkerUpdater {
   };
 
   private readonly handleFocus = (): void => {
-    void this.checkForUpdate({ force: false });
+    if (this.doc.visibilityState === 'visible') {
+      void this.checkForUpdate({ force: false });
+    }
   };
 
   private readonly handleControllerChange = (): void => {

@@ -60,6 +60,15 @@ export interface CapturedEmulatorDumps {
   captureErrors: string[];
 }
 
+export interface DebugLifecycleInfo {
+  runState: string;
+  suspendCount: number;
+  resumeCount: number;
+  lastSuspendReason: string | null;
+  lastResumeReason: string | null;
+  audioState: string;
+}
+
 export interface CapturedDebugSnapshot {
   capturedAtIso: string;
   rom: DebugRomMetadata | null;
@@ -71,6 +80,7 @@ export interface CapturedDebugSnapshot {
   dumps: CapturedEmulatorDumps;
   logs: DebugLogEntry[];
   crash: CrashMetadata | null;
+  lifecycle?: DebugLifecycleInfo | null;
 }
 
 const MAX_INTERMEDIATE_KEYFRAMES_BYTES = 12 * 1024 * 1024;
@@ -216,6 +226,7 @@ export async function buildDebugInfoZip(snapshot: CapturedDebugSnapshot): Promis
       ...snapshot.replayStats,
       finalFramebufferSha256: snapshot.dumps.framebufferSha256,
     },
+    lifecycle: snapshot.lifecycle ?? null,
     crash: snapshot.crash,
     captureErrors: snapshot.dumps.captureErrors,
   };

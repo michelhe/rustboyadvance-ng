@@ -4,9 +4,21 @@ import { scheduleFallbackAudioBuffer } from './audioRingBuffer';
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
-export type AudioEngineState = 'uninitialized' | 'suspended' | 'running' | 'muted' | 'error';
+export type AudioEngineState =
+  | 'uninitialized'
+  | 'suspended'
+  | 'interrupted'
+  | 'running'
+  | 'muted'
+  | 'error';
+
+export type AudioRawContextState = AudioContextState | 'interrupted' | 'uninitialized';
 
 export type AudioStateListener = (state: AudioEngineState) => void;
+export type AudioRawTransitionListener = (
+  prev: AudioRawContextState,
+  next: AudioRawContextState,
+) => void;
 
 interface AudioSessionLike {
   type: string;
@@ -35,6 +47,8 @@ export class AudioEngine {
   private volume = 1.0;
   private fallbackSources = new Set<AudioBufferSourceNode>();
   private readonly listeners = new Set<AudioStateListener>();
+  private readonly rawTransitionListeners = new Set<AudioRawTransitionListener>();
+  private lastRawContextState: AudioRawContextState = 'uninitialized';
 
   onStateChange(listener: AudioStateListener): () => void {
     this.listeners.add(listener);
@@ -42,7 +56,30 @@ export class AudioEngine {
     return () => this.listeners.delete(listener);
   }
 
+  onRawStateTransition(listener: AudioRawTransitionListener): () => void {
+    this.rawTransitionListeners.add(listener);
+    return () => this.rawTransitionListeners.delete(listener);
+  }
+
+  getRawContextState(): AudioRawContextState {
+    if (!this.ctx) return 'uninitialized';
+    return this.ctx.state as AudioRawContextState;
+  }
+
+  needsUserGestureToResume(): boolean {
+    const raw = this.getRawContextState();
+    return raw === 'suspended' || raw === 'interrupted';
+  }
+
   private emitState(): void {
+    const raw = this.getRawContextState();
+    if (raw !== this.lastRawContextState) {
+      const prev = this.lastRawContextState;
+      this.lastRawContextState = raw;
+      for (const listener of this.rawTransitionListeners) {
+        listener(prev, raw);
+      }
+    }
     const state = this.getState();
     for (const listener of this.listeners) {
       listener(state);
@@ -52,8 +89,10 @@ export class AudioEngine {
   getState(): AudioEngineState {
     if (!this.ctx) return 'uninitialized';
     if (this.muted) return 'muted';
-    if (this.ctx.state === 'running') return 'running';
-    if (this.ctx.state === 'suspended') return 'suspended';
+    const raw = this.ctx.state as AudioRawContextState;
+    if (raw === 'running') return 'running';
+    if (raw === 'suspended') return 'suspended';
+    if (raw === 'interrupted') return 'interrupted';
     return 'error';
   }
 
@@ -172,7 +211,7 @@ export class AudioEngine {
    * so iOS Safari unlocks both the Web Audio context and the playback audio session.
    */
   unlockFromUserGesture(): Promise<void> {
-    this.configureIosAudioSession();
+    this.configureIosAudioSession('playback');
     this.unlockIosSilentSwitch();
 
     if (!this.ctx) {
@@ -187,12 +226,14 @@ export class AudioEngine {
       this.gainNode.gain.value = this.muted || this.isTransientMuted() ? 0 : this.volume;
       this.gainNode.connect(this.ctx.destination);
       this.ctx.onstatechange = () => this.emitState();
+      this.emitState();
     }
 
+    const rawState = this.ctx.state as AudioRawContextState;
     const resumePromise =
-      this.ctx.state !== 'running'
+      rawState !== 'running' && rawState !== 'closed'
         ? this.ctx.resume().catch(() => {
-            // Safari may still keep suspended until next gesture; surface via state.
+            // Safari may still keep suspended/interrupted until next gesture; surface via state.
           })
         : Promise.resolve();
 
@@ -203,11 +244,11 @@ export class AudioEngine {
     });
   }
 
-  private configureIosAudioSession(): void {
+  private configureIosAudioSession(type: 'playback' | 'auto'): void {
     try {
       const nav = navigator as NavigatorWithAudioSession;
       if (nav.audioSession && 'type' in nav.audioSession) {
-        nav.audioSession.type = 'playback';
+        nav.audioSession.type = type;
       }
     } catch {
       // Feature-detected; ignore unsupported browsers.
@@ -221,6 +262,7 @@ export class AudioEngine {
         const audio = document.createElement('audio');
         audio.setAttribute('playsinline', '');
         audio.setAttribute('webkit-playsinline', '');
+        audio.loop = false;
         audio.preload = 'auto';
         audio.src = SILENT_WAV_DATA_URI;
         this.silentAudioEl = audio;
@@ -230,6 +272,11 @@ export class AudioEngine {
         playPromise
           .then(() => {
             this.silentUnlocked = true;
+            try {
+              this.silentAudioEl?.pause();
+            } catch {
+              // Ignore pause errors
+            }
           })
           .catch(() => {
             // Ignore if browser blocks; we will retry on next user gesture.
@@ -237,6 +284,17 @@ export class AudioEngine {
       }
     } catch {
       // Ignore fallback failures.
+    }
+  }
+
+  private stopSilentUnlockAudio(): void {
+    this.silentUnlocked = false;
+    if (!this.silentAudioEl) return;
+    try {
+      this.silentAudioEl.pause();
+      this.silentAudioEl.currentTime = 0;
+    } catch {
+      // Ignore media element errors on teardown
     }
   }
 
@@ -341,23 +399,32 @@ export class AudioEngine {
 
   async suspend(): Promise<void> {
     this.clearBuffer();
-    if (this.ctx && this.ctx.state === 'running') {
-      try {
-        await this.ctx.suspend();
-      } catch {
-        // Ignore suspend errors on teardown
+    this.stopSilentUnlockAudio();
+    // Release the iOS 'playback' audio session assertion so WebKit can fully suspend in background.
+    this.configureIosAudioSession('auto');
+    if (this.ctx) {
+      const rawState = this.ctx.state as AudioRawContextState;
+      if (rawState === 'running' || rawState === 'interrupted') {
+        try {
+          await this.ctx.suspend();
+        } catch {
+          // Ignore suspend errors on teardown
+        }
       }
     }
     this.emitState();
   }
 
   async resume(): Promise<void> {
-    if (this.ctx && this.ctx.state === 'suspended') {
-      this.configureIosAudioSession();
-      try {
-        await this.ctx.resume();
-      } catch {
-        // Safari may require a fresh user tap; UI shows the tap-to-resume pill.
+    if (this.ctx) {
+      const rawState = this.ctx.state as AudioRawContextState;
+      if (rawState === 'suspended' || rawState === 'interrupted') {
+        this.configureIosAudioSession('playback');
+        try {
+          await this.ctx.resume();
+        } catch {
+          // Safari may require a fresh user tap; UI shows the tap-to-resume pill.
+        }
       }
     }
     this.emitState();
