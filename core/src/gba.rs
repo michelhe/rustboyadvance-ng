@@ -224,6 +224,15 @@ impl GameBoyAdvance {
         &mut self.sysbus.io.keyinput
     }
 
+    /// Emulated-cycle count since power-on. Advances monotonically with each
+    /// memory access. Used by the input record/replay harness to time inputs
+    /// to the emulator's own clock (deterministic across hosts) rather than
+    /// wall time (which varies with interpreter speed).
+    #[inline]
+    pub fn cycles(&self) -> usize {
+        self.scheduler.timestamp()
+    }
+
     /// Advance the emulation for one frame worth of time
     pub fn frame(&mut self) {
         let cycles_to_run = CYCLES_FULL_REFRESH.saturating_sub(self.overshoot);
@@ -294,6 +303,9 @@ impl GameBoyAdvance {
         if self.io_devs.intc.irq_pending() {
             self.cpu_interrupt();
         }
+        #[cfg(feature = "cached_interp")]
+        self.cpu.step_block();
+        #[cfg(not(feature = "cached_interp"))]
         self.cpu.step();
     }
 
