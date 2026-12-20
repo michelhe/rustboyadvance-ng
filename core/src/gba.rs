@@ -30,7 +30,7 @@ pub struct GameBoyAdvance {
     pub cpu: Box<Arm7tdmiCore<SysBus>>,
     interrupt_flags: SharedInterruptFlags,
     audio_interface: DynAudioInterface,
-    overshoot: usize,
+    overshoot: u64,
     pub(crate) debugger: Option<DebuggerRequestHandler>,
 }
 
@@ -134,7 +134,7 @@ impl GameBoyAdvance {
             cpu: arm7tdmi,
             interrupt_flags: interrupts,
             audio_interface,
-            overshoot: decoded.overshoot as usize,
+            overshoot: decoded.overshoot,
             debugger: None,
         })
     }
@@ -149,7 +149,7 @@ impl GameBoyAdvance {
             ewram: Box::from(bus.get_ewram()),
             interrupt_flags: self.interrupt_flags.get().value(),
             scheduler: bus.scheduler.clone(),
-            overshoot: self.overshoot as u64,
+            overshoot: self.overshoot,
             bios_last_opcode: bus.bios.last_opcode(),
         };
 
@@ -173,7 +173,7 @@ impl GameBoyAdvance {
         bus.bios.set_last_opcode(decoded.bios_last_opcode);
         bus.on_waitcnt_written(bus.io.waitcnt);
         bus.cartridge.update_from(decoded.cartridge);
-        self.overshoot = decoded.overshoot as usize;
+        self.overshoot = decoded.overshoot;
 
         Ok(())
     }
@@ -305,7 +305,7 @@ impl GameBoyAdvance {
     /// Runs the emulation for a given amount of cycles
     /// @return number of cycle actually ran
     #[inline]
-    pub(super) fn run<const CHECK_BREAKPOINTS: bool>(&mut self, cycles_to_run: usize) -> usize {
+    pub(super) fn run<const CHECK_BREAKPOINTS: bool>(&mut self, cycles_to_run: u64) -> u64 {
         let start_time = self.cpu.bus.scheduler.timestamp();
         let end_time = start_time + cycles_to_run;
 
@@ -342,7 +342,11 @@ impl GameBoyAdvance {
             }
         }
 
-        self.cpu.bus.scheduler.timestamp() - start_time
+        self.cpu
+            .bus
+            .scheduler
+            .timestamp()
+            .saturating_sub(start_time)
     }
 
     /// Handle all pending scheduler events and return if run limit was reached.

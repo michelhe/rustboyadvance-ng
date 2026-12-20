@@ -16,7 +16,7 @@ pub struct Timer {
     pub data: u16,
     pub initial_data: u16,
 
-    start_time: usize,
+    start_time: u64,
     is_scheduled: bool,
 
     irq: Interrupt,
@@ -49,9 +49,9 @@ impl Timer {
     }
 
     #[inline]
-    fn sync_timer_data(&mut self, timestamp: usize) {
-        let ticks_passed = (timestamp - self.start_time) >> self.prescalar_shift;
-        self.data += ticks_passed as u16;
+    fn sync_timer_data(&mut self, timestamp: u64) {
+        let ticks_passed = timestamp.saturating_sub(self.start_time) >> self.prescalar_shift;
+        self.data = self.data.wrapping_add(ticks_passed as u16);
     }
 
     #[inline]
@@ -137,11 +137,11 @@ impl Timers {
         }
     }
 
-    fn prepare_next_overflow_event(&mut self, id: usize, start_time: usize) -> FutureEvent {
+    fn prepare_next_overflow_event(&mut self, id: usize, start_time: u64) -> FutureEvent {
         let timer = &mut self.timers[id];
         timer.is_scheduled = true;
         timer.start_time = start_time;
-        let cycles = (timer.ticks_to_overflow() as usize) << timer.prescalar_shift;
+        let cycles = (timer.ticks_to_overflow() as u64) << timer.prescalar_shift;
         (EventType::TimerOverflow(id), cycles)
     }
 
@@ -172,7 +172,7 @@ impl Timers {
     pub fn handle_overflow_event(
         &mut self,
         id: usize,
-        overflow_time: usize,
+        overflow_time: u64,
         apu: &mut SoundController,
         dmac: &mut DmaController,
     ) -> FutureEvent {
@@ -275,4 +275,44 @@ bitfield! {
     cascade, _ : 2;
     irq_enabled, _ : 6;
     enabled, set_enabled : 7;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::interrupt::IrqBitmask;
+
+    #[test]
+    fn test_timer_sync_and_overflow_across_u32_max() {
+        let irq_flags = Rc::new(Cell::new(IrqBitmask(0)));
+        let mut sched = Scheduler::new();
+        let mut timers = Timers::new(irq_flags.clone());
+        let mut dmac = DmaController::new(irq_flags.clone());
+        let mut apu = SoundController::new(&mut sched, 48_000.0);
+
+        // Start 1,000 cycles below u32::MAX
+        let start = (u32::MAX as u64) - 999;
+        sched.update(start);
+
+        // Reload = 0xF800 => 0x0800 (2,048) cycles to overflow, crossing u32::MAX
+        timers.handle_write(REG_TM0CNT_L, 0xF800, &mut sched);
+        timers.handle_write(REG_TM0CNT_H, 0x00C0, &mut sched); // enable + IRQ, prescaler /1
+
+        // Advance 1,500 cycles (now strictly past u32::MAX, before overflow at +2,048)
+        sched.update(1_500);
+        assert!(sched.timestamp() > u32::MAX as u64);
+        assert_eq!(timers.handle_read(REG_TM0CNT_L, &sched), 0xF800 + 1_500);
+
+        // Fire the overflow event at start + 2,048 (above u32::MAX)
+        let overflow_time = start + 2_048;
+        let (next_ev, next_delay) =
+            timers.handle_overflow_event(0, overflow_time, &mut apu, &mut dmac);
+        assert_eq!(next_ev, EventType::TimerOverflow(0));
+        assert_eq!(next_delay, 2_048);
+        assert!(irq_flags.get().Timer0_Overflow());
+        assert_eq!(timers[0].data, 0xF800);
+    }
 }

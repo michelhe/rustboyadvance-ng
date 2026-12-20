@@ -40,14 +40,14 @@ pub mod consts {
     pub const DISPLAY_HEIGHT: usize = 160;
     pub const VBLANK_LINES: usize = 68;
 
-    pub(super) const CYCLES_PIXEL: usize = 4;
-    pub(super) const CYCLES_HDRAW: usize = 960 + 46;
-    pub(super) const CYCLES_HBLANK: usize = 272 - 46;
-    pub(super) const CYCLES_SCANLINE: usize = 1232;
-    pub(super) const CYCLES_VDRAW: usize = 197120;
-    pub(super) const CYCLES_VBLANK: usize = 83776;
+    pub(super) const CYCLES_PIXEL: u64 = 4;
+    pub(super) const CYCLES_HDRAW: u64 = 960 + 46;
+    pub(super) const CYCLES_HBLANK: u64 = 272 - 46;
+    pub(super) const CYCLES_SCANLINE: u64 = 1232;
+    pub(super) const CYCLES_VDRAW: u64 = 197120;
+    pub(super) const CYCLES_VBLANK: u64 = 83776;
 
-    pub const CYCLES_FULL_REFRESH: usize = 280896;
+    pub const CYCLES_FULL_REFRESH: u64 = 280896;
 
     pub const TILE_SIZE: u32 = 0x20;
 
@@ -110,7 +110,7 @@ pub struct Gpu {
     interrupt_flags: SharedInterruptFlags,
 
     /// how many cycles left until next gpu state ?
-    cycles_left_for_current_state: usize,
+    cycles_left_for_current_state: u64,
 
     // registers
     pub vcount: usize, // VCOUNT
@@ -149,7 +149,7 @@ impl InterruptConnect for Gpu {
     }
 }
 
-type FutureGpuEvent = (GpuEvent, usize);
+type FutureGpuEvent = (GpuEvent, u64);
 
 impl Gpu {
     pub fn new(sched: &mut Scheduler, interrupt_flags: SharedInterruptFlags) -> Gpu {

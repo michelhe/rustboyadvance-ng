@@ -34,11 +34,11 @@ pub enum EventType {
 pub struct Event {
     typ: EventType,
     /// Timestamp in cycles
-    time: usize,
+    time: u64,
 }
 
 impl Event {
-    pub fn new(typ: EventType, time: usize) -> Event {
+    pub fn new(typ: EventType, time: u64) -> Event {
         Event { typ, time }
     }
 
@@ -49,7 +49,7 @@ impl Event {
 }
 
 /// Future event is an event to be scheduled in x cycles from now
-pub type FutureEvent = (EventType, usize);
+pub type FutureEvent = (EventType, u64);
 
 impl Ord for Event {
     #[inline]
@@ -76,7 +76,7 @@ impl PartialOrd for Event {
 /// The main emulation loop can then call `Scheduler::pop_pending_event` to handle the events.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Scheduler {
-    timestamp: usize,
+    timestamp: u64,
     events: BinaryHeap<Event>,
 }
 
@@ -107,7 +107,7 @@ impl Scheduler {
     }
 
     #[inline]
-    pub fn peek_next_with_time(&self) -> Option<(EventType, usize)> {
+    pub fn peek_next_with_time(&self) -> Option<(EventType, u64)> {
         self.events.peek().map(|e| (e.typ, e.time))
     }
 
@@ -119,7 +119,7 @@ impl Scheduler {
     }
 
     /// Schedule an event to be executed at an exact timestamp, can be used to schedule "past" events.
-    pub fn schedule_at(&mut self, event_typ: EventType, timestamp: usize) {
+    pub fn schedule_at(&mut self, event_typ: EventType, timestamp: u64) {
         self.events.push(Event::new(event_typ, timestamp));
     }
 
@@ -136,11 +136,11 @@ impl Scheduler {
 
     /// Updates the scheduler timestamp
     #[inline]
-    pub fn update(&mut self, cycles: usize) {
+    pub fn update(&mut self, cycles: u64) {
         self.timestamp += cycles;
     }
 
-    pub fn pop_pending_event(&mut self) -> Option<(EventType, usize)> {
+    pub fn pop_pending_event(&mut self) -> Option<(EventType, u64)> {
         if let Some(event) = self.events.peek() {
             if self.timestamp >= event.time {
                 // remove the event
@@ -160,9 +160,9 @@ impl Scheduler {
     }
 
     #[inline]
-    pub fn get_cycles_to_next_event(&self) -> usize {
+    pub fn get_cycles_to_next_event(&self) -> u64 {
         if let Some(event) = self.events.peek() {
-            event.time - self.timestamp
+            event.time.saturating_sub(self.timestamp)
         } else {
             0
         }
@@ -170,7 +170,7 @@ impl Scheduler {
 
     #[inline]
     /// Safety - Onyl safe to call when we know the event queue is not empty
-    pub unsafe fn timestamp_of_next_event_unchecked(&self) -> usize {
+    pub unsafe fn timestamp_of_next_event_unchecked(&self) -> u64 {
         self.events
             .peek()
             .unwrap_or_else(|| unsafe { std::hint::unreachable_unchecked() })
@@ -178,7 +178,7 @@ impl Scheduler {
     }
 
     #[inline]
-    pub fn timestamp(&self) -> usize {
+    pub fn timestamp(&self) -> u64 {
         self.timestamp
     }
 
@@ -187,10 +187,10 @@ impl Scheduler {
         self.events.is_empty()
     }
 
-    pub fn measure_cycles<F: FnMut()>(&mut self, mut f: F) -> usize {
+    pub fn measure_cycles<F: FnMut()>(&mut self, mut f: F) -> u64 {
         let start = self.timestamp;
         f();
-        self.timestamp - start
+        self.timestamp.saturating_sub(start)
     }
 }
 
@@ -234,7 +234,7 @@ mod test {
         fn is_event_done(&self, e: EventType) -> bool {
             (self.event_bitmask & get_event_bit(e)) != 0
         }
-        fn handle_event(&mut self, e: EventType, extra_cycles: usize) {
+        fn handle_event(&mut self, e: EventType, extra_cycles: u64) {
             println!("[holder] got event {:?} extra_cycles {}", e, extra_cycles);
             self.event_bitmask |= get_event_bit(e);
         }
@@ -335,5 +335,36 @@ mod test {
             let typ = e.get_type();
             println!("{:?}", typ);
         }
+    }
+
+    #[test]
+    fn test_scheduler_crosses_u32_max() {
+        let mut sched = Scheduler::new();
+        // Exact frame-15290 timestamp right below u32::MAX (4_294_967_295)
+        let base: u64 = 15_290 * 280_896;
+        sched.update(base + 2);
+        assert!(sched.timestamp() < u32::MAX as u64);
+
+        let limit = sched.timestamp() + 280_896;
+        assert!(limit > u32::MAX as u64);
+        sched.schedule_at(EventType::RunLimitReached, limit);
+        sched.schedule((EventType::Gpu(GpuEvent::VBlankHBlank), 100));
+
+        // GPU event must fire before RunLimitReached across the 32-bit boundary
+        assert_eq!(sched.pop_pending_event(), None);
+        assert_eq!(sched.get_cycles_to_next_event(), 100);
+        sched.fast_forward_to_next();
+        assert_eq!(
+            sched.pop_pending_event(),
+            Some((EventType::Gpu(GpuEvent::VBlankHBlank), base + 102))
+        );
+
+        // RunLimitReached fires strictly above u32::MAX
+        sched.fast_forward_to_next();
+        assert_eq!(sched.timestamp(), limit);
+        assert_eq!(
+            sched.pop_pending_event(),
+            Some((EventType::RunLimitReached, limit))
+        );
     }
 }

@@ -141,7 +141,7 @@ fn test_no_frame_drift_or_tearing_over_10500_frames() {
                 ppu.dispstat
             );
 
-            let expected_cycles = frame * CYCLES_FULL_REFRESH;
+            let expected_cycles = (frame as u64) * CYCLES_FULL_REFRESH;
             let actual_cycles = gba.scheduler_timestamp();
             assert!(
                 actual_cycles >= expected_cycles && actual_cycles - expected_cycles < 256,
@@ -183,7 +183,7 @@ fn test_mid_vdraw_sampling_remains_tear_free() {
 
     // Stop deliberately mid-VDraw (VCOUNT == 80) during frame 11 while the next frame's
     // scanlines 0..=80 have already been rendered into the working back buffer.
-    let mut overshoot = 0usize;
+    let mut overshoot = 0u64;
     let stopped = gba.frame_with_trace(&mut overshoot, |gba_ref, _cycle, _pc, _thumb, _op| {
         gba_ref.dump_ppu_registers().vcount == 80
     });
@@ -202,7 +202,7 @@ fn test_mid_vdraw_sampling_remains_tear_free() {
 #[test]
 fn test_frame_with_trace_has_zero_cumulative_drift() {
     let mut gba = make_gba(build_vblank_color_cycle_rom());
-    let mut overshoot = 0usize;
+    let mut overshoot = 0u64;
     let total_frames = 500usize;
 
     for frame in 1..=total_frames {
@@ -210,7 +210,7 @@ fn test_frame_with_trace_has_zero_cumulative_drift() {
         assert!(!stopped);
         if frame >= 2 && (frame <= 10 || frame % 50 == 0) {
             assert_eq!(gba.dump_ppu_registers().vcount, 227);
-            let expected = frame * CYCLES_FULL_REFRESH;
+            let expected = (frame as u64) * CYCLES_FULL_REFRESH;
             let actual = gba.scheduler_timestamp();
             assert!(
                 actual >= expected && actual - expected < 256,

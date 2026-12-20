@@ -66,7 +66,7 @@ pub struct CpuRegistersDump {
     pub state: &'static str,
     pub thumb: bool,
     pub flags: CpuFlagsDump,
-    pub scheduler_timestamp: usize,
+    pub scheduler_timestamp: u64,
     pub haltcnt: String,
     pub ie: String,
     #[serde(rename = "if")]
@@ -136,7 +136,7 @@ fn hex32(val: u32) -> String {
 #[derive(Clone, Debug)]
 pub struct TraceEntry {
     pub frame: usize,
-    pub cycle: usize,
+    pub cycle: u64,
     pub pc: u32,
     pub thumb: bool,
     pub opcode: u32,
@@ -306,7 +306,7 @@ impl GameBoyAdvance {
     }
 
     /// Return the current scheduler cycle timestamp.
-    pub fn scheduler_timestamp(&self) -> usize {
+    pub fn scheduler_timestamp(&self) -> u64 {
         self.cpu.bus.scheduler.timestamp()
     }
 
@@ -323,7 +323,7 @@ impl GameBoyAdvance {
     pub fn capture_trace_entry(
         &self,
         frame: usize,
-        cycle: usize,
+        cycle: u64,
         pc: u32,
         thumb: bool,
         opcode: u32,
@@ -344,9 +344,9 @@ impl GameBoyAdvance {
 
     /// Run one frame while invoking `on_cpu_step(gba, cycle, pc, thumb, opcode)` before each CPU step.
     /// If `on_cpu_step` returns `true`, execution stops immediately and this method returns `true`.
-    pub fn frame_with_trace<F>(&mut self, overshoot: &mut usize, mut on_cpu_step: F) -> bool
+    pub fn frame_with_trace<F>(&mut self, overshoot: &mut u64, mut on_cpu_step: F) -> bool
     where
-        F: FnMut(&GameBoyAdvance, usize, u32, bool, u32) -> bool,
+        F: FnMut(&GameBoyAdvance, u64, u32, bool, u32) -> bool,
     {
         let cycles_to_run = CYCLES_FULL_REFRESH.saturating_sub(*overshoot);
         let start_time = self.cpu.bus.scheduler.timestamp();
@@ -406,7 +406,12 @@ impl GameBoyAdvance {
             }
         }
 
-        let elapsed = self.cpu.bus.scheduler.timestamp() - start_time;
+        let elapsed = self
+            .cpu
+            .bus
+            .scheduler
+            .timestamp()
+            .saturating_sub(start_time);
         *overshoot = elapsed.saturating_sub(cycles_to_run);
         stopped
     }
