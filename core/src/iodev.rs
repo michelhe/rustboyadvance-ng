@@ -1,6 +1,6 @@
 use std::cmp;
 
-use arm7tdmi::memory::{Addr, BusIO, DebugRead};
+use arm7tdmi::memory::Addr;
 
 use super::dma::DmaController;
 use super::gpu::regs::GpuMemoryMappedIO;
@@ -9,7 +9,7 @@ use super::gpu::*;
 use super::interrupt::{InterruptConnect, InterruptController, SharedInterruptFlags};
 use super::keypad;
 use super::mgba_debug::DebugPort;
-use super::sched::{Scheduler, SchedulerConnect, SharedScheduler};
+use super::sched::Scheduler;
 use super::sound::SoundController;
 use super::timer::Timers;
 
@@ -36,12 +36,6 @@ pub struct IoDevices {
     pub waitcnt: WaitControl, // TODO also implement 4000800
     pub haltcnt: HaltState,
     pub debug: DebugPort,
-
-    // HACK
-    // my ownership design sucks
-    #[serde(skip)]
-    #[serde(default = "Scheduler::new_shared")]
-    scheduler: SharedScheduler,
 }
 
 impl IoDevices {
@@ -51,7 +45,6 @@ impl IoDevices {
         dmac: DmaController,
         timers: Timers,
         sound_controller: Box<SoundController>,
-        scheduler: SharedScheduler,
     ) -> IoDevices {
         IoDevices {
             intc,
@@ -64,7 +57,6 @@ impl IoDevices {
             keyinput: keypad::KEYINPUT_ALL_RELEASED,
             waitcnt: WaitControl(0),
             debug: DebugPort::new(),
-            scheduler,
         }
     }
 }
@@ -78,14 +70,12 @@ impl InterruptConnect for IoDevices {
     }
 }
 
-impl SchedulerConnect for IoDevices {
-    fn connect_scheduler(&mut self, scheduler: SharedScheduler) {
-        self.scheduler = scheduler;
+impl IoDevices {
+    pub fn read_32(&mut self, addr: Addr, sched: &Scheduler) -> u32 {
+        self.read_16(addr, sched) as u32 | (self.read_16(addr + 2, sched) as u32) << 16
     }
-}
 
-impl BusIO for IoDevices {
-    fn read_16(&mut self, addr: Addr) -> u16 {
+    pub fn read_16(&mut self, addr: Addr, sched: &Scheduler) -> u16 {
         let io = self;
         let io_addr = addr + IO_BASE;
         // if addr > 0x0800 {
@@ -113,7 +103,7 @@ impl BusIO for IoDevices {
             REG_IE => io.intc.interrupt_enable.0,
             REG_IF => io.intc.interrupt_flags.get().value(),
 
-            REG_TM0CNT_L..=REG_TM3CNT_H => io.timers.handle_read(io_addr, &io.scheduler),
+            REG_TM0CNT_L..=REG_TM3CNT_H => io.timers.handle_read(io_addr, sched),
 
             SOUND_BASE..=SOUND_END => io.sound.handle_read(io_addr),
             DMA_BASE..=REG_DMA3CNT_H => {
@@ -171,8 +161,8 @@ impl BusIO for IoDevices {
         }
     }
 
-    fn read_8(&mut self, addr: Addr) -> u8 {
-        let t = self.read_16(addr & !1);
+    pub fn read_8(&mut self, addr: Addr, sched: &Scheduler) -> u8 {
+        let t = self.read_16(addr & !1, sched);
         if addr & 1 != 0 {
             (t >> 8) as u8
         } else {
@@ -180,7 +170,16 @@ impl BusIO for IoDevices {
         }
     }
 
-    fn write_16(&mut self, addr: Addr, value: u16) {
+    pub fn debug_read_8(&mut self, addr: Addr, sched: &Scheduler) -> u8 {
+        self.read_8(addr, sched)
+    }
+
+    pub fn write_32(&mut self, addr: Addr, value: u32, sched: &mut Scheduler) {
+        self.write_16(addr, (value & 0xffff) as u16, sched);
+        self.write_16(addr + 2, (value >> 16) as u16, sched);
+    }
+
+    pub fn write_16(&mut self, addr: Addr, value: u16, sched: &mut Scheduler) {
         let io = self;
         // if addr > 0x0800 {
         //     return;
@@ -276,9 +275,7 @@ impl BusIO for IoDevices {
             REG_IE => io.intc.interrupt_enable.0 = value,
             REG_IF => io.intc.clear(value),
 
-            REG_TM0CNT_L..=REG_TM3CNT_H => {
-                io.timers.handle_write(io_addr, value, &mut io.scheduler)
-            }
+            REG_TM0CNT_L..=REG_TM3CNT_H => io.timers.handle_write(io_addr, value, sched),
 
             SOUND_BASE..=SOUND_END => {
                 io.sound.handle_write(io_addr, value);
@@ -287,8 +284,7 @@ impl BusIO for IoDevices {
             DMA_BASE..=REG_DMA3CNT_H => {
                 let ofs = io_addr - DMA_BASE;
                 let channel_id = (ofs / 12) as usize;
-                io.dmac
-                    .write_16(channel_id, ofs % 12, value, &mut io.scheduler)
+                io.dmac.write_16(channel_id, ofs % 12, value, sched)
             }
 
             REG_WAITCNT => {
@@ -317,28 +313,22 @@ impl BusIO for IoDevices {
         }
     }
 
-    fn write_8(&mut self, addr: Addr, value: u8) {
+    pub fn write_8(&mut self, addr: Addr, value: u8, sched: &mut Scheduler) {
         match addr + IO_BASE {
             /* FIFO_A */
             0x0400_00A0..=0x0400_00A3 => self.sound.write_fifo(0, value as i8),
             /* FIFO_B */
             0x0400_00A4..=0x0400_00A7 => self.sound.write_fifo(1, value as i8),
             _ => {
-                let t = self.read_16(addr & !1);
+                let t = self.read_16(addr & !1, sched);
                 let t = if addr & 1 != 0 {
                     (t & 0xff) | (value as u16) << 8
                 } else {
                     (t & 0xff00) | (value as u16)
                 };
-                self.write_16(addr & !1, t);
+                self.write_16(addr & !1, t, sched);
             }
         }
-    }
-}
-
-impl DebugRead for IoDevices {
-    fn debug_read_8(&mut self, addr: Addr) -> u8 {
-        self.read_8(addr)
     }
 }
 

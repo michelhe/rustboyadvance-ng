@@ -302,12 +302,12 @@ fn format_cpu_mode_safe(cpsr: u32) -> String {
 impl GameBoyAdvance {
     /// Enable or disable printing mGBA debug register output directly to stdout.
     pub fn set_mgba_log_stdout(&mut self, enable: bool) {
-        self.io_devs.debug.print_stdout = enable;
+        self.cpu.bus.io.debug.print_stdout = enable;
     }
 
     /// Return the current scheduler cycle timestamp.
     pub fn scheduler_timestamp(&self) -> usize {
-        self.scheduler.timestamp()
+        self.cpu.bus.scheduler.timestamp()
     }
 
     /// Return the address of the next instruction to execute without panicking on underflow.
@@ -349,25 +349,27 @@ impl GameBoyAdvance {
         F: FnMut(&GameBoyAdvance, usize, u32, bool, u32) -> bool,
     {
         let cycles_to_run = CYCLES_FULL_REFRESH.saturating_sub(*overshoot);
-        let start_time = self.scheduler.timestamp();
+        let start_time = self.cpu.bus.scheduler.timestamp();
         let end_time = start_time + cycles_to_run;
 
-        self.scheduler
+        self.cpu
+            .bus
+            .scheduler
             .schedule_at(EventType::RunLimitReached, end_time);
 
         let mut stopped = false;
 
         'running: loop {
-            while self.scheduler.timestamp()
-                <= unsafe { self.scheduler.timestamp_of_next_event_unchecked() }
+            while self.cpu.bus.scheduler.timestamp()
+                <= unsafe { self.cpu.bus.scheduler.timestamp_of_next_event_unchecked() }
             {
                 match self.get_bus_master() {
                     Some(BusMaster::Dma) => self.dma_step(),
                     Some(BusMaster::Cpu) => {
-                        if self.io_devs.intc.irq_pending() {
+                        if self.cpu.bus.io.intc.irq_pending() {
                             self.cpu_interrupt();
                         }
-                        let cycle = self.scheduler.timestamp();
+                        let cycle = self.cpu.bus.scheduler.timestamp();
                         let thumb = self.cpu.cpsr.state() == CpuState::THUMB;
                         let pc = if thumb {
                             self.cpu.pc.wrapping_sub(4)
@@ -380,17 +382,20 @@ impl GameBoyAdvance {
                             self.cpu.get_decoded_opcode()
                         };
                         if on_cpu_step(self, cycle, pc, thumb, opcode) {
-                            self.scheduler.cancel_pending(EventType::RunLimitReached);
+                            self.cpu
+                                .bus
+                                .scheduler
+                                .cancel_pending(EventType::RunLimitReached);
                             stopped = true;
                             break 'running;
                         }
                         self.cpu.step();
                     }
                     None => {
-                        if self.io_devs.intc.irq_pending() {
+                        if self.cpu.bus.io.intc.irq_pending() {
                             self.cpu_interrupt();
                         } else {
-                            self.scheduler.fast_forward_to_next();
+                            self.cpu.bus.scheduler.fast_forward_to_next();
                         }
                     }
                 }
@@ -401,14 +406,15 @@ impl GameBoyAdvance {
             }
         }
 
-        let elapsed = self.scheduler.timestamp() - start_time;
+        let elapsed = self.cpu.bus.scheduler.timestamp() - start_time;
         *overshoot = elapsed.saturating_sub(cycles_to_run);
         stopped
     }
 
     /// Format a compact 1-line per-frame summary.
     pub fn format_summary_line(&self, frame: usize, fb_hash: u32, nonblack_pct: f32) -> String {
-        let gpu = &self.io_devs.gpu;
+        let io = &self.cpu.bus.io;
+        let gpu = &io.gpu;
         let bg = format!(
             "{}{}{}{}",
             u8::from(gpu.dispcnt.enable_bg[0]),
@@ -419,10 +425,10 @@ impl GameBoyAdvance {
         let obj = u8::from(gpu.dispcnt.enable_obj);
         let pc = self.current_pc();
         let cpsr = self.cpu.cpsr.get();
-        let ie = self.io_devs.intc.interrupt_enable.0;
-        let if_val = self.io_devs.intc.interrupt_flags.get().value();
-        let ime = u8::from(self.io_devs.intc.interrupt_master_enable);
-        let halt = u8::from(self.io_devs.haltcnt == HaltState::Halt);
+        let ie = io.intc.interrupt_enable.0;
+        let if_val = io.intc.interrupt_flags.get().value();
+        let ime = u8::from(io.intc.interrupt_master_enable);
+        let halt = u8::from(io.haltcnt == HaltState::Halt);
 
         format!(
             "f={} hash={:08x} nonblack={:.1}% mode={} bg={} obj={} pc=0x{:08x} cpsr=0x{:08x} vcount={} ie=0x{:04x} if=0x{:04x} ime={} halt={}",
@@ -446,7 +452,7 @@ impl GameBoyAdvance {
     pub fn format_state_dump(&self) -> String {
         let mut out = String::new();
         let cpu = &self.cpu;
-        let io = &self.io_devs;
+        let io = &self.cpu.bus.io;
         let gpu = &io.gpu;
         let cpsr = cpu.cpsr.get();
         let spsr = cpu.spsr.get();
@@ -591,15 +597,16 @@ impl GameBoyAdvance {
         }
 
         let _ = writeln!(out, "=== SCHEDULER ===");
-        let ts = self.scheduler.timestamp();
-        match self.scheduler.peek_next_with_time() {
+        let sched = &self.cpu.bus.scheduler;
+        let ts = sched.timestamp();
+        match sched.peek_next_with_time() {
             Some((ev, ev_time)) => {
                 let delta = (ev_time as i128) - (ts as i128);
                 let _ = writeln!(
                     out,
                     "timestamp={} pending={} next={:?} at={} (delta={:+})",
                     ts,
-                    self.scheduler.num_pending_events(),
+                    sched.num_pending_events(),
                     ev,
                     ev_time,
                     delta
@@ -615,7 +622,7 @@ impl GameBoyAdvance {
 
     /// Format all enabled OAM entries.
     pub fn format_oam_dump(&self) -> String {
-        let oam = &self.io_devs.gpu.oam;
+        let oam = &self.cpu.bus.io.gpu.oam;
         let mut out = String::new();
         let _ = writeln!(out, "=== OAM (enabled entries) ===");
         let mut count = 0usize;
@@ -726,7 +733,7 @@ impl GameBoyAdvance {
     pub fn debug_read_slice(&mut self, addr: u32, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
-            let b = self.sysbus.debug_read_8(addr.wrapping_add(i as u32));
+            let b = self.cpu.bus.debug_read_8(addr.wrapping_add(i as u32));
             out.push(b);
         }
         out
@@ -792,12 +799,12 @@ impl GameBoyAdvance {
                 i: cpu.cpsr.irq_disabled(),
                 f: cpu.cpsr.fiq_disabled(),
             },
-            scheduler_timestamp: self.scheduler.timestamp(),
-            haltcnt: format!("{:?}", self.io_devs.haltcnt),
-            ie: hex16(self.io_devs.intc.interrupt_enable.0),
-            irq_flags: hex16(self.io_devs.intc.interrupt_flags.get().value()),
-            ime: self.io_devs.intc.interrupt_master_enable,
-            keyinput: hex16(self.io_devs.keyinput),
+            scheduler_timestamp: self.cpu.bus.scheduler.timestamp(),
+            haltcnt: format!("{:?}", self.cpu.bus.io.haltcnt),
+            ie: hex16(self.cpu.bus.io.intc.interrupt_enable.0),
+            irq_flags: hex16(self.cpu.bus.io.intc.interrupt_flags.get().value()),
+            ime: self.cpu.bus.io.intc.interrupt_master_enable,
+            keyinput: hex16(self.cpu.bus.io.keyinput),
         }
     }
 
@@ -809,7 +816,7 @@ impl GameBoyAdvance {
 
     /// Capture structured PPU registers (`DISPCNT`, `DISPSTAT`, `VCOUNT`, BG/WIN/BLD/MOSAIC).
     pub fn dump_ppu_registers(&self) -> PpuRegistersDump {
-        let gpu = &self.io_devs.gpu;
+        let gpu = &self.cpu.bus.io.gpu;
         let win0h = ((gpu.win0.left as u16) << 8) | (gpu.win0.right as u16);
         let win0v = ((gpu.win0.top as u16) << 8) | (gpu.win0.bottom as u16);
         let win1h = ((gpu.win1.left as u16) << 8) | (gpu.win1.right as u16);
@@ -867,7 +874,7 @@ impl GameBoyAdvance {
     /// Capture structured APU MMIO registers (`0x04000060..=0x040000A7`) via existing sound MMIO
     /// reads without modifying `core/src/sound/*`.
     pub fn dump_apu_registers(&self) -> ApuRegistersDump {
-        let sound = &self.io_devs.sound;
+        let sound = &self.cpu.bus.io.sound;
         let named: [(&str, u32); 17] = [
             ("SOUND1CNT_L", REG_SOUND1CNT_L),
             ("SOUND1CNT_H", REG_SOUND1CNT_H),

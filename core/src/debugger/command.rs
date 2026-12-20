@@ -117,13 +117,13 @@ impl Debugger {
                 // println!("IE={:#?}", gba.io_devs.intc.interrupt_enable);
                 // println!("IF={:#?}", gba.io_devs.intc.interrupt_flags);
             }
-            Info(InfoCommand::Gpu) => println!("{}", gba.io_devs.gpu),
+            Info(InfoCommand::Gpu) => println!("{}", gba.cpu.bus.io.gpu),
             Info(InfoCommand::Interrupt) => {
-                println!("IME: {:?}", gba.io_devs.intc.interrupt_master_enable);
-                println!("IE: {:#?}", gba.io_devs.intc.interrupt_enable);
-                println!("IF: {:#?}", gba.io_devs.intc.interrupt_flags.get());
+                println!("IME: {:?}", gba.cpu.bus.io.intc.interrupt_master_enable);
+                println!("IE: {:#?}", gba.cpu.bus.io.intc.interrupt_enable);
+                println!("IF: {:#?}", gba.cpu.bus.io.intc.interrupt_flags.get());
             }
-            Info(InfoCommand::Gpio) => println!("GPIO: {:#?}", gba.sysbus.cartridge.get_gpio()),
+            Info(InfoCommand::Gpio) => println!("GPIO: {:#?}", gba.cpu.bus.cartridge.get_gpio()),
             Step(count) => {
                 for _ in 0..count {
                     gba.step_debugger();
@@ -156,14 +156,14 @@ impl Debugger {
                         );
                     }
                 }
-                println!("cycles: {}", gba.scheduler.timestamp());
+                println!("cycles: {}", gba.cpu.bus.scheduler.timestamp());
                 println!("{:?}\n", gba.cpu);
             }
             Continue => 'running: loop {
                 gba.key_poll();
                 if let Some(breakpoint) = gba.step_debugger() {
                     let mut bp_sym = None;
-                    if let Some(symbols) = gba.sysbus.cartridge.get_symbols() {
+                    if let Some(symbols) = gba.cpu.bus.cartridge.get_symbols() {
                         for s in symbols.keys() {
                             if symbols.get(s).unwrap() == &breakpoint {
                                 bp_sym = Some(s.clone());
@@ -187,25 +187,25 @@ impl Debugger {
                 println!("that took {:?} seconds", end - start);
             }
             HexDump(addr, nbytes) => {
-                let bytes = gba.sysbus.debug_get_bytes(addr..addr + nbytes);
+                let bytes = gba.cpu.bus.debug_get_bytes(addr..addr + nbytes);
                 hexdump::hexdump(&bytes);
             }
             MemWrite(size, addr, val) => match size {
-                MemWriteCommandSize::Byte => gba.sysbus.write_8(addr, val as u8),
-                MemWriteCommandSize::Half => gba.sysbus.write_16(addr, val as u16),
-                MemWriteCommandSize::Word => gba.sysbus.write_32(addr, val),
+                MemWriteCommandSize::Byte => gba.cpu.bus.write_8(addr, val as u8),
+                MemWriteCommandSize::Half => gba.cpu.bus.write_16(addr, val as u16),
+                MemWriteCommandSize::Word => gba.cpu.bus.write_32(addr, val),
             },
             Disass(mode, addr, n) => {
                 match mode {
                     DisassMode::ModeArm => {
-                        let bytes = gba.sysbus.debug_get_bytes(addr..addr + 4 * n);
+                        let bytes = gba.cpu.bus.debug_get_bytes(addr..addr + 4 * n);
                         let disass = Disassembler::<ArmInstruction>::new(addr, &bytes);
                         for (_, line) in disass.take(n as usize) {
                             println!("{}", line)
                         }
                     }
                     DisassMode::ModeThumb => {
-                        let bytes = gba.sysbus.debug_get_bytes(addr..addr + 2 * n);
+                        let bytes = gba.cpu.bus.debug_get_bytes(addr..addr + 2 * n);
                         let disass = Disassembler::<ThumbInstruction>::new(addr, &bytes);
                         for (_, line) in disass.take(n as usize) {
                             println!("{}", line)
@@ -252,10 +252,10 @@ impl Debugger {
                     )
                 }
                 if flags.contains(TraceFlags::TRACE_DMA) {
-                    gba.sysbus.io.dmac.trace = !gba.sysbus.io.dmac.trace;
+                    gba.cpu.bus.io.dmac.trace = !gba.cpu.bus.io.dmac.trace;
                     println!(
                         "[*] dma tracing {}",
-                        if gba.sysbus.io.dmac.trace {
+                        if gba.cpu.bus.io.dmac.trace {
                             "on"
                         } else {
                             "off"
@@ -263,10 +263,10 @@ impl Debugger {
                     )
                 }
                 if flags.contains(TraceFlags::TRACE_TIMERS) {
-                    gba.sysbus.io.timers.trace = !gba.sysbus.io.timers.trace;
+                    gba.cpu.bus.io.timers.trace = !gba.cpu.bus.io.timers.trace;
                     println!(
                         "[*] timer tracing {}",
-                        if gba.sysbus.io.timers.trace {
+                        if gba.cpu.bus.io.timers.trace {
                             "on"
                         } else {
                             "off"

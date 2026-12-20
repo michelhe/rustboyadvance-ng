@@ -66,8 +66,8 @@ pub struct CpuBusState {
 ///     // implement rest of trait methods
 /// }
 ///
-/// let mem = Shared::new(Memory { ... });
-/// let cpu = arm7tdmi::Arm7tdmiCore::new(mem.clone())
+/// let mem = Memory { ... };
+/// let cpu = arm7tdmi::Arm7tdmiCore::new(mem);
 /// ```
 ///
 pub trait MemoryInterface {

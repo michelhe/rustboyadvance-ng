@@ -9,8 +9,6 @@ use gdbstub::target::Target;
 use arm7tdmi::gdb::wait_for_connection;
 use arm7tdmi::{Arm7tdmiCore, SimpleMemory};
 
-use rustboyadvance_utils::Shared;
-
 struct SimpleEmulator {
     cpu: Arm7tdmiCore<SimpleMemory>,
 }
@@ -20,8 +18,7 @@ impl SimpleEmulator {
         let mut memory = SimpleMemory::new(0x4000);
         memory.load_program(program);
 
-        let bus = Shared::new(memory);
-        let mut cpu = Arm7tdmiCore::new(bus);
+        let mut cpu = Arm7tdmiCore::new(memory);
         cpu.reset();
 
         SimpleEmulator { cpu }

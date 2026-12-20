@@ -20,7 +20,7 @@ pub(crate) fn start_gdb_server_thread(
     let stop_signal = Arc::new((Mutex::new(None), Condvar::new()));
     let stop_signal_2 = stop_signal.clone();
     let request_complete_signal_2 = request_complete_signal.clone();
-    let memory_map = gba.sysbus.generate_memory_map_xml().unwrap();
+    let memory_map = gba.cpu.bus.generate_memory_map_xml().unwrap();
 
     let conn = wait_for_connection(port)?;
     let thread = std::thread::spawn(move || {

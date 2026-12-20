@@ -1,8 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use rustboyadvance_utils::Shared;
-
 use serde::{Deserialize, Serialize};
 
 const NUM_EVENTS: usize = 32;
@@ -74,19 +72,17 @@ impl PartialOrd for Event {
     }
 }
 
-/// Event scheduelr for cycle aware components
-/// The scheduler should be "shared" to all event generating components.
-/// Each event generator software component can call Scheduler::schedule to generate an event later in the emulation.
-/// The scheduler should be updated for each increment in CPU cycles,
+/// Event scheduler for cycle aware components.
+/// Owned directly by `SysBus` and passed by `&Scheduler` / `&mut Scheduler` to event-generating components.
+/// Each event generator software component can call `Scheduler::schedule` to generate an event later in the emulation.
+/// The scheduler should be updated for each increment in CPU cycles.
 ///
-/// The main emulation loop can then call Scheduler::process_pending to handle the events.
+/// The main emulation loop can then call `Scheduler::pop_pending_event` to handle the events.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Scheduler {
     timestamp: usize,
     events: BinaryHeap<Event>,
 }
-
-pub type SharedScheduler = Shared<Scheduler>;
 
 impl Default for Scheduler {
     fn default() -> Self {
@@ -100,14 +96,6 @@ impl Default for Scheduler {
 impl Scheduler {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn new_shared() -> SharedScheduler {
-        Scheduler::new().make_shared()
-    }
-
-    pub fn make_shared(self) -> SharedScheduler {
-        SharedScheduler::new(self)
     }
 
     #[inline]
@@ -210,18 +198,14 @@ impl Scheduler {
     }
 }
 
-pub trait SchedulerConnect {
-    fn connect_scheduler(&mut self, scheduler: SharedScheduler);
-}
-
 #[cfg(test)]
 mod test {
 
     use super::*;
 
-    /// Some usecase example where a struct holds the scheduler
+    /// Example struct owning a `Scheduler` directly alongside its own state
     struct Holder {
-        sched: SharedScheduler,
+        sched: Scheduler,
         event_bitmask: u32,
     }
 
@@ -248,7 +232,7 @@ mod test {
     impl Holder {
         fn new() -> Holder {
             Holder {
-                sched: Scheduler::new_shared(),
+                sched: Scheduler::new(),
                 event_bitmask: 0,
             }
         }
@@ -265,7 +249,6 @@ mod test {
     #[test]
     fn test_scheduler_ordering() {
         let mut holder = Holder::new();
-        let mut sched = holder.sched.clone();
         holder
             .sched
             .schedule((EventType::Gpu(GpuEvent::VBlankHDraw), 240));
@@ -283,7 +266,7 @@ mod test {
             .schedule((EventType::Apu(ApuEvent::Psg4Generate), 72));
 
         assert_eq!(
-            sched.events.pop(),
+            holder.sched.events.pop(),
             Some(Event::new(EventType::Apu(ApuEvent::Psg2Generate), 13))
         );
     }
@@ -292,11 +275,6 @@ mod test {
     fn test_scheduler() {
         let mut holder = Holder::new();
 
-        // clone the sched so we get a reference that is not owned by the holder
-        // SAFETY: since the SharedScheduler is built upon an UnsafeCell instead of RefCell, we are sacrificing runtime safety checks for performance.
-        //  It is safe since the events iteration allows the EventHandler to modify the queue.
-
-        let mut sched = holder.sched.clone();
         holder
             .sched
             .schedule((EventType::Gpu(GpuEvent::VBlankHDraw), 240));
@@ -314,7 +292,7 @@ mod test {
             .schedule((EventType::Apu(ApuEvent::Psg4Generate), 72));
 
         println!("all events");
-        for e in sched.events.iter() {
+        for e in holder.sched.events.iter() {
             let typ = e.get_type();
             println!("{:?}", typ);
         }
@@ -322,14 +300,14 @@ mod test {
         macro_rules! run_for {
             ($cycles:expr) => {
                 println!("running the scheduler for {} cycles", $cycles);
-                sched.update($cycles);
-                while let Some((event, cycles_late)) = sched.pop_pending_event() {
+                holder.sched.update($cycles);
+                while let Some((event, cycles_late)) = holder.sched.pop_pending_event() {
                     holder.handle_event(event, cycles_late);
                 }
-                if (!sched.is_empty()) {
+                if !holder.sched.is_empty() {
                     println!(
                         "cycles for next event: {}",
-                        sched.get_cycles_to_next_event()
+                        holder.sched.get_cycles_to_next_event()
                     );
                 }
             };
@@ -337,7 +315,7 @@ mod test {
 
         run_for!(100);
 
-        println!("{:?}", *sched);
+        println!("{:?}", holder.sched);
         assert!(holder.is_event_done(EventType::Apu(ApuEvent::Psg1Generate)));
         assert!(holder.is_event_done(EventType::Apu(ApuEvent::Psg2Generate)));
         assert!(holder.is_event_done(EventType::Apu(ApuEvent::Psg4Generate)));
@@ -364,13 +342,6 @@ mod test {
 
         println!("all events (holder)");
         for e in holder.sched.events.iter() {
-            let typ = e.get_type();
-            println!("{:?}", typ);
-        }
-
-        println!("all events (cloned again)");
-        let sched_cloned = holder.sched.clone();
-        for e in sched_cloned.events.iter() {
             let typ = e.get_type();
             println!("{:?}", typ);
         }

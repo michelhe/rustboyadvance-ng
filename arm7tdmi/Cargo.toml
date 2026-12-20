@@ -6,7 +6,6 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-rustboyadvance-utils = {"path" = "../utils" }
 log = "0.4.8"
 bit = "0.1.1"
 cfg-if = "1.0.0"
@@ -21,6 +20,7 @@ gdbstub = "0.7.7"
 gdbstub_arch = "0.3.2"
 
 [dev-dependencies]
+rustboyadvance-utils = { path = "../utils" }
 simple_logger = "5.0.0"  # For the examples
 
 [build-dependencies]
