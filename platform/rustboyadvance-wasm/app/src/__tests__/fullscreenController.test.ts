@@ -250,4 +250,35 @@ describe('FullscreenController (landscape + gamepad fullscreen & 5s tap overlay)
       vi.useRealTimers();
     }
   });
+
+  it('cancels the 5s auto-hide timer on cancelAutoHideTimer() without exiting fullscreen', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter } = makeAdapter({ supported: false });
+      const ctrl = new FullscreenController({
+        adapter,
+        isIosDevice: true,
+        autoHideMs: OVERLAY_AUTO_HIDE_MS,
+      });
+      ctrl.updateConditions({ inGame: true, isLandscape: true, gamepadConnected: true });
+      await ctrl.enter();
+
+      ctrl.handleUserTap();
+      expect(ctrl.getState().overlayVisible).toBe(true);
+
+      // Background suspend cancels pending hideTimer without exiting fullscreen
+      ctrl.cancelAutoHideTimer();
+      vi.advanceTimersByTime(OVERLAY_AUTO_HIDE_MS * 3);
+      expect(ctrl.getState().active).toBe(true);
+      expect(ctrl.getState().overlayVisible).toBe(true);
+
+      // Returning to foreground re-arms the 5s auto-hide timer
+      ctrl.resetOverlayTimer();
+      vi.advanceTimersByTime(OVERLAY_AUTO_HIDE_MS);
+      expect(ctrl.getState().overlayVisible).toBe(false);
+      ctrl.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

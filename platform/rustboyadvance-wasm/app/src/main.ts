@@ -61,7 +61,15 @@ import {
   type RewindStatus,
   Rgb565CanvasRenderer,
 } from './rewindController';
-import { RewindVisualEffectController } from './rewindVisualEffect';
+import {
+  RewindVisualEffectController,
+  type RewindVisualResetReason,
+} from './rewindVisualEffect';
+import {
+  type BackgroundSuspendReason,
+  type ForegroundResumeReason,
+  RuntimeLifecycleController,
+} from './runtimeLifecycle';
 import {
   buildSaveFileName,
   formatBytes,
@@ -195,6 +203,7 @@ class RustBoyAdvanceApp {
   private fullscreen: FullscreenController;
   private gamepadCombo = new GamepadFullscreenComboDetector();
   private videoRecorder: CanvasVideoRecorder;
+  private lifecycle: RuntimeLifecycleController;
   private swUpdater: ServiceWorkerUpdater | null = null;
   private checkingUpdate = false;
   private libraryThumbUrls: string[] = [];
@@ -219,7 +228,7 @@ class RustBoyAdvanceApp {
   private lastCrashSnapshot: CapturedDebugSnapshot | null = null;
   private downloadingDebug = false;
 
-  private rafId: number | null = null;
+  private layoutRafId: number | null = null;
   private paused = false;
   private pausedBeforeModal = false;
   private fastForward: FastForwardController;
@@ -267,6 +276,33 @@ class RustBoyAdvanceApp {
     this.installGlobalCrashHandlers();
 
     this.videoRecorder = new CanvasVideoRecorder(this.canvas);
+
+    this.audio.onRawStateTransition((prev, next) => {
+      this.debugLog.logLifecycle(`audio_state: ${prev} -> ${next}`);
+    });
+
+    this.lifecycle = new RuntimeLifecycleController({
+      doc: document,
+      win: window,
+      callbacks: {
+        onEmulationTick: (timestamp) => this.runEmulationFrame(timestamp),
+        onGamepadPollTick: () => this.runPausedGamepadPollTick(),
+        onGamepadPollOnce: () => {
+          this.gamepad.poll();
+        },
+        onBackgroundSuspend: (reason) => this.handleBackgroundSuspend(reason),
+        onForegroundResume: (reason, resumedToRunning) =>
+          this.handleForegroundResume(reason, resumedToRunning),
+        onRunStateChange: () => {
+          this.syncAudioUnlockBanner();
+        },
+        isRewinding: () => Boolean(this.rewind?.isActive()),
+        isGamepadConnected: () => this.gamepad.getStatus().connected,
+        isGamepadCapturing: () => this.gamepad.isCapturing(),
+        getAudioStateLabel: () => this.audio.getRawContextState(),
+        logLifecycle: (message) => this.debugLog.logLifecycle(message),
+      },
+    });
 
     this.fastForward = new FastForwardController({
       speed: this.settings.fastForwardSpeed,
@@ -380,9 +416,12 @@ class RustBoyAdvanceApp {
       this.showToast(`Failed to initialize WebAssembly: ${String(err)}`, 'error');
     }
 
-    // Start lightweight background gamepad polling in library view too so the controller
-    // indicator updates immediately when the user presses a button on a Bluetooth gamepad.
-    this.startGamepadWatcher();
+    // Event-driven lifecycle & gamepad management (0 Hz when idle or backgrounded).
+    this.bindGamepadStatusListener();
+    this.lifecycle.attach();
+    if (document.visibilityState === 'visible') {
+      this.gamepad.poll();
+    }
   }
 
   private registerServiceWorker(): void {
@@ -482,7 +521,7 @@ class RustBoyAdvanceApp {
     });
   }
 
-  private startGamepadWatcher(): void {
+  private bindGamepadStatusListener(): void {
     this.gamepad.onStatusChange((status) => {
       if (!status.connected) {
         // Exit gamepad-driven rewind & fast-forward cleanly and ensure zero stuck inputs on disconnect.
@@ -497,20 +536,120 @@ class RustBoyAdvanceApp {
       this.updateTouchControlsVisibility();
       this.updateSettingsGamepadStatus();
       this.updateFullscreenConditions();
+      this.lifecycle.notifyGamepadStateChange();
       this.debugLog.logLifecycle(
         status.connected
           ? `Gamepad connected: ${status.primaryName ?? 'Controller'}`
           : 'Gamepad disconnected',
       );
     });
+  }
 
-    const tickWatcher = () => {
-      if (!this.emulator || this.paused || this.gamepad.isCapturing()) {
-        this.gamepad.poll();
+  private runPausedGamepadPollTick(): void {
+    if (this.gamepad.isCapturing()) {
+      this.gamepad.poll();
+      return;
+    }
+    if (!this.emulator || !this.paused) return;
+
+    this.gamepad.poll();
+    const modalHidden =
+      byId('settings-modal').hidden &&
+      byId('batch-save-modal').hidden &&
+      byId('save-overwrite-modal').hidden;
+    if (!modalHidden) return;
+
+    if (this.gamepadCombo.poll(this.gamepad.getConnectedPads(), this.settings.gamepad)) {
+      if (this.fullscreen.getState().active) {
+        void this.fullscreen.exit('user');
+      } else if (this.fullscreen.getState().eligible) {
+        void this.fullscreen.enter();
       }
-      requestAnimationFrame(tickWatcher);
-    };
-    requestAnimationFrame(tickWatcher);
+    }
+
+    const padRewindHeld = this.settings.rewindEnabled && this.gamepad.isRewindHeld();
+    if (padRewindHeld) {
+      this.setRewindSource('gamepad', true);
+    }
+  }
+
+  private clearToastTimer(): void {
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+  }
+
+  private cancelLayoutRaf(): void {
+    if (this.layoutRafId !== null) {
+      cancelAnimationFrame(this.layoutRafId);
+      this.layoutRafId = null;
+    }
+  }
+
+  private syncAudioUnlockBanner(): void {
+    const unlockBtn = byId('btn-audio-unlock');
+    const audioState = this.audio.getState();
+    const needsUnlock = audioState === 'suspended' || audioState === 'interrupted';
+    const isActivelyRunning = this.lifecycle.getRunState() === 'running';
+    unlockBtn.hidden = !(isActivelyRunning && needsUnlock);
+  }
+
+  private handleBackgroundSuspend(reason: BackgroundSuspendReason): void {
+    const visualReason: RewindVisualResetReason =
+      reason === 'visibilitychange:hidden' ? 'visibility-hidden' : reason;
+
+    this.cancelLayoutRaf();
+    this.clearToastTimer();
+    this.fullscreen.cancelAutoHideTimer();
+
+    if (this.gamepad.isCapturing()) {
+      this.gamepad.cancelButtonCapture();
+      if (this.remappingKey !== null) {
+        this.remappingKey = null;
+        this.renderGamepadMappings();
+      }
+    }
+
+    if (this.rewind?.isActive()) {
+      this.commitRewind();
+    }
+    this.rewindVisualEffect.reset(visualReason);
+    this.fastForward.clearAll();
+    this.releaseAllInputs();
+    this.flushDirtyBackupSync();
+
+    if (this.videoRecorder.isRecording()) {
+      this.debugLog.logLifecycle(`Stopping active video recording on background suspend (${reason})`);
+      void this.videoRecorder.stopAndCollect().then(() => {
+        this.updateVideoRecorderUi();
+      });
+      this.updateVideoRecorderUi();
+    }
+
+    void this.audio.suspend();
+    this.syncAudioUnlockBanner();
+  }
+
+  private handleForegroundResume(
+    _reason: ForegroundResumeReason,
+    resumedToRunning: boolean,
+  ): void {
+    this.pacer.reset();
+    this.lastAutoSaveCheck = performance.now();
+
+    if (resumedToRunning && this.emulator && !this.paused) {
+      void this.audio.resume().then(() => {
+        this.syncAudioUnlockBanner();
+      });
+    }
+
+    const fsState = this.fullscreen.getState();
+    if (fsState.active && fsState.overlayVisible && byId('settings-modal').hidden) {
+      this.fullscreen.resetOverlayTimer();
+    }
+
+    this.syncAudioUnlockBanner();
   }
 
   private showToast(message: string, kind: 'info' | 'success' | 'error' = 'info'): void {
@@ -632,6 +771,7 @@ class RustBoyAdvanceApp {
       // Temporarily hide pause overlay so the player sees the rewound frames clearly.
       byId('pause-overlay').hidden = true;
     }
+    this.lifecycle.notifyRewindActiveChange();
   }
 
   private commitRewind(): void {
@@ -676,6 +816,7 @@ class RustBoyAdvanceApp {
 
     this.updateRewindUi();
     this.updateDebugReplayStatusText();
+    this.lifecycle.notifyRewindActiveChange();
   }
 
   private abortRewind(): void {
@@ -688,6 +829,7 @@ class RustBoyAdvanceApp {
       this.fullscreen.setOverlayPinned(false);
     }
     this.updateRewindUi();
+    this.lifecycle.notifyRewindActiveChange();
   }
 
   private resetRewindSources(): void {
@@ -855,9 +997,13 @@ class RustBoyAdvanceApp {
       !isStandalonePwa()
     );
 
-    requestAnimationFrame(() => {
-      this.updateFullscreenCanvasLayout();
-    });
+    this.cancelLayoutRaf();
+    if (!this.lifecycle.isBackgroundSuspended()) {
+      this.layoutRafId = requestAnimationFrame(() => {
+        this.layoutRafId = null;
+        this.updateFullscreenCanvasLayout();
+      });
+    }
   }
 
   private collectDebugEnvironment(): DebugEnvironmentInfo {
@@ -890,6 +1036,7 @@ class RustBoyAdvanceApp {
   }
 
   private captureCurrentDebugSnapshot(crashOverride: CrashMetadata | null = null): CapturedDebugSnapshot {
+    const lc = this.lifecycle.getStats();
     return {
       capturedAtIso: new Date().toISOString(),
       rom: this.getActiveRomMetadata(),
@@ -901,6 +1048,14 @@ class RustBoyAdvanceApp {
       dumps: captureEmulatorDumpsBestEffort(this.emulator),
       logs: this.debugLog.getEntries(),
       crash: crashOverride ?? this.debugLog.getLastCrash(),
+      lifecycle: {
+        runState: lc.runState,
+        suspendCount: lc.suspendCount,
+        resumeCount: lc.resumeCount,
+        lastSuspendReason: lc.lastSuspendReason,
+        lastResumeReason: lc.lastResumeReason,
+        audioState: this.audio.getRawContextState(),
+      },
     };
   }
 
@@ -922,12 +1077,12 @@ class RustBoyAdvanceApp {
     this.lastCrashSnapshot = this.captureCurrentDebugSnapshot(crash);
 
     if (this.emulator && (kind === 'wasm-panic' || kind === 'emulator-error')) {
-      if (this.rafId !== null) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
+      this.cancelLayoutRaf();
+      this.clearToastTimer();
+      this.lifecycle.markCrashed();
       this.abortRewind();
       this.rewindVisualEffect.reset('crash');
+      this.videoRecorder.abort();
       this.fastForward.clearAll();
       this.fastForward.setContext({ inGame: false, paused: true, rewinding: false });
       this.audio.setFastForwardMuted(false);
@@ -935,6 +1090,8 @@ class RustBoyAdvanceApp {
       this.releaseAllInputs();
       void this.audio.suspend();
       void this.fullscreen.exit('exit-game');
+      this.updateVideoRecorderUi();
+      this.syncAudioUnlockBanner();
       byId('crash-overlay-message').textContent = `${message.slice(0, 180)} — Debug replay bundle ready to download.`;
       byId('crash-overlay').hidden = false;
     }
@@ -1475,7 +1632,7 @@ class RustBoyAdvanceApp {
     }
 
     await audioUnlockPromise;
-    await this.stopEmulator(true);
+    await this.stopEmulator(true, { suspendAudio: false });
 
     try {
       const biosBytes = new Uint8Array(bios.bytes);
@@ -1512,17 +1669,7 @@ class RustBoyAdvanceApp {
       }
 
       this.emulator = emu;
-      this.stepTarget = {
-        setPressedKeys: (mask) => emu.set_pressed_keys(mask),
-        stepFrame: () => emu.step_frame(),
-        renderFrame: () => {
-          emu.render_frame(this.ctx);
-        },
-        saveState: () => emu.save_state(),
-        getFramebufferRgb24: () => emu.get_framebuffer_rgb24(),
-        collectAudioSamples: () => emu.collect_audio_samples(),
-        discardAudioSamples: () => emu.discard_audio_samples(),
-      };
+      this.stepTarget = this.createStepTarget(emu);
       this.activeRomId = rom.id;
       this.activeRomTitle = rom.title;
       this.activeRomCode = rom.gameCode;
@@ -1566,10 +1713,30 @@ class RustBoyAdvanceApp {
 
       await this.storage.touchRomLastPlayed(rom.id);
       this.enterPlayerView();
-      this.startEmulationLoop();
+      this.lastAutoSaveCheck = performance.now();
+      this.lifecycle.setInGame(true, 'launch');
+      if (this.lifecycle.getRunState() !== 'running') {
+        void this.audio.suspend();
+      }
+      this.syncAudioUnlockBanner();
     } catch (err) {
+      void this.audio.suspend();
       this.showToast(`Failed to start ROM: ${String(err)}`, 'error');
     }
+  }
+
+  private createStepTarget(emu: Emulator): EmulationStepTarget {
+    return {
+      setPressedKeys: (mask) => emu.set_pressed_keys(mask),
+      stepFrame: () => emu.step_frame(),
+      renderFrame: () => {
+        emu.render_frame(this.ctx);
+      },
+      saveState: () => emu.save_state(),
+      getFramebufferRgb24: () => emu.get_framebuffer_rgb24(),
+      collectAudioSamples: () => emu.collect_audio_samples(),
+      discardAudioSamples: () => emu.discard_audio_samples(),
+    };
   }
 
   private enterPlayerView(): void {
@@ -1598,11 +1765,14 @@ class RustBoyAdvanceApp {
     await this.refreshLibraryUi();
   }
 
-  private async stopEmulator(flushSave: boolean): Promise<void> {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+  private async stopEmulator(
+    flushSave: boolean,
+    options: { suspendAudio?: boolean } = {},
+  ): Promise<void> {
+    const suspendAudio = options.suspendAudio ?? true;
+    this.cancelLayoutRaf();
+    this.clearToastTimer();
+    this.lifecycle.setInGame(false, 'exit-to-library');
 
     if (this.rewind?.isActive()) {
       this.commitRewind();
@@ -1620,11 +1790,15 @@ class RustBoyAdvanceApp {
     await this.saveSync.waitForPendingWrites();
     this.saveSync.endSession();
 
+    this.paused = false;
     this.fastForward.clearAll();
     this.fastForward.setContext({ inGame: false, paused: false, rewinding: false });
     this.audio.setRewindMuted(false);
     this.audio.setFastForwardMuted(false);
     this.audio.clearBuffer();
+    if (suspendAudio) {
+      await this.audio.suspend();
+    }
     this.releaseAllInputs();
     if (this.emulator) {
       this.emulator.free();
@@ -1640,95 +1814,85 @@ class RustBoyAdvanceApp {
     this.updateRewindUi();
     this.updateVideoRecorderUi();
     this.updateDebugReplayStatusText();
+    this.syncAudioUnlockBanner();
   }
 
-  private startEmulationLoop(): void {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
+  private runEmulationFrame(timestamp: number): void {
+    if (!this.emulator) return;
+
+    const padMask = this.gamepad.poll();
+    const modalHidden =
+      byId('settings-modal').hidden &&
+      byId('batch-save-modal').hidden &&
+      byId('save-overwrite-modal').hidden;
+    if (
+      modalHidden &&
+      this.gamepadCombo.poll(this.gamepad.getConnectedPads(), this.settings.gamepad)
+    ) {
+      if (this.fullscreen.getState().active) {
+        void this.fullscreen.exit('user');
+      } else if (this.fullscreen.getState().eligible) {
+        void this.fullscreen.enter();
+      }
     }
-    this.lastAutoSaveCheck = performance.now();
 
-    const loop = (timestamp: number) => {
-      if (!this.emulator) return;
+    // Poll gamepad hold-to-rewind (R2/RT) and hold-to-fast-forward (L2/LT).
+    // Both exit cleanly when disconnected, when no pad holds the button, or when a modal opens.
+    const padRewindHeld =
+      modalHidden && this.settings.rewindEnabled && this.gamepad.isRewindHeld();
+    this.setRewindSource('gamepad', padRewindHeld);
 
-      const padMask = this.gamepad.poll();
-      const modalHidden =
-        byId('settings-modal').hidden &&
-        byId('batch-save-modal').hidden &&
-        byId('save-overwrite-modal').hidden;
-      if (
-        modalHidden &&
-        this.gamepadCombo.poll(this.gamepad.getConnectedPads(), this.settings.gamepad)
-      ) {
-        if (this.fullscreen.getState().active) {
-          void this.fullscreen.exit('user');
-        } else if (this.fullscreen.getState().eligible) {
-          void this.fullscreen.enter();
-        }
+    const padFastForwardHeld = modalHidden && this.gamepad.isFastForwardHeld();
+    this.fastForward.setSource('gamepad', padFastForwardHeld);
+
+    const touchMask = this.touchControls.getMask();
+    const keyboardMask = this.keyboardControls.getMask();
+    const combinedMask = sanitizeDpadMask(keyboardMask | touchMask | padMask);
+
+    if (this.rewind?.isActive()) {
+      try {
+        const status = this.rewind.tick();
+        this.updateRewindUi(status);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const stack = err instanceof Error ? err.stack : undefined;
+        this.handleCrash('emulator-error', msg, stack);
+        return;
+      }
+    } else if (!this.paused && this.stepTarget) {
+      const ffStatus = this.fastForward.getStatus();
+      try {
+        stepEmulationTick({
+          emulator: this.stepTarget,
+          replayBuffer: this.replayBuffer,
+          pacer: this.pacer,
+          timestampMs: timestamp,
+          pressedMask: combinedMask,
+          fastForwardActive: ffStatus.active,
+          fastForwardSpeed: ffStatus.speed,
+          audioRunning: this.audio.getState() === 'running',
+          pushAudioSamples: (samples) => this.audio.pushSamples(samples),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const stack = err instanceof Error ? err.stack : undefined;
+        this.handleCrash('emulator-error', msg, stack);
+        return;
       }
 
-      // Poll gamepad hold-to-rewind (R2/RT) and hold-to-fast-forward (L2/LT).
-      // Both exit cleanly when disconnected, when no pad holds the button, or when a modal opens.
-      const padRewindHeld =
-        modalHidden && this.settings.rewindEnabled && this.gamepad.isRewindHeld();
-      this.setRewindSource('gamepad', padRewindHeld);
+      const fps = this.pacer.getFps();
+      byId('hud-fps').textContent = fps > 0 ? `${fps} FPS` : '-- FPS';
 
-      const padFastForwardHeld = modalHidden && this.gamepad.isFastForwardHeld();
-      this.fastForward.setSource('gamepad', padFastForwardHeld);
-
-      const touchMask = this.touchControls.getMask();
-      const keyboardMask = this.keyboardControls.getMask();
-      const combinedMask = sanitizeDpadMask(keyboardMask | touchMask | padMask);
-
-      if (this.rewind?.isActive()) {
-        try {
-          const status = this.rewind.tick();
-          this.updateRewindUi(status);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const stack = err instanceof Error ? err.stack : undefined;
-          this.handleCrash('emulator-error', msg, stack);
-          return;
-        }
-      } else if (!this.paused && this.stepTarget) {
-        const ffStatus = this.fastForward.getStatus();
-        try {
-          stepEmulationTick({
-            emulator: this.stepTarget,
-            replayBuffer: this.replayBuffer,
-            pacer: this.pacer,
-            timestampMs: timestamp,
-            pressedMask: combinedMask,
-            fastForwardActive: ffStatus.active,
-            fastForwardSpeed: ffStatus.speed,
-            audioRunning: this.audio.getState() === 'running',
-            pushAudioSamples: (samples) => this.audio.pushSamples(samples),
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const stack = err instanceof Error ? err.stack : undefined;
-          this.handleCrash('emulator-error', msg, stack);
-          return;
-        }
-
-        const fps = this.pacer.getFps();
-        byId('hud-fps').textContent = fps > 0 ? `${fps} FPS` : '-- FPS';
-
-        if (timestamp - this.lastScrubUiUpdateMs >= 200) {
-          this.lastScrubUiUpdateMs = timestamp;
-          this.updateRewindUi();
-        }
-
-        if (timestamp - this.lastAutoSaveCheck >= AUTOSAVE_INTERVAL_MS) {
-          this.lastAutoSaveCheck = timestamp;
-          this.flushDirtyBackupSync();
-        }
+      if (timestamp - this.lastScrubUiUpdateMs >= 200) {
+        this.lastScrubUiUpdateMs = timestamp;
+        this.updateRewindUi();
       }
 
-      this.rafId = requestAnimationFrame(loop);
-    };
-
-    this.rafId = requestAnimationFrame(loop);
+      if (timestamp - this.lastAutoSaveCheck >= AUTOSAVE_INTERVAL_MS) {
+        this.lastAutoSaveCheck = timestamp;
+        this.flushDirtyBackupSync();
+      }
+    }
   }
 
   /**
@@ -1745,7 +1909,11 @@ class RustBoyAdvanceApp {
     }
   }
 
-  private setPaused(paused: boolean, reason = 'Paused'): void {
+  private setPaused(
+    paused: boolean,
+    reason = 'Paused',
+    source: 'user' | 'modal' = 'user',
+  ): void {
     if (!this.emulator) return;
     if (paused && this.rewind?.isActive()) {
       this.commitRewind();
@@ -1769,9 +1937,17 @@ class RustBoyAdvanceApp {
       void this.audio.suspend();
     } else {
       this.pacer.reset();
+      this.lastAutoSaveCheck = performance.now();
       this.fastForward.setContext({ paused: false });
-      void this.audio.unlockFromUserGesture();
+      void this.audio.unlockFromUserGesture().then(() => {
+        this.syncAudioUnlockBanner();
+      });
     }
+
+    if (source === 'user') {
+      this.lifecycle.setUserPaused(paused, paused ? 'user-pause' : 'user-resume');
+    }
+    this.syncAudioUnlockBanner();
   }
 
   private updateSaveStatusText(): void {
@@ -1978,6 +2154,7 @@ class RustBoyAdvanceApp {
     this.rewindVisualEffect.reset('import-save');
     const previousEmulator = this.emulator;
     this.emulator = result.emulator;
+    this.stepTarget = this.createStepTarget(this.emulator);
     previousEmulator.free();
 
     this.lastSaveTime = result.updatedAt;
@@ -1993,6 +2170,7 @@ class RustBoyAdvanceApp {
     this.updateSaveStatusText();
     this.updateRewindUi();
     this.pausedBeforeModal = false;
+    this.lifecycle.setUserPaused(false, 'user-resume');
     this.closeSettingsModal();
     this.debugLog.logLifecycle('Imported .sav and cold-restarted emulator');
     this.showToast(
@@ -2111,12 +2289,13 @@ class RustBoyAdvanceApp {
     if (inGame) {
       this.pausedBeforeModal = this.paused;
       if (!this.paused) {
-        this.setPaused(true, 'Menu Open');
+        this.setPaused(true, 'Menu Open', 'modal');
       } else {
         this.releaseAllInputs();
       }
       this.flushDirtyBackupSync();
     }
+    this.lifecycle.setModalOpen(true);
 
     byId('settings-game-section').hidden = !inGame;
     if (inGame) {
@@ -2139,8 +2318,10 @@ class RustBoyAdvanceApp {
     this.fastForward.setContext({ modalOpen: false });
     this.fullscreen.setOverlayPinned(false);
     if (this.emulator && !this.pausedBeforeModal) {
-      this.setPaused(false);
+      this.setPaused(false, 'Paused', 'modal');
     }
+    this.lifecycle.setModalOpen(false);
+    this.lifecycle.notifyGamepadStateChange();
   }
 
   private syncSettingsForm(): void {
@@ -2467,6 +2648,7 @@ class RustBoyAdvanceApp {
         if (this.remappingKey === key) {
           this.remappingKey = null;
           this.gamepad.cancelButtonCapture();
+          this.lifecycle.notifyGamepadStateChange();
           this.renderGamepadMappings();
           return;
         }
@@ -2474,6 +2656,7 @@ class RustBoyAdvanceApp {
         this.renderGamepadMappings();
         this.gamepad.startButtonCapture((buttonIndex) => {
           this.remappingKey = null;
+          this.lifecycle.notifyGamepadStateChange();
           this.settings = {
             ...this.settings,
             gamepad: remapGamepadButton(this.settings.gamepad, key, buttonIndex),
@@ -2484,6 +2667,7 @@ class RustBoyAdvanceApp {
           this.renderGamepadMappings();
           this.showToast(`Mapped ${key} -> ${formatGamepadButton(buttonIndex)}`, 'success');
         });
+        this.lifecycle.notifyGamepadStateChange();
       });
 
       row.appendChild(left);
@@ -2523,6 +2707,7 @@ class RustBoyAdvanceApp {
       if (this.remappingKey === 'Rewind') {
         this.remappingKey = null;
         this.gamepad.cancelButtonCapture();
+        this.lifecycle.notifyGamepadStateChange();
         this.renderGamepadMappings();
         return;
       }
@@ -2530,6 +2715,7 @@ class RustBoyAdvanceApp {
       this.renderGamepadMappings();
       this.gamepad.startButtonCapture((buttonIndex) => {
         this.remappingKey = null;
+        this.lifecycle.notifyGamepadStateChange();
         this.settings = {
           ...this.settings,
           gamepad: remapGamepadRewindButton(this.settings.gamepad, buttonIndex),
@@ -2540,6 +2726,7 @@ class RustBoyAdvanceApp {
         this.renderGamepadMappings();
         this.showToast(`Mapped Rewind -> ${formatGamepadButton(buttonIndex)}`, 'success');
       });
+      this.lifecycle.notifyGamepadStateChange();
     });
 
     const rewClearBtn = document.createElement('button');
@@ -2596,6 +2783,7 @@ class RustBoyAdvanceApp {
       if (this.remappingKey === 'FastForward') {
         this.remappingKey = null;
         this.gamepad.cancelButtonCapture();
+        this.lifecycle.notifyGamepadStateChange();
         this.renderGamepadMappings();
         return;
       }
@@ -2603,6 +2791,7 @@ class RustBoyAdvanceApp {
       this.renderGamepadMappings();
       this.gamepad.startButtonCapture((buttonIndex) => {
         this.remappingKey = null;
+        this.lifecycle.notifyGamepadStateChange();
         this.settings = {
           ...this.settings,
           gamepad: remapGamepadFastForwardButton(this.settings.gamepad, buttonIndex),
@@ -2613,6 +2802,7 @@ class RustBoyAdvanceApp {
         this.renderGamepadMappings();
         this.showToast(`Mapped Fast-Forward -> ${formatGamepadButton(buttonIndex)}`, 'success');
       });
+      this.lifecycle.notifyGamepadStateChange();
     });
 
     const ffClearBtn = document.createElement('button');
@@ -2639,14 +2829,15 @@ class RustBoyAdvanceApp {
   }
 
   private bindUiEvents(): void {
-    // Audio state banner
-    this.audio.onStateChange((state) => {
-      const unlockBtn = byId('btn-audio-unlock');
-      unlockBtn.hidden = state !== 'suspended';
+    // Audio state banner (only shown while actively playing and audio needs a gesture unlock)
+    this.audio.onStateChange(() => {
+      this.syncAudioUnlockBanner();
     });
 
     byId('btn-audio-unlock').addEventListener('click', () => {
-      void this.audio.unlockFromUserGesture();
+      void this.audio.unlockFromUserGesture().then(() => {
+        this.syncAudioUnlockBanner();
+      });
     });
 
     byId('sw-update-banner').addEventListener('click', () => {
@@ -3193,43 +3384,8 @@ class RustBoyAdvanceApp {
       });
     });
 
-    // iOS Safari / standalone PWA lifecycle & gamepad recovery hooks
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') {
-        if (this.rewind?.isActive()) {
-          this.commitRewind();
-        }
-        this.rewindVisualEffect.reset('visibility-hidden');
-        this.flushDirtyBackupSync();
-        this.releaseAllInputs();
-        void this.audio.suspend();
-      } else {
-        this.pacer.reset();
-        this.gamepad.poll();
-        if (this.emulator && !this.paused) {
-          void this.audio.resume();
-        }
-      }
-    });
-
-    window.addEventListener('pagehide', () => {
-      if (this.rewind?.isActive()) {
-        this.commitRewind();
-      }
-      this.rewindVisualEffect.reset('pagehide');
-      this.flushDirtyBackupSync();
-      this.releaseAllInputs();
-      void this.audio.suspend();
-    });
-
-    window.addEventListener('blur', () => {
-      if (this.rewind?.isActive()) {
-        this.commitRewind();
-      }
-      this.rewindVisualEffect.reset('blur');
-      this.releaseAllInputs();
-    });
-
+    // Orientation change cleanup (background/foreground & gamepad connect/disconnect
+    // lifecycle hooks are owned by RuntimeLifecycleController).
     window.addEventListener('orientationchange', () => {
       this.clearPointerRewindSources();
       if (this.rewind?.isActive()) {
@@ -3240,25 +3396,15 @@ class RustBoyAdvanceApp {
       this.updateFullscreenConditions();
     });
 
-    window.addEventListener('focus', () => {
-      this.pacer.reset();
-      this.gamepad.poll();
-    });
-
-    window.addEventListener('gamepadconnected', () => {
-      this.gamepad.poll();
-    });
-
-    window.addEventListener('gamepaddisconnected', () => {
-      this.gamepad.poll();
-    });
-
-    // Any user tap anywhere on the player view recovers audio + re-polls iOS gamepads.
+    // Any user tap anywhere on the player view recovers audio (including iOS 'interrupted')
+    // and re-polls iOS gamepads.
     byId('player-view').addEventListener(
       'touchend',
       () => {
-        if (this.audio.getState() === 'suspended') {
-          void this.audio.unlockFromUserGesture();
+        if (this.lifecycle.getRunState() === 'running' && this.audio.needsUserGestureToResume()) {
+          void this.audio.unlockFromUserGesture().then(() => {
+            this.syncAudioUnlockBanner();
+          });
         }
         this.gamepad.poll();
       },

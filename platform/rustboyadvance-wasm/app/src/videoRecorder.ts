@@ -165,6 +165,8 @@ export class CanvasVideoRecorder {
     const mimeType = this.activeMimeType;
     const extension = this.activeExtension;
 
+    this.recorder = null;
+
     if (recorder.state !== 'inactive') {
       await new Promise<void>((resolve) => {
         const prevOnStop = recorder.onstop;
@@ -179,13 +181,16 @@ export class CanvasVideoRecorder {
         } catch {
           resolve();
         }
+        // Halt canvas captureStream tracks immediately so GPU readback stops even if
+        // MediaRecorder delivers its final onstop event asynchronously.
+        this.cleanupStream();
       });
+    } else {
+      this.cleanupStream();
     }
 
     const blob = new Blob(this.chunks, { type: mimeType });
     this.chunks = [];
-    this.recorder = null;
-    this.cleanupStream();
     return {
       blob,
       mimeType,

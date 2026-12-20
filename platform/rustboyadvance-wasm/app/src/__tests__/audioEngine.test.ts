@@ -149,4 +149,95 @@ describe('AudioEngine rewind mute, gain ramp, and worklet/fallback flush', () =>
     expect(engine.isMuted()).toBe(true);
     expect(linearRampToValueAtTime).toHaveBeenCalledWith(0, 20.012);
   });
+
+  it('suspends AudioContext, pauses silent unlock audio, releases iOS audioSession to auto, and recovers cleanly from iOS Safari interrupted state', async () => {
+    const engine = new AudioEngine();
+    const postMessage = vi.fn();
+    const pauseSilent = vi.fn();
+    const transitions: string[] = [];
+    engine.onRawStateTransition((prev, next) => {
+      transitions.push(`${prev} -> ${next}`);
+    });
+
+    const audioSession = { type: 'playback' };
+    const origNavigator = globalThis.navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { audioSession },
+      configurable: true,
+    });
+
+    try {
+      let ctxState: string = 'running';
+      const ctxSuspend = vi.fn(async () => {
+        ctxState = 'suspended';
+      });
+      const ctxResume = vi.fn(async () => {
+        ctxState = 'running';
+      });
+
+      const internal = engine as unknown as {
+        ctx: {
+          readonly state: string;
+          suspend: typeof ctxSuspend;
+          resume: typeof ctxResume;
+        };
+        workletNode: { port: { postMessage: typeof postMessage } };
+        silentAudioEl: { pause: typeof pauseSilent; currentTime: number };
+        silentUnlocked: boolean;
+      };
+
+      internal.ctx = {
+        get state() {
+          return ctxState;
+        },
+        suspend: ctxSuspend,
+        resume: ctxResume,
+      };
+      internal.workletNode = { port: { postMessage } };
+      internal.silentAudioEl = { pause: pauseSilent, currentTime: 0.5 };
+      internal.silentUnlocked = true;
+
+      // Initial running state
+      expect(engine.getState()).toBe('running');
+      expect(engine.needsUserGestureToResume()).toBe(false);
+
+      // Suspend -> clears worklet buffer, pauses silent audio element, releases audioSession to 'auto'
+      await engine.suspend();
+      expect(postMessage).toHaveBeenCalledWith({ type: 'clear' });
+      expect(pauseSilent).toHaveBeenCalledTimes(1);
+      expect(internal.silentAudioEl.currentTime).toBe(0);
+      expect(internal.silentUnlocked).toBe(false);
+      expect(audioSession.type).toBe('auto');
+      expect(ctxSuspend).toHaveBeenCalledTimes(1);
+      expect(engine.getState()).toBe('suspended');
+      expect(engine.needsUserGestureToResume()).toBe(true);
+
+      // Simulate iOS Safari lock-screen / phone-call interruption
+      ctxState = 'interrupted';
+      expect(engine.getState()).toBe('interrupted');
+      expect(engine.getRawContextState()).toBe('interrupted');
+      expect(engine.needsUserGestureToResume()).toBe(true);
+
+      // Programmatic resume from 'interrupted' restores audioSession='playback' and calls ctx.resume()
+      await engine.resume();
+      expect(audioSession.type).toBe('playback');
+      expect(ctxResume).toHaveBeenCalledTimes(1);
+      expect(engine.getState()).toBe('running');
+      expect(engine.needsUserGestureToResume()).toBe(false);
+
+      // If Safari refuses programmatic resume after lock screen (leaves ctx in 'interrupted'),
+      // needsUserGestureToResume() remains true so UI keeps Tap Audio / gesture unlock armed.
+      ctxState = 'interrupted';
+      ctxResume.mockRejectedValueOnce(new Error('NotAllowedError'));
+      await engine.resume();
+      expect(engine.getState()).toBe('interrupted');
+      expect(engine.needsUserGestureToResume()).toBe(true);
+      expect(transitions).toContain('suspended -> running');
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: origNavigator,
+        configurable: true,
+      });
+    }
+  });
 });

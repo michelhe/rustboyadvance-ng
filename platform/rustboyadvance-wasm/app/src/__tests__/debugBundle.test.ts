@@ -113,6 +113,7 @@ describe('Debug Info ZIP bundle & crash auto-capture', () => {
 
     const logs = new DebugLogRing();
     logs.logLifecycle('ROM launched');
+    logs.logLifecycle('run_state: running -> background_suspended (reason=visibilitychange:hidden, rafCancelled=true, audio=suspended)');
 
     const snapshot: CapturedDebugSnapshot = {
       capturedAtIso: '2026-12-19T15:00:00.000Z',
@@ -144,6 +145,14 @@ describe('Debug Info ZIP bundle & crash auto-capture', () => {
       dumps: captureEmulatorDumpsBestEffort(fakeEmulator),
       logs: logs.getEntries(),
       crash: null,
+      lifecycle: {
+        runState: 'running',
+        suspendCount: 1,
+        resumeCount: 1,
+        lastSuspendReason: 'visibilitychange:hidden',
+        lastResumeReason: 'visibilitychange:visible',
+        audioState: 'running',
+      },
     };
 
     const zipBytes = await buildDebugInfoZip(snapshot);
@@ -178,6 +187,25 @@ describe('Debug Info ZIP bundle & crash auto-capture', () => {
     expect(manifest.rom.sha256).toBe('0123456789abcdef'.repeat(4));
     expect(manifest.rom.romBinaryIncluded).toBe(false);
     expect(manifest.gitSha).toBe('abc1234');
+    expect(manifest.lifecycle).toEqual({
+      runState: 'running',
+      suspendCount: 1,
+      resumeCount: 1,
+      lastSuspendReason: 'visibilitychange:hidden',
+      lastResumeReason: 'visibilitychange:visible',
+      audioState: 'running',
+    });
+    const consoleLogs = JSON.parse(new TextDecoder().decode(entries.get('logs/console.json')!)) as Array<{
+      level: string;
+      message: string;
+    }>;
+    expect(
+      consoleLogs.some(
+        (l) =>
+          l.level === 'lifecycle' &&
+          l.message.includes('run_state: running -> background_suspended'),
+      ),
+    ).toBe(true);
 
     // PNG header valid
     const latestPng = entries.get('screenshots/latest.png')!;
