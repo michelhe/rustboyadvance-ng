@@ -111,25 +111,37 @@
         <div class="card-header">
           <div>
             <h2>2. Game Library</h2>
-            <p class="muted">Add <code>.gba</code> or <code>.zip</code> ROMs. Drag &amp; drop supported.</p>
+            <p class="muted">
+              Add <code>.gba</code>, <code>.zip</code>, or <code>.sav</code> files (multi-select &amp; drag-and-drop supported).
+              On iOS/iPadOS, the native Files picker works directly with <strong>iCloud Drive</strong>, <strong>Google Drive</strong> (when the app is installed), and <strong>network/SMB shares</strong> (e.g. TrueNAS).
+            </p>
           </div>
-          <label class="btn btn--primary btn--sm file-btn">
-            + Add ROM
-            <!-- Omit restrictive accept=".gba" so iOS Files app does not gray out .gba files -->
-            <input id="rom-file-input" type="file" multiple class="sr-only" />
-          </label>
+          <div class="row-actions">
+            <label class="btn btn--secondary btn--sm file-btn">
+              Import .sav
+              <!-- Omit accept attribute so iOS Files picker (iCloud, Google Drive, SMB shares) never greys out .sav or .zip -->
+              <input id="library-batch-import-sav-input" type="file" multiple class="sr-only" />
+            </label>
+            <label class="btn btn--primary btn--sm file-btn">
+              + Add ROM
+              <!-- Omit accept attribute so iOS Files picker (iCloud, Google Drive, SMB shares) never greys out .gba, .zip, or .sav -->
+              <input id="rom-file-input" type="file" multiple class="sr-only" />
+            </label>
+          </div>
         </div>
 
         <div id="rom-empty-state" class="empty-state">
           <p>No games in your library yet.</p>
-          <p class="muted">Tap <strong>+ Add ROM</strong> to import a <code>.gba</code> or <code>.zip</code> file from Files or iCloud Drive.</p>
+          <p class="muted">
+            Tap <strong>+ Add ROM</strong> to import <code>.gba</code>, <code>.zip</code>, or <code>.sav</code> files from Files (iCloud Drive, Google Drive, or SMB/TrueNAS shares) or drag &amp; drop them here.
+          </p>
         </div>
 
         <ul id="rom-list" class="rom-list" hidden></ul>
 
         <div class="library-footer">
           <p class="muted small">
-            Saves are stored automatically in IndexedDB. Export <code>.sav</code> backups regularly on iOS to protect against Safari storage cleanup.
+            Saves and thumbnail previews are stored locally in IndexedDB. Export <code>.sav</code> or save bundle <code>.zip</code> backups regularly on iOS to protect against Safari storage cleanup.
           </p>
         </div>
       </section>
@@ -295,8 +307,9 @@
 
             <div class="row-actions">
               <button id="btn-export-sav" class="btn btn--secondary btn--sm" type="button">Export .sav</button>
+              <button id="btn-export-save-bundle" class="btn btn--secondary btn--sm" type="button">Export Bundle (.zip)</button>
               <label class="btn btn--secondary btn--sm file-btn">
-                Import .sav
+                Import .sav / .zip
                 <input id="import-sav-input" type="file" class="sr-only" />
               </label>
               <button id="btn-soft-reset" class="btn btn--secondary btn--sm" type="button">Soft Reset</button>
@@ -485,7 +498,78 @@
       </div>
     </div>
 
-    <!-- Visually hidden file input used for importing .sav from Library rows (avoid display:none for iOS Safari) -->
+    <!-- BATCH SAVE IMPORT MODAL (target matching, overwrite safety & summary) -->
+    <div id="batch-save-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet modal-sheet--wide" role="dialog" aria-modal="true" aria-labelledby="batch-save-modal-title">
+        <header class="modal-header">
+          <div>
+            <h2 id="batch-save-modal-title">Import Saves</h2>
+            <p class="muted small">Match each save to its game &middot; Existing saves are backed up automatically</p>
+          </div>
+          <button id="btn-close-batch-save-modal" class="btn btn--ghost btn--sm" type="button">Close</button>
+        </header>
+
+        <div class="modal-body">
+          <div id="batch-save-error-box" class="inline-alert inline-alert--error" role="alert" hidden></div>
+
+          <!-- Save Matching & Overwrite Confirmation Panel -->
+          <section id="batch-save-review-panel" class="batch-save-review-panel" hidden>
+            <h3>Confirm Save Import Targets</h3>
+            <p class="muted small">
+              Verify which library game each <code>.sav</code> (or save bundle <code>.zip</code>) belongs to. Existing saves require explicit confirmation and are automatically backed up first.
+            </p>
+            <div id="batch-save-review-list" class="batch-save-review-list"></div>
+            <div class="row-actions">
+              <button id="btn-batch-confirm-saves" class="btn btn--primary btn--sm" type="button">
+                Import Selected Saves
+              </button>
+              <button id="btn-batch-skip-saves" class="btn btn--ghost btn--sm" type="button">
+                Skip Saves
+              </button>
+            </div>
+          </section>
+
+          <!-- Import Summary Panel -->
+          <section id="batch-save-summary-panel" class="batch-save-summary-panel" hidden>
+            <h3>Import Summary</h3>
+            <ul id="batch-save-summary-list" class="batch-save-summary-list"></ul>
+            <div class="row-actions">
+              <button id="btn-batch-save-done" class="btn btn--primary btn--sm" type="button">
+                Done
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- SAVE OVERWRITE CONFIRMATION MODAL (used for local .sav / save-bundle imports) -->
+    <div id="save-overwrite-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet modal-sheet--compact" role="dialog" aria-modal="true" aria-labelledby="save-overwrite-title">
+        <header class="modal-header">
+          <h2 id="save-overwrite-title">Overwrite Existing Save?</h2>
+        </header>
+        <div class="modal-body">
+          <p id="save-overwrite-message" class="small"></p>
+          <p class="tip-box small">
+            An automatic backup of your current <code>.sav</code> will be stored locally before overwriting so you can restore it if needed. You can also download a copy right now.
+          </p>
+          <div class="row-actions">
+            <button id="btn-save-overwrite-download" class="btn btn--secondary btn--sm" type="button">
+              Download Existing .sav First
+            </button>
+          </div>
+        </div>
+        <footer class="modal-footer">
+          <button id="btn-save-overwrite-cancel" class="btn btn--ghost btn--sm" type="button">Cancel</button>
+          <button id="btn-save-overwrite-confirm" class="btn btn--danger btn--sm" type="button">
+            Backup &amp; Overwrite Save
+          </button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- Visually hidden file input used for importing .sav / .zip save bundles from Library rows (avoid display:none for iOS Safari) -->
     <input id="library-import-sav-input" type="file" class="sr-only" />
   </div>
 

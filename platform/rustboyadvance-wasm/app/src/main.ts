@@ -19,6 +19,10 @@ import {
   type DebugRomMetadata,
 } from './debugBundle';
 import { type CrashMetadata, DebugLogRing } from './debugLog';
+import {
+  matchSaveToLibraryRoms,
+  type SaveMatchResult,
+} from './libraryImportHelpers';
 import { FramePacer } from './framePacer';
 import {
   computeGbaCanvasRect,
@@ -41,6 +45,8 @@ import {
   sanitizeDpadMask,
 } from './gbaKeys';
 import { KeyboardControls } from './keyboardControls';
+import { type LocalImportMode, processLocalFilesBatch } from './localFileImport';
+import { encodeRgb24ToPng } from './pngEncoder';
 import { RollingReplayBuffer } from './replayBuffer';
 import {
   RewindController,
@@ -49,16 +55,22 @@ import {
 } from './rewindController';
 import {
   buildSaveFileName,
-  computeRomId,
   formatBytes,
-  sanitizeGameCode,
-  sanitizeRomTitle,
   sha256Hex,
   validateBiosBytes,
-  validateRomOrZipBytes,
 } from './romUtils';
-import { importSaveForLibraryRom, importSaveIntoActiveGame } from './saveImport';
-import { SaveRollbackCoordinator } from './saveSync';
+import {
+  buildSaveBundleFileName,
+  buildSaveBundleZip,
+  type ParsedSaveInput,
+} from './saveBundle';
+import {
+  importSaveForLibraryRom,
+  importSaveIntoActiveGame,
+  restorePreOverwriteSaveBackup,
+  type SaveOverwriteContext,
+} from './saveImport';
+import { GBA_SCREEN_HEIGHT, GBA_SCREEN_WIDTH, SaveRollbackCoordinator } from './saveSync';
 import {
   type AppSettings,
   createDefaultSettings,
@@ -116,9 +128,45 @@ function formatRelativeTime(ts: number): string {
   return new Date(ts).toLocaleDateString();
 }
 
+function formatShortTimestamp(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+interface PendingBatchSave {
+  fileName: string;
+  rawBytes: Uint8Array;
+  parsed: ParsedSaveInput;
+  match: SaveMatchResult;
+  selectedRomId: string;
+  overwriteConfirmed: boolean;
+}
+
+interface BatchImportSummaryEntry {
+  kind: 'ok' | 'duplicate' | 'error';
+  message: string;
+  restoreRomId?: string;
+  restoreRomTitle?: string;
+}
+
 async function readFileBytes(file: File): Promise<Uint8Array> {
-  const buf = await file.arrayBuffer();
-  return new Uint8Array(buf);
+  try {
+    const buf = await file.arrayBuffer();
+    return new Uint8Array(buf);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Browser could not read "${file.name}" (${detail}). If selected from Google Drive or iCloud Drive on iOS, download it locally in the Files app first and try again.`,
+    );
+  }
 }
 
 class RustBoyAdvanceApp {
@@ -139,6 +187,16 @@ class RustBoyAdvanceApp {
   private videoRecorder: CanvasVideoRecorder;
   private swUpdater: ServiceWorkerUpdater | null = null;
   private checkingUpdate = false;
+  private libraryThumbUrls: string[] = [];
+
+  // Batch save import modal state (multi-file .sav / save-bundle .zip matching & overwrite confirmation)
+  private pendingBatchSaves: PendingBatchSave[] = [];
+  private batchSummaryEntries: BatchImportSummaryEntry[] = [];
+  private batchAvailableRoms: RomMetadata[] = [];
+
+  // Local save overwrite confirmation modal resolver
+  private pendingOverwriteResolver: ((confirmed: boolean) => void) | null = null;
+  private pendingOverwriteContext: SaveOverwriteContext | null = null;
 
   private wasmReady = false;
   private emulator: Emulator | null = null;
@@ -214,7 +272,11 @@ class RustBoyAdvanceApp {
     });
 
     this.keyboardControls = new KeyboardControls(window, {
-      isActive: () => this.emulator !== null && byId('settings-modal').hidden,
+      isActive: () =>
+        this.emulator !== null &&
+        byId('settings-modal').hidden &&
+        byId('batch-save-modal').hidden &&
+        byId('save-overwrite-modal').hidden,
       onUserGesture: () => {
         void this.audio.unlockFromUserGesture();
       },
@@ -980,7 +1042,15 @@ class RustBoyAdvanceApp {
       : 'Custom / open-source BIOS loaded';
   }
 
+  private revokeLibraryThumbUrls(): void {
+    for (const url of this.libraryThumbUrls) {
+      URL.revokeObjectURL(url);
+    }
+    this.libraryThumbUrls = [];
+  }
+
   private async refreshLibraryUi(): Promise<void> {
+    this.revokeLibraryThumbUrls();
     const roms = await this.storage.listRoms();
     const listEl = byId<HTMLUListElement>('rom-list');
     const emptyEl = byId('rom-empty-state');
@@ -999,6 +1069,35 @@ class RustBoyAdvanceApp {
     for (const rom of roms) {
       const li = document.createElement('li');
       li.className = 'rom-item';
+
+      // Save screenshot thumbnail or tasteful GBA cartridge fallback artwork
+      const thumb = document.createElement('div');
+      if (rom.saveScreenshotPng && rom.saveScreenshotPng.byteLength > 0) {
+        thumb.className = 'rom-thumb';
+        const copy = new Uint8Array(rom.saveScreenshotPng.byteLength);
+        copy.set(rom.saveScreenshotPng);
+        const blobUrl = URL.createObjectURL(new Blob([copy], { type: 'image/png' }));
+        this.libraryThumbUrls.push(blobUrl);
+        const img = document.createElement('img');
+        img.className = 'rom-thumb-img';
+        img.src = blobUrl;
+        img.alt = `Latest save preview for ${rom.title}`;
+        img.width = 96;
+        img.height = 64;
+        thumb.appendChild(img);
+      } else {
+        thumb.className = 'rom-thumb rom-thumb--placeholder';
+        thumb.setAttribute('aria-hidden', 'true');
+        const label = document.createElement('span');
+        label.className = 'rom-thumb-cart-label mono';
+        label.textContent = rom.gameCode || 'GBA';
+        const subLabel = document.createElement('span');
+        subLabel.className = 'rom-thumb-cart-sub';
+        subLabel.textContent = rom.hasSave ? 'Saved' : 'No Save';
+        thumb.appendChild(label);
+        thumb.appendChild(subLabel);
+      }
+      li.appendChild(thumb);
 
       const info = document.createElement('div');
       info.className = 'rom-info';
@@ -1032,6 +1131,13 @@ class RustBoyAdvanceApp {
       info.appendChild(titleRow);
       info.appendChild(sub);
 
+      if (rom.hasSave && rom.saveUpdatedAt) {
+        const saveMeta = document.createElement('div');
+        saveMeta.className = 'rom-save-meta';
+        saveMeta.textContent = `Save updated ${formatRelativeTime(rom.saveUpdatedAt)} (${formatShortTimestamp(rom.saveUpdatedAt)})`;
+        info.appendChild(saveMeta);
+      }
+
       const actions = document.createElement('div');
       actions.className = 'rom-actions';
 
@@ -1053,17 +1159,42 @@ class RustBoyAdvanceApp {
           void this.exportRomSaveFromLibrary(rom);
         });
         actions.appendChild(exportBtn);
+
+        const exportBundleBtn = document.createElement('button');
+        exportBundleBtn.type = 'button';
+        exportBundleBtn.className = 'btn btn--secondary btn--sm';
+        exportBundleBtn.textContent = 'Bundle (.zip)';
+        exportBundleBtn.title = 'Export .sav + save-meta.json + screenshot.png bundle';
+        exportBundleBtn.addEventListener('click', () => {
+          void this.exportRomSaveBundleFromLibrary(rom);
+        });
+        actions.appendChild(exportBundleBtn);
       }
 
       const importSavBtn = document.createElement('button');
       importSavBtn.type = 'button';
       importSavBtn.className = 'btn btn--secondary btn--sm';
       importSavBtn.textContent = 'Import .sav';
+      importSavBtn.title = 'Import raw .sav or save bundle .zip';
       importSavBtn.addEventListener('click', () => {
         this.pendingImportSaveRomId = rom.id;
         byId<HTMLInputElement>('library-import-sav-input').click();
       });
       actions.appendChild(importSavBtn);
+
+      if (rom.hasPreOverwriteBackup) {
+        const restoreBtn = document.createElement('button');
+        restoreBtn.type = 'button';
+        restoreBtn.className = 'btn btn--ghost btn--sm';
+        restoreBtn.textContent = 'Restore Prev .sav';
+        restoreBtn.title = rom.preOverwriteBackupAt
+          ? `Restore backup saved ${formatShortTimestamp(rom.preOverwriteBackupAt)}`
+          : 'Restore previous .sav backup';
+        restoreBtn.addEventListener('click', () => {
+          void this.restoreBackupForRom(rom.id, rom.title);
+        });
+        actions.appendChild(restoreBtn);
+      }
 
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
@@ -1099,7 +1230,10 @@ class RustBoyAdvanceApp {
     }
   }
 
-  private async handleRomFilesSelected(files: FileList | File[]): Promise<void> {
+  private async handleRomFilesSelected(
+    files: FileList | File[],
+    mode: LocalImportMode = 'rom-or-save',
+  ): Promise<void> {
     if (!this.wasmReady) {
       this.showToast('WebAssembly module is still loading. Try again in a moment.', 'error');
       return;
@@ -1107,46 +1241,112 @@ class RustBoyAdvanceApp {
     const list = Array.from(files);
     if (list.length === 0) return;
 
-    let added = 0;
+    const payloads: Array<{ name: string; bytes: Uint8Array; mimeType?: string }> = [];
+    const readErrors: Array<{ fileName: string; error: string }> = [];
     for (const file of list) {
       try {
         const rawBytes = await readFileBytes(file);
-        const validation = validateRomOrZipBytes(rawBytes, file.name);
-        if (!validation.valid) {
-          this.showToast(validation.error ?? `Invalid file: ${file.name}`, 'error');
-          continue;
-        }
-
-        // Extract .gba from .zip inside WASM once on import so playback starts instantaneously.
-        const romBytes = extract_rom(rawBytes);
-        const info = parse_rom_header(romBytes);
-        const title = sanitizeRomTitle(info.get_game_title(), file.name);
-        const gameCode = sanitizeGameCode(info.get_game_code());
-        info.free();
-
-        const id = computeRomId(gameCode, romBytes);
-        const now = Date.now();
-        await this.storage.saveRom({
-          id,
-          title,
-          gameCode,
-          fileName: file.name,
-          bytes: romBytes,
-          size: romBytes.byteLength,
-          addedAt: now,
-          lastPlayedAt: 0,
-        });
-        added += 1;
+        payloads.push({ name: file.name, bytes: rawBytes, mimeType: file.type });
       } catch (err) {
-        this.showToast(`Could not import "${file.name}": ${String(err)}`, 'error');
+        readErrors.push({
+          fileName: file.name,
+          error: err instanceof Error ? err.message : `Could not read "${file.name}": ${String(err)}`,
+        });
       }
     }
 
-    if (added > 0) {
+    const batch = await processLocalFilesBatch({
+      storage: this.storage,
+      files: payloads,
+      mode,
+      extractRom: (bytes) => extract_rom(bytes),
+      parseRomHeader: (romBytes) => {
+        const info = parse_rom_header(romBytes);
+        try {
+          return {
+            gameTitle: info.get_game_title(),
+            gameCode: info.get_game_code(),
+          };
+        } finally {
+          info.free();
+        }
+      },
+    });
+
+    const allErrors = [...readErrors, ...batch.errors];
+    const addedRoms = batch.romOutcomes.filter((o) => o.status === 'imported');
+    const duplicateRoms = batch.romOutcomes.filter((o) => o.status === 'duplicate');
+
+    if (addedRoms.length > 0) {
       await this.refreshLibraryUi();
+    }
+
+    // If any .sav or save-bundle .zip files were selected (e.g. multi-file import from
+    // iOS Files / iCloud Drive / Google Drive / SMB shares or drag-and-drop), open the
+    // save target verification & overwrite confirmation modal.
+    if (batch.stagedSaves.length > 0) {
+      const summary: BatchImportSummaryEntry[] = [];
+      for (const r of addedRoms) {
+        summary.push({
+          kind: 'ok',
+          message: `Imported ROM "${r.title}" (${r.gameCode}) from ${r.fileName}`,
+        });
+      }
+      for (const d of duplicateRoms) {
+        summary.push({
+          kind: 'duplicate',
+          message: `Skipped duplicate ROM "${d.fileName}" — already in library as "${d.existingTitle}"`,
+        });
+      }
+      for (const e of allErrors) {
+        summary.push({ kind: 'error', message: e.error });
+      }
+
+      this.batchSummaryEntries = summary;
+      this.batchAvailableRoms = await this.storage.listRoms();
+      this.pendingBatchSaves = batch.stagedSaves.map((entry) => {
+        const match = matchSaveToLibraryRoms(
+          {
+            fileName: entry.parsed.saveFileName || entry.fileName,
+            bundleMeta: entry.parsed.meta,
+          },
+          this.batchAvailableRoms,
+        );
+        return {
+          fileName: entry.fileName,
+          rawBytes: entry.rawBytes,
+          parsed: entry.parsed,
+          match,
+          selectedRomId: match.bestRomId ?? '',
+          overwriteConfirmed: false,
+        };
+      });
+
+      this.setBatchSaveError(null);
+      this.renderBatchSaveReviewPanel();
+      this.setBatchSaveModalPanel('review');
+      byId('batch-save-modal').hidden = false;
+      return;
+    }
+
+    for (const err of allErrors) {
+      this.showToast(err.error, 'error');
+    }
+
+    if (addedRoms.length > 0) {
+      const dupSuffix =
+        duplicateRoms.length > 0 ? ` (${duplicateRoms.length} duplicate skipped)` : '';
       this.showToast(
-        added === 1 ? 'ROM added to your library.' : `${added} ROMs added to your library.`,
+        (addedRoms.length === 1
+          ? 'ROM added to your library.'
+          : `${addedRoms.length} ROMs added to your library.`) + dupSuffix,
         'success',
+      );
+    } else if (duplicateRoms.length > 0 && allErrors.length === 0) {
+      this.showToast(
+        duplicateRoms.length === 1
+          ? 'Skipped duplicate ROM (already in your library).'
+          : `Skipped ${duplicateRoms.length} duplicate ROMs (already in your library).`,
       );
     }
   }
@@ -1471,6 +1671,49 @@ class RustBoyAdvanceApp {
       : 'Cartridge backup active. Saves automatically to IndexedDB when you save in-game.';
   }
 
+  private async captureActiveSaveThumbnailBestEffort(romId: string, updatedAt = Date.now()): Promise<void> {
+    if (!this.emulator) return;
+    try {
+      const rgb = this.emulator.get_framebuffer_rgb24();
+      if (rgb.byteLength === GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT * 3) {
+        const png = await encodeRgb24ToPng(rgb, GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT);
+        await this.storage.putSaveMetadata(
+          romId,
+          png,
+          GBA_SCREEN_WIDTH,
+          GBA_SCREEN_HEIGHT,
+          updatedAt,
+        );
+      }
+    } catch {
+      // Best-effort thumbnail update; never interfere with .sav operations
+    }
+  }
+
+  private confirmLocalSaveOverwrite(ctx: SaveOverwriteContext): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      if (this.pendingOverwriteResolver) {
+        this.pendingOverwriteResolver(false);
+      }
+      this.pendingOverwriteResolver = resolve;
+      this.pendingOverwriteContext = ctx;
+
+      const msgEl = byId('save-overwrite-message');
+      msgEl.textContent =
+        `"${ctx.romTitle}" already has a save (${formatBytes(ctx.existingSaveBytes.byteLength)}, updated ${formatShortTimestamp(ctx.existingSaveUpdatedAt)}). ` +
+        `Replace it with "${ctx.incomingFileName}" (${formatBytes(ctx.incomingSizeBytes)})?`;
+      byId('save-overwrite-modal').hidden = false;
+    });
+  }
+
+  private finishLocalSaveOverwriteModal(confirmed: boolean): void {
+    byId('save-overwrite-modal').hidden = true;
+    const resolver = this.pendingOverwriteResolver;
+    this.pendingOverwriteResolver = null;
+    this.pendingOverwriteContext = null;
+    resolver?.(confirmed);
+  }
+
   private async exportCurrentSave(): Promise<void> {
     if (!this.emulator || !this.activeRomId) return;
     if (!this.emulator.has_backup()) {
@@ -1479,12 +1722,43 @@ class RustBoyAdvanceApp {
     }
     const bytes = this.emulator.export_backup();
     if (!bytes) return;
-    await this.storage.putSave(this.activeRomId, bytes);
+    const record = await this.storage.putSave(this.activeRomId, bytes);
     this.saveSync.recordPersistedBytes(bytes);
     this.emulator.clear_backup_dirty();
+    void this.captureActiveSaveThumbnailBestEffort(this.activeRomId, record.updatedAt);
     const fileName = buildSaveFileName(this.activeRomTitle, this.activeRomCode);
     triggerBinaryDownload(bytes, fileName);
     this.showToast(`Exported ${fileName}`, 'success');
+  }
+
+  private async exportCurrentSaveBundle(): Promise<void> {
+    if (!this.emulator || !this.activeRomId) return;
+    if (!this.emulator.has_backup()) {
+      this.showToast('This cartridge has no backup save memory.', 'error');
+      return;
+    }
+    const bytes = this.emulator.export_backup();
+    if (!bytes) return;
+    const record = await this.storage.putSave(this.activeRomId, bytes);
+    this.saveSync.recordPersistedBytes(bytes);
+    this.emulator.clear_backup_dirty();
+    await this.captureActiveSaveThumbnailBestEffort(this.activeRomId, record.updatedAt);
+    const meta = await this.storage.getSaveMetadata(this.activeRomId);
+    const zipBytes = await buildSaveBundleZip({
+      romId: this.activeRomId,
+      romTitle: this.activeRomTitle,
+      gameCode: this.activeRomCode,
+      romSha256: this.activeRomSha256,
+      saveBytes: bytes,
+      saveUpdatedAt: record.updatedAt,
+      screenshotPng: meta?.screenshotPng ?? null,
+      screenshotWidth: meta?.width ?? null,
+      screenshotHeight: meta?.height ?? null,
+      screenshotUpdatedAt: meta?.updatedAt ?? null,
+    });
+    const fileName = buildSaveBundleFileName(this.activeRomTitle, this.activeRomCode);
+    triggerBinaryDownload(zipBytes, fileName, 'application/zip');
+    this.showToast(`Exported save bundle ${fileName}`, 'success');
   }
 
   private async exportRomSaveFromLibrary(rom: RomMetadata): Promise<void> {
@@ -1496,6 +1770,43 @@ class RustBoyAdvanceApp {
     const fileName = buildSaveFileName(rom.title, rom.gameCode);
     triggerBinaryDownload(new Uint8Array(save.bytes), fileName);
     this.showToast(`Exported ${fileName}`, 'success');
+  }
+
+  private async exportRomSaveBundleFromLibrary(rom: RomMetadata): Promise<void> {
+    const save = await this.storage.getSave(rom.id);
+    if (!save) {
+      this.showToast('No saved data found for this game.', 'error');
+      return;
+    }
+    const meta = await this.storage.getSaveMetadata(rom.id);
+    const zipBytes = await buildSaveBundleZip({
+      romId: rom.id,
+      romTitle: rom.title,
+      gameCode: rom.gameCode,
+      romSha256: rom.sha256,
+      saveBytes: new Uint8Array(save.bytes),
+      saveUpdatedAt: save.updatedAt,
+      screenshotPng: meta?.screenshotPng ?? null,
+      screenshotWidth: meta?.width ?? null,
+      screenshotHeight: meta?.height ?? null,
+      screenshotUpdatedAt: meta?.updatedAt ?? null,
+    });
+    const fileName = buildSaveBundleFileName(rom.title, rom.gameCode);
+    triggerBinaryDownload(zipBytes, fileName, 'application/zip');
+    this.showToast(`Exported save bundle ${fileName}`, 'success');
+  }
+
+  private async restoreBackupForRom(romId: string, romTitle: string): Promise<void> {
+    if (!window.confirm(`Restore the previous pre-overwrite .sav backup for "${romTitle}"?`)) {
+      return;
+    }
+    const res = await restorePreOverwriteSaveBackup(this.storage, romId);
+    if (!res.ok) {
+      this.showToast(res.error, 'error');
+      return;
+    }
+    await this.refreshLibraryUi();
+    this.showToast(`Restored previous .sav backup for ${romTitle}.`, 'success');
   }
 
   private async importSaveIntoCurrentGame(file: File | undefined): Promise<void> {
@@ -1524,12 +1835,17 @@ class RustBoyAdvanceApp {
       skipBios: this.settings.skipBios,
       createEmulator: (biosBytes, romBytes) =>
         new Emulator(biosBytes, romBytes, this.audio.getSampleRate()),
+      confirmOverwrite: (ctx) => this.confirmLocalSaveOverwrite(ctx),
     });
 
     if (!result.ok) {
-      this.saveErrorMessage = result.error;
-      this.updateSaveStatusText();
-      this.showToast(result.error, 'error');
+      if (!result.cancelled) {
+        this.saveErrorMessage = result.error;
+        this.updateSaveStatusText();
+        this.showToast(result.error, 'error');
+      } else {
+        this.showToast(result.error);
+      }
       return;
     }
 
@@ -1555,7 +1871,12 @@ class RustBoyAdvanceApp {
     this.pausedBeforeModal = false;
     this.closeSettingsModal();
     this.debugLog.logLifecycle('Imported .sav and cold-restarted emulator');
-    this.showToast('Imported .sav and restarted game.', 'success');
+    this.showToast(
+      result.backupCreated
+        ? 'Imported save (previous .sav backed up) and restarted game.'
+        : 'Imported save and restarted game.',
+      'success',
+    );
   }
 
   private async importSaveIntoLibraryRom(romId: string | null, file: File | undefined): Promise<void> {
@@ -1580,15 +1901,20 @@ class RustBoyAdvanceApp {
       saveBytes: bytes,
       validateAndNormalizeBackup: (romBytes, saveBytes) =>
         validate_and_normalize_backup(romBytes, saveBytes),
+      confirmOverwrite: (ctx) => this.confirmLocalSaveOverwrite(ctx),
     });
 
     if (!result.ok) {
-      this.showToast(result.error, 'error');
+      this.showToast(result.error, result.cancelled ? 'info' : 'error');
       return;
     }
 
     await this.refreshLibraryUi();
-    this.showToast(`Imported .sav for ${result.romTitle}.`, 'success');
+    const extras: string[] = [];
+    if (result.restoredScreenshot) extras.push('screenshot restored');
+    if (result.backupCreated) extras.push('previous save backed up');
+    const suffix = extras.length > 0 ? ` (${extras.join(', ')})` : '';
+    this.showToast(`Imported save for ${result.romTitle}${suffix}.`, 'success');
   }
 
   private async deleteRom(romId: string): Promise<void> {
@@ -1632,8 +1958,9 @@ class RustBoyAdvanceApp {
       const backupBytes = rec.backupBytes ? new Uint8Array(rec.backupBytes) : null;
       this.emulator.restore_state(stateBytes, backupBytes);
       if (backupBytes) {
-        await this.storage.putSave(this.activeRomId, backupBytes);
+        const savedRec = await this.storage.putSave(this.activeRomId, backupBytes);
         this.saveSync.recordPersistedBytes(backupBytes);
+        void this.captureActiveSaveThumbnailBestEffort(this.activeRomId, savedRec.updatedAt);
       }
       this.abortRewind();
       this.replayBuffer.reset();
@@ -1704,6 +2031,262 @@ class RustBoyAdvanceApp {
     const dzPct = Math.round(this.settings.gamepad.deadzone * 100);
     byId<HTMLInputElement>('setting-deadzone').value = String(dzPct);
     byId('setting-deadzone-label').textContent = this.settings.gamepad.deadzone.toFixed(2);
+  }
+
+  // ==================== BATCH SAVE IMPORT MODAL ====================
+
+  private closeBatchSaveModal(): void {
+    this.pendingBatchSaves = [];
+    this.batchSummaryEntries = [];
+    this.setBatchSaveError(null);
+    byId("batch-save-modal").hidden = true;
+  }
+
+  private setBatchSaveError(message: string | null): void {
+    const box = byId("batch-save-error-box");
+    if (!message) {
+      box.hidden = true;
+      box.textContent = "";
+      return;
+    }
+    box.textContent = message;
+    box.hidden = false;
+  }
+
+  private setBatchSaveModalPanel(panel: "review" | "summary"): void {
+    byId("batch-save-review-panel").hidden = panel !== "review";
+    byId("batch-save-summary-panel").hidden = panel !== "summary";
+  }
+
+  private renderBatchSaveReviewPanel(): void {
+    const container = byId("batch-save-review-list");
+    container.innerHTML = "";
+
+    const romById = new Map(this.batchAvailableRoms.map((r) => [r.id, r]));
+
+    this.pendingBatchSaves.forEach((pending) => {
+      const card = document.createElement("div");
+      card.className = "save-review-card";
+
+      const header = document.createElement("div");
+      header.className = "save-review-card-header";
+
+      const title = document.createElement("strong");
+      title.className = "small";
+      title.textContent = `${pending.fileName} (${formatBytes(pending.parsed.saveBytes.byteLength)})`;
+
+      const badge = document.createElement("span");
+      if (pending.match.status === "matched") {
+        badge.className = "badge badge--ok";
+        badge.textContent = "Matched";
+      } else if (pending.match.status === "ambiguous") {
+        badge.className = "badge badge--warn";
+        badge.textContent = "Ambiguous — pick game";
+      } else {
+        badge.className = "badge badge--warn";
+        badge.textContent = "Unmatched — pick game";
+      }
+
+      header.appendChild(title);
+      header.appendChild(badge);
+      card.appendChild(header);
+
+      const reason = document.createElement("div");
+      reason.className = "muted small";
+      const shotNote = pending.parsed.screenshotPng ? " · includes save screenshot" : "";
+      reason.textContent = `${pending.match.reason}${shotNote}`;
+      card.appendChild(reason);
+
+      const select = document.createElement("select");
+      select.className = "save-target-select";
+      select.setAttribute("aria-label", `Target game for ${pending.fileName}`);
+
+      const skipOpt = document.createElement("option");
+      skipOpt.value = "";
+      skipOpt.textContent =
+        this.batchAvailableRoms.length === 0
+          ? "-- No ROMs in library (skip) --"
+          : "-- Select target game (or skip) --";
+      select.appendChild(skipOpt);
+
+      // Put top match candidates first, then remaining ROMs
+      const prioritizedIds = new Set(pending.match.candidates.map((c) => c.rom.id));
+      const orderedRoms = [
+        ...pending.match.candidates.map((c) => c.rom),
+        ...this.batchAvailableRoms.filter((r) => !prioritizedIds.has(r.id)),
+      ];
+
+      for (const rom of orderedRoms) {
+        const opt = document.createElement("option");
+        opt.value = rom.id;
+        opt.textContent = `${rom.title} [${rom.gameCode}]${rom.hasSave ? " (has existing save)" : ""}`;
+        select.appendChild(opt);
+      }
+      select.value = pending.selectedRomId;
+
+      const overwriteContainer = document.createElement("div");
+      const renderOverwriteWarning = () => {
+        overwriteContainer.innerHTML = "";
+        const chosenRom = romById.get(pending.selectedRomId);
+        if (!chosenRom || !chosenRom.hasSave) return;
+
+        const box = document.createElement("div");
+        box.className = "save-overwrite-box";
+
+        const warnText = document.createElement("div");
+        const tsText = chosenRom.saveUpdatedAt
+          ? formatShortTimestamp(chosenRom.saveUpdatedAt)
+          : "unknown time";
+        warnText.textContent = `Warning: "${chosenRom.title}" already has a save (updated ${tsText}). An automatic backup will be stored locally before overwriting.`;
+        box.appendChild(warnText);
+
+        const actionsRow = document.createElement("div");
+        actionsRow.className = "row-actions";
+        const downloadExistingBtn = document.createElement("button");
+        downloadExistingBtn.type = "button";
+        downloadExistingBtn.className = "btn btn--secondary btn--sm";
+        downloadExistingBtn.textContent = "Download Existing .sav";
+        downloadExistingBtn.addEventListener("click", () => {
+          void this.exportRomSaveFromLibrary(chosenRom);
+        });
+        actionsRow.appendChild(downloadExistingBtn);
+        box.appendChild(actionsRow);
+
+        const confirmLabel = document.createElement("label");
+        confirmLabel.className = "save-overwrite-confirm-label";
+        const confirmCheck = document.createElement("input");
+        confirmCheck.type = "checkbox";
+        confirmCheck.checked = pending.overwriteConfirmed;
+        confirmCheck.addEventListener("change", () => {
+          pending.overwriteConfirmed = confirmCheck.checked;
+        });
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = `Confirm overwriting existing save for "${chosenRom.title}"`;
+        confirmLabel.appendChild(confirmCheck);
+        confirmLabel.appendChild(labelSpan);
+        box.appendChild(confirmLabel);
+
+        overwriteContainer.appendChild(box);
+      };
+
+      select.addEventListener("change", () => {
+        pending.selectedRomId = select.value;
+        pending.overwriteConfirmed = false;
+        renderOverwriteWarning();
+      });
+
+      card.appendChild(select);
+      renderOverwriteWarning();
+      card.appendChild(overwriteContainer);
+      container.appendChild(card);
+    });
+  }
+
+  private async confirmBatchSaveImports(): Promise<void> {
+    const romById = new Map(this.batchAvailableRoms.map((r) => [r.id, r]));
+
+    // Require explicit confirmation checkbox for any selected target that already has a save
+    for (const pending of this.pendingBatchSaves) {
+      if (!pending.selectedRomId) continue;
+      const rom = romById.get(pending.selectedRomId);
+      if (rom?.hasSave && !pending.overwriteConfirmed) {
+        this.setBatchSaveError(
+          `Please tick "Confirm overwriting existing save for ${rom.title}" (or unselect it) before importing.`,
+        );
+        return;
+      }
+    }
+
+    this.setBatchSaveError(null);
+
+    for (const pending of this.pendingBatchSaves) {
+      if (!pending.selectedRomId) {
+        this.batchSummaryEntries.push({
+          kind: "duplicate",
+          message: `Skipped save "${pending.fileName}" (no target game selected).`,
+        });
+        continue;
+      }
+
+      const targetRomId = pending.selectedRomId;
+      const res = await importSaveForLibraryRom({
+        storage: this.storage,
+        romId: targetRomId,
+        fileName: pending.fileName,
+        saveBytes: pending.rawBytes,
+        validateAndNormalizeBackup: (romBytes, saveBytes) =>
+          validate_and_normalize_backup(romBytes, saveBytes),
+        confirmOverwrite: () => pending.overwriteConfirmed,
+      });
+
+      if (res.ok) {
+        const notes: string[] = [];
+        if (res.restoredScreenshot) notes.push("screenshot restored");
+        if (res.backupCreated) notes.push("previous save backed up");
+        const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
+        this.batchSummaryEntries.push({
+          kind: "ok",
+          message: `Imported save "${pending.fileName}" into "${res.romTitle}"${suffix}`,
+          restoreRomId: res.backupCreated ? targetRomId : undefined,
+          restoreRomTitle: res.backupCreated ? res.romTitle : undefined,
+        });
+      } else {
+        this.batchSummaryEntries.push({
+          kind: "error",
+          message: res.error,
+        });
+      }
+    }
+
+    this.pendingBatchSaves = [];
+    await this.refreshLibraryUi();
+    this.renderBatchSaveSummaryPanel();
+    this.setBatchSaveModalPanel("summary");
+  }
+
+  private renderBatchSaveSummaryPanel(): void {
+    const listEl = byId<HTMLUListElement>("batch-save-summary-list");
+    listEl.innerHTML = "";
+
+    if (this.batchSummaryEntries.length === 0) {
+      const li = document.createElement("li");
+      li.className = "import-summary-item";
+      li.textContent = "No files were imported.";
+      listEl.appendChild(li);
+      return;
+    }
+
+    for (const entry of this.batchSummaryEntries) {
+      const li = document.createElement("li");
+      li.className = `import-summary-item import-summary-item--${entry.kind}`;
+
+      const msg = document.createElement("span");
+      msg.textContent = entry.message;
+      li.appendChild(msg);
+
+      if (entry.restoreRomId && entry.restoreRomTitle) {
+        const romId = entry.restoreRomId;
+        const romTitle = entry.restoreRomTitle;
+        const undoBtn = document.createElement("button");
+        undoBtn.type = "button";
+        undoBtn.className = "btn btn--ghost btn--sm";
+        undoBtn.textContent = "Undo / Restore Prev .sav";
+        undoBtn.addEventListener("click", async () => {
+          const restored = await restorePreOverwriteSaveBackup(this.storage, romId);
+          if (!restored.ok) {
+            this.showToast(restored.error, "error");
+            return;
+          }
+          undoBtn.disabled = true;
+          undoBtn.textContent = "Restored";
+          await this.refreshLibraryUi();
+          this.showToast(`Restored previous .sav for ${romTitle}.`, "success");
+        });
+        li.appendChild(undoBtn);
+      }
+
+      listEl.appendChild(li);
+    }
   }
 
   private updateSettingsGamepadStatus(): void {
@@ -1869,22 +2452,79 @@ class RustBoyAdvanceApp {
       void this.checkForAppUpdate();
     });
 
-    // BIOS inputs
+    // BIOS inputs — reset input.value ONLY after async read finishes so iOS FileProvider handles stay alive
     for (const id of ['bios-file-input', 'bios-replace-input']) {
       const input = byId<HTMLInputElement>(id);
       input.addEventListener('change', () => {
-        void this.handleBiosSelected(input.files?.[0]);
-        input.value = '';
+        const selected = input.files?.[0];
+        void this.handleBiosSelected(selected).finally(() => {
+          input.value = '';
+        });
       });
     }
 
-    // ROM input
+    // Batch save import modal controls
+    byId('btn-close-batch-save-modal').addEventListener('click', () => this.closeBatchSaveModal());
+    byId('btn-batch-save-done').addEventListener('click', () => this.closeBatchSaveModal());
+    byId('batch-save-modal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        this.closeBatchSaveModal();
+      }
+    });
+    byId('btn-batch-confirm-saves').addEventListener('click', () => {
+      void this.confirmBatchSaveImports();
+    });
+    byId('btn-batch-skip-saves').addEventListener('click', () => {
+      for (const pending of this.pendingBatchSaves) {
+        this.batchSummaryEntries.push({
+          kind: 'duplicate',
+          message: `Skipped save "${pending.fileName}".`,
+        });
+      }
+      this.pendingBatchSaves = [];
+      this.renderBatchSaveSummaryPanel();
+      this.setBatchSaveModalPanel('summary');
+    });
+
+    // Local save overwrite confirmation modal
+    byId('btn-save-overwrite-download').addEventListener('click', () => {
+      const ctx = this.pendingOverwriteContext;
+      if (!ctx) return;
+      const safeName = buildSaveFileName(ctx.romTitle, 'backup');
+      triggerBinaryDownload(ctx.existingSaveBytes, safeName);
+      this.showToast(`Downloaded backup ${safeName}`, 'success');
+    });
+    byId('btn-save-overwrite-cancel').addEventListener('click', () => {
+      this.finishLocalSaveOverwriteModal(false);
+    });
+    byId('btn-save-overwrite-confirm').addEventListener('click', () => {
+      this.finishLocalSaveOverwriteModal(true);
+    });
+    byId('save-overwrite-modal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        this.finishLocalSaveOverwriteModal(false);
+      }
+    });
+
+    // ROM input (multi-select; works with iOS Files picker across iCloud Drive, Google Drive & SMB shares)
+    // Reset input.value in finally AFTER async read completes so iOS Safari keeps FileProvider handles valid.
     const romInput = byId<HTMLInputElement>('rom-file-input');
     romInput.addEventListener('change', () => {
-      if (romInput.files) {
-        void this.handleRomFilesSelected(romInput.files);
-      }
-      romInput.value = '';
+      const selected = romInput.files ? Array.from(romInput.files) : [];
+      if (selected.length === 0) return;
+      void this.handleRomFilesSelected(selected, 'rom-or-save').finally(() => {
+        romInput.value = '';
+      });
+    });
+
+    // Batch Save Import input (multi-select .sav / save-bundle .zip via native Files picker)
+    const batchSavInput = byId<HTMLInputElement>('library-batch-import-sav-input');
+    batchSavInput.addEventListener('change', () => {
+      const selected = batchSavInput.files ? Array.from(batchSavInput.files) : [];
+      if (selected.length === 0) return;
+      void this.handleRomFilesSelected(selected, 'save-only').finally(() => {
+        batchSavInput.value = '';
+      });
     });
 
     // Drag-and-drop ROMs on library card
@@ -1914,10 +2554,13 @@ class RustBoyAdvanceApp {
       const targetId = this.pendingImportSaveRomId;
       this.pendingImportSaveRomId = null;
       const selectedFile = libSavInput.files?.[0];
-      libSavInput.value = '';
-      if (selectedFile) {
-        void this.importSaveIntoLibraryRom(targetId, selectedFile);
+      if (!selectedFile) {
+        libSavInput.value = '';
+        return;
       }
+      void this.importSaveIntoLibraryRom(targetId, selectedFile).finally(() => {
+        libSavInput.value = '';
+      });
     });
 
     // Player HUD buttons
@@ -2077,9 +2720,20 @@ class RustBoyAdvanceApp {
       void this.persistSettings();
     });
 
-    // Escape exits fullscreen (and native fullscreenchange syncs state)
+    // Escape closes active modals or exits fullscreen (and native fullscreenchange syncs state)
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && byId('settings-modal').hidden) {
+      if (e.key !== 'Escape') return;
+      if (!byId('save-overwrite-modal').hidden) {
+        e.preventDefault();
+        this.finishLocalSaveOverwriteModal(false);
+        return;
+      }
+      if (!byId('batch-save-modal').hidden) {
+        e.preventDefault();
+        this.closeBatchSaveModal();
+        return;
+      }
+      if (byId('settings-modal').hidden) {
         if (this.fullscreen.handleEscapeKey()) {
           e.preventDefault();
         }
@@ -2129,13 +2783,20 @@ class RustBoyAdvanceApp {
       void this.exportCurrentSave();
     });
 
+    byId('btn-export-save-bundle').addEventListener('click', () => {
+      void this.exportCurrentSaveBundle();
+    });
+
     const importSavInput = byId<HTMLInputElement>('import-sav-input');
     importSavInput.addEventListener('change', () => {
       const selectedFile = importSavInput.files?.[0];
-      importSavInput.value = '';
-      if (selectedFile) {
-        void this.importSaveIntoCurrentGame(selectedFile);
+      if (!selectedFile) {
+        importSavInput.value = '';
+        return;
       }
+      void this.importSaveIntoCurrentGame(selectedFile).finally(() => {
+        importSavInput.value = '';
+      });
     });
 
     byId('btn-soft-reset').addEventListener('click', () => {

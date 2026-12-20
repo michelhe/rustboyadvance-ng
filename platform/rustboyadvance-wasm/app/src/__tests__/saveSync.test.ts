@@ -1,5 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import { SaveRollbackCoordinator, type SaveSyncEmulatorLike } from '../saveSync';
+import { describe, expect, it, vi } from 'vitest';
+import { readPngDimensions } from '../saveBundle';
+import {
+  GBA_SCREEN_HEIGHT,
+  GBA_SCREEN_WIDTH,
+  SaveRollbackCoordinator,
+  type SaveSyncEmulatorLike,
+} from '../saveSync';
 import { MemoryStorage } from '../storage';
 
 function makeFakeSaveEmulator(initial: Uint8Array | null): SaveSyncEmulatorLike & {
@@ -141,5 +147,48 @@ describe('SaveRollbackCoordinator (.sav rollback & IndexedDB serialization)', ()
 
     expect(coord.flushDirtySync(emu, true).queued).toBe(false);
     expect(coord.syncAfterRewindCommit(emu).result.action).toBe('none');
+  });
+
+  it('captures a 240x160 PNG sidecar thumbnail ONLY when .sav actually persists and cleans it on first-save rewind delete', async () => {
+    const storage = new MemoryStorage();
+    const romId = 'THUMB:0001';
+    const blankRam = new Uint8Array([0xff, 0xff, 0xff, 0xff]);
+    const rgbFrame = new Uint8Array(GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT * 3);
+    rgbFrame.fill(0x5a);
+
+    const captureSpy = vi.fn(() => rgbFrame);
+    const emu = {
+      ...makeFakeSaveEmulator(blankRam),
+      get_framebuffer_rgb24: captureSpy,
+    };
+
+    const coord = new SaveRollbackCoordinator(storage);
+    coord.beginSession(romId, null, blankRam);
+
+    // Not dirty -> must NOT capture framebuffer or encode PNG
+    expect(coord.flushDirtySync(emu).queued).toBe(false);
+    expect(captureSpy).not.toHaveBeenCalled();
+    expect(await storage.getSaveMetadata(romId)).toBeNull();
+
+    // Dirty save persists -> captures framebuffer once and stores 240x160 PNG sidecar
+    emu.ram = new Uint8Array([0x12, 0x34, 0x56, 0x78]);
+    emu.dirty = true;
+    await coord.flushDirtySync(emu).done;
+    expect(captureSpy).toHaveBeenCalledTimes(1);
+
+    const meta = await storage.getSaveMetadata(romId);
+    expect(meta).not.toBeNull();
+    expect(meta?.width).toBe(240);
+    expect(meta?.height).toBe(160);
+    expect(readPngDimensions(meta!.screenshotPng)).toEqual({ width: 240, height: 160 });
+
+    // Rewinding past the first-ever save deletes both .sav and its sidecar thumbnail
+    emu.ram = blankRam.slice();
+    emu.dirty = false;
+    const { result, done } = coord.syncAfterRewindCommit(emu);
+    expect(result.action).toBe('deleted');
+    await done;
+    expect(await storage.getSave(romId)).toBeNull();
+    expect(await storage.getSaveMetadata(romId)).toBeNull();
   });
 });
