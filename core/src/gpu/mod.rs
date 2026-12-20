@@ -101,6 +101,10 @@ impl Default for ObjBufferEntry {
     }
 }
 
+fn alloc_frame_buffer() -> Box<[u32]> {
+    vec![0; DISPLAY_WIDTH * DISPLAY_HEIGHT].into_boxed_slice()
+}
+
 #[derive(Serialize, Deserialize, Clone, DebugStub)]
 pub struct Gpu {
     interrupt_flags: SharedInterruptFlags,
@@ -130,7 +134,12 @@ pub struct Gpu {
     pub oam: Box<[u8]>,
     pub(super) vram_obj_tiles_start: u32,
     pub(super) obj_buffer: Box<[ObjBufferEntry]>,
+    /// Working back buffer rendered scanline-by-scanline during VDraw (`vcount < DISPLAY_HEIGHT`).
     pub(super) frame_buffer: Box<[u32]>,
+    /// VBlank-latched presentation buffer returned by `get_frame_buffer()`.
+    /// Guarantees a tear-free completed frame even if sampled mid-VDraw.
+    #[serde(skip, default = "alloc_frame_buffer")]
+    pub(super) front_buffer: Box<[u32]>,
     pub(super) bg_line: [Box<[Rgb15]>; 4],
 }
 
@@ -173,7 +182,8 @@ impl Gpu {
             vram: vec![0; VIDEO_RAM_SIZE].into_boxed_slice(),
             oam: vec![0; OAM_SIZE].into_boxed_slice(),
             obj_buffer: vec![Default::default(); DISPLAY_WIDTH * DISPLAY_HEIGHT].into_boxed_slice(),
-            frame_buffer: vec![0; DISPLAY_WIDTH * DISPLAY_HEIGHT].into_boxed_slice(),
+            frame_buffer: alloc_frame_buffer(),
+            front_buffer: alloc_frame_buffer(),
             bg_line: [
                 alloc_scanline_buffer(),
                 alloc_scanline_buffer(),
@@ -334,7 +344,12 @@ impl Gpu {
     }
 
     pub fn get_frame_buffer(&self) -> &[u32] {
-        &self.frame_buffer
+        &self.front_buffer
+    }
+
+    /// Synchronizes the presentation front buffer from the working framebuffer after savestate restore.
+    pub fn sync_front_buffer(&mut self) {
+        self.front_buffer.copy_from_slice(&self.frame_buffer);
     }
 
     #[inline]
@@ -374,6 +389,10 @@ impl Gpu {
 
             (GpuEvent::HDraw, CYCLES_HDRAW)
         } else {
+            // All active scanlines (0..DISPLAY_HEIGHT) have finished rendering;
+            // latch the completed frame into the presentation buffer at VBlank start.
+            self.front_buffer.copy_from_slice(&self.frame_buffer);
+
             // latch BG2/3 reference points on vblank
             for aff in &mut self.bg_aff {
                 aff.internal_x = aff.x;
@@ -595,5 +614,71 @@ mod tests {
         assert_eq!(gpu.vcount, 0);
         assert!(gpu.dispstat.vcount_flag);
         assert!(!gpu.dispstat.hblank_flag);
+    }
+
+    #[test]
+    fn test_gpu_vblank_latched_front_buffer_prevents_mid_vdraw_tearing() {
+        let mut sched = Scheduler::new();
+        let mut gpu = Gpu::new(&mut sched, Rc::new(Cell::new(Default::default())));
+        let mut dma_notifier = NopDmaNotifer;
+
+        // Mode 0, force_blank=false -> every scanline renders backdrop palette[0]
+        gpu.write_dispcnt(0x0000);
+
+        let step_scanline = |sched: &mut Scheduler, gpu: &mut Gpu, dma: &mut NopDmaNotifer| {
+            sched.update(CYCLES_HDRAW);
+            let (ev, _) = sched.pop_pending_event().unwrap();
+            if let EventType::Gpu(g) = ev {
+                let next = gpu.on_event(g, dma);
+                sched.schedule(next);
+            }
+            sched.update(CYCLES_HBLANK);
+            let (ev, _) = sched.pop_pending_event().unwrap();
+            if let EventType::Gpu(g) = ev {
+                let next = gpu.on_event(g, dma);
+                sched.schedule(next);
+            }
+        };
+
+        // Frame 1: backdrop = red (RGB555 0x001F -> RGB24 0x00F8_0000)
+        gpu.write_16(0x0500_0000, 0x001F);
+        // Render line 0 explicitly on initial frame and run all 228 scanlines
+        gpu.render_scanline();
+        for _ in 0..(DISPLAY_HEIGHT + VBLANK_LINES) {
+            step_scanline(&mut sched, &mut gpu, &mut dma_notifier);
+        }
+        let red = Rgb15(0x001F).to_rgb24();
+        let green = Rgb15(0x03E0).to_rgb24();
+        assert_eq!(gpu.vcount, 0);
+        assert!(
+            gpu.get_frame_buffer().iter().all(|&px| px == red),
+            "front buffer should hold complete red frame after VBlank"
+        );
+
+        // Frame 2: switch backdrop to green, then advance halfway through VDraw (80 scanlines)
+        gpu.write_16(0x0500_0000, 0x03E0);
+        // Line 0 was already rendered at VBlankHBlank wrap with red; overwrite lines 1..=80 with green
+        for _ in 0..80 {
+            step_scanline(&mut sched, &mut gpu, &mut dma_notifier);
+        }
+        assert_eq!(gpu.vcount, 80);
+        // Working back buffer is now mid-frame (top green, bottom red),
+        // but get_frame_buffer() MUST still return the tear-free red front buffer!
+        assert_eq!(gpu.frame_buffer[40 * DISPLAY_WIDTH], green);
+        assert_eq!(gpu.frame_buffer[120 * DISPLAY_WIDTH], red);
+        assert!(
+            gpu.get_frame_buffer().iter().all(|&px| px == red),
+            "get_frame_buffer() must remain latched to previous complete frame mid-VDraw"
+        );
+
+        // Finish remaining VDraw scanlines (80..160) -> VBlank start latches the completed frame
+        for _ in 80..DISPLAY_HEIGHT {
+            step_scanline(&mut sched, &mut gpu, &mut dma_notifier);
+        }
+        assert_eq!(gpu.vcount, DISPLAY_HEIGHT);
+        assert!(gpu.dispstat.vblank_flag);
+        // Lines 1..160 are green (line 0 was rendered before palette write on wrap), matching working buffer atomically
+        assert_eq!(gpu.get_frame_buffer(), &*gpu.frame_buffer);
+        assert_eq!(gpu.get_frame_buffer()[120 * DISPLAY_WIDTH], green);
     }
 }
