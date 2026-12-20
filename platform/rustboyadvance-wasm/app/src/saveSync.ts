@@ -1,4 +1,9 @@
+import { encodeRgb24ToPng } from './pngEncoder';
 import type { StorageBackend } from './storage';
+
+export const GBA_SCREEN_WIDTH = 240;
+export const GBA_SCREEN_HEIGHT = 160;
+const GBA_RGB24_BYTE_LENGTH = GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT * 3;
 
 export function bytesEqual(a: Uint8Array | null, b: Uint8Array | null): boolean {
   if (a === b) return true;
@@ -15,6 +20,7 @@ export interface SaveSyncEmulatorLike {
   is_backup_dirty(): boolean;
   clear_backup_dirty(): void;
   export_backup(): Uint8Array | undefined;
+  get_framebuffer_rgb24?(): Uint8Array;
 }
 
 export interface SaveRollbackResult {
@@ -83,8 +89,44 @@ export class SaveRollbackCoordinator {
     this.lastPersistedBytes = bytes.slice();
   }
 
+  private captureFramebufferSafe(emulator: SaveSyncEmulatorLike): Uint8Array | null {
+    if (typeof emulator.get_framebuffer_rgb24 !== 'function') {
+      return null;
+    }
+    try {
+      const rgb = emulator.get_framebuffer_rgb24();
+      if (rgb && rgb.byteLength === GBA_RGB24_BYTE_LENGTH) {
+        return rgb.slice();
+      }
+    } catch {
+      // Best-effort thumbnail capture; never interrupt save persistence
+    }
+    return null;
+  }
+
+  private async persistThumbnailBestEffort(
+    romId: string,
+    rgb24: Uint8Array | null,
+    updatedAt: number,
+  ): Promise<void> {
+    if (!rgb24) return;
+    try {
+      const png = await encodeRgb24ToPng(rgb24, GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT);
+      await this.storage.putSaveMetadata(
+        romId,
+        png,
+        GBA_SCREEN_WIDTH,
+        GBA_SCREEN_HEIGHT,
+        updatedAt,
+      );
+    } catch {
+      // Best-effort sidecar thumbnail; never fail or corrupt raw .sav
+    }
+  }
+
   /**
    * Queues a serialized IndexedDB write when cartridge backup RAM is dirty (normal auto-save).
+   * Captures a bounded 240x160 PNG sidecar thumbnail ONLY when `.sav` actually persists.
    * Returns timestamp if a write was queued, or null if skipped.
    */
   flushDirtySync(
@@ -105,6 +147,7 @@ export class SaveRollbackCoordinator {
 
     emulator.clear_backup_dirty();
     const copy = bytes.slice();
+    const rgb24 = this.captureFramebufferSafe(emulator);
     const romId = this.activeRomId;
     const ts = Date.now();
     this.lastPersistedBytes = copy;
@@ -114,7 +157,9 @@ export class SaveRollbackCoordinator {
         await this.storage.putSave(romId, copy);
       } catch {
         // Best-effort persistence
+        return;
       }
+      await this.persistThumbnailBestEffort(romId, rgb24, ts);
     });
 
     return { queued: true, timestamp: ts, done: this.writeQueue };
@@ -169,6 +214,7 @@ export class SaveRollbackCoordinator {
 
     // Case 2: Overwrite IndexedDB with the exact restored backup bytes from the rewind target.
     const copy = restored.slice();
+    const rgb24 = this.captureFramebufferSafe(emulator);
     const ts = Date.now();
     this.lastPersistedBytes = copy;
     emulator.clear_backup_dirty();
@@ -178,7 +224,9 @@ export class SaveRollbackCoordinator {
         await this.storage.putSave(romId, copy);
       } catch {
         // Best-effort rollback
+        return;
       }
+      await this.persistThumbnailBestEffort(romId, rgb24, ts);
     });
 
     return { result: { action: 'restored', updatedAt: ts }, done: this.writeQueue };

@@ -19,6 +19,11 @@ import {
   type DebugRomMetadata,
 } from './debugBundle';
 import { type CrashMetadata, DebugLogRing } from './debugLog';
+import {
+  importRomWithDeduplication,
+  matchSaveToLibraryRoms,
+  type SaveMatchResult,
+} from './driveImportHelpers';
 import { FramePacer } from './framePacer';
 import {
   computeGbaCanvasRect,
@@ -40,7 +45,23 @@ import {
   type GbaKeyName,
   sanitizeDpadMask,
 } from './gbaKeys';
+import {
+  downloadDriveFile,
+  DriveApiError,
+  type DriveFileItem,
+  fetchDriveAccountInfo,
+  isImportableDriveItem,
+  listDriveFiles,
+} from './googleDriveApi';
+import { GoogleDriveAuthClient } from './googleDriveAuth';
+import {
+  getRecommendedAuthorizedOrigins,
+  resolveGoogleDriveClientId,
+  validateGoogleClientId,
+} from './googleDriveConfig';
 import { KeyboardControls } from './keyboardControls';
+import { type LocalImportMode, processLocalFilesBatch } from './localFileImport';
+import { encodeRgb24ToPng } from './pngEncoder';
 import { RollingReplayBuffer } from './replayBuffer';
 import {
   RewindController,
@@ -49,16 +70,24 @@ import {
 } from './rewindController';
 import {
   buildSaveFileName,
-  computeRomId,
   formatBytes,
-  sanitizeGameCode,
-  sanitizeRomTitle,
   sha256Hex,
   validateBiosBytes,
-  validateRomOrZipBytes,
 } from './romUtils';
-import { importSaveForLibraryRom, importSaveIntoActiveGame } from './saveImport';
-import { SaveRollbackCoordinator } from './saveSync';
+import {
+  buildSaveBundleFileName,
+  buildSaveBundleZip,
+  inspectZipContentKind,
+  type ParsedSaveInput,
+  parseSaveFileOrBundle,
+} from './saveBundle';
+import {
+  importSaveForLibraryRom,
+  importSaveIntoActiveGame,
+  restorePreOverwriteSaveBackup,
+  type SaveOverwriteContext,
+} from './saveImport';
+import { GBA_SCREEN_HEIGHT, GBA_SCREEN_WIDTH, SaveRollbackCoordinator } from './saveSync';
 import {
   type AppSettings,
   createDefaultSettings,
@@ -116,6 +145,35 @@ function formatRelativeTime(ts: number): string {
   return new Date(ts).toLocaleDateString();
 }
 
+function formatShortTimestamp(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+interface PendingDriveSave {
+  driveFile: DriveFileItem;
+  rawBytes: Uint8Array;
+  parsed: ParsedSaveInput;
+  match: SaveMatchResult;
+  selectedRomId: string;
+  overwriteConfirmed: boolean;
+}
+
+interface DriveSummaryEntry {
+  kind: 'ok' | 'duplicate' | 'error';
+  message: string;
+  restoreRomId?: string;
+  restoreRomTitle?: string;
+}
+
 async function readFileBytes(file: File): Promise<Uint8Array> {
   const buf = await file.arrayBuffer();
   return new Uint8Array(buf);
@@ -139,6 +197,25 @@ class RustBoyAdvanceApp {
   private videoRecorder: CanvasVideoRecorder;
   private swUpdater: ServiceWorkerUpdater | null = null;
   private checkingUpdate = false;
+  private driveAuth: GoogleDriveAuthClient;
+  private libraryThumbUrls: string[] = [];
+
+  // Google Drive modal & browser state
+  private driveModalMode: 'drive' | 'local-saves' = 'drive';
+  private driveFolderStack: Array<{ id: string; name: string }> = [{ id: 'root', name: 'My Drive' }];
+  private driveSearchQuery = '';
+  private driveItems: DriveFileItem[] = [];
+  private driveNextPageToken: string | null = null;
+  private driveSelectedItems = new Map<string, DriveFileItem>();
+  private driveLoading = false;
+  private driveImportAbort: AbortController | null = null;
+  private drivePendingSaves: PendingDriveSave[] = [];
+  private driveSummaryEntries: DriveSummaryEntry[] = [];
+  private driveAvailableRoms: RomMetadata[] = [];
+
+  // Local save overwrite confirmation modal resolver
+  private pendingOverwriteResolver: ((confirmed: boolean) => void) | null = null;
+  private pendingOverwriteContext: SaveOverwriteContext | null = null;
 
   private wasmReady = false;
   private emulator: Emulator | null = null;
@@ -177,6 +254,9 @@ class RustBoyAdvanceApp {
   constructor() {
     this.storage = typeof indexedDB !== 'undefined' ? new IndexedDbStorage() : new MemoryStorage();
     this.saveSync = new SaveRollbackCoordinator(this.storage);
+    this.driveAuth = new GoogleDriveAuthClient({
+      isStandalonePwa: () => isStandalonePwa(),
+    });
     this.canvas = byId<HTMLCanvasElement>('gba-screen');
     const ctx = this.canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Could not acquire 2D canvas context');
@@ -214,7 +294,11 @@ class RustBoyAdvanceApp {
     });
 
     this.keyboardControls = new KeyboardControls(window, {
-      isActive: () => this.emulator !== null && byId('settings-modal').hidden,
+      isActive: () =>
+        this.emulator !== null &&
+        byId('settings-modal').hidden &&
+        byId('drive-modal').hidden &&
+        byId('save-overwrite-modal').hidden,
       onUserGesture: () => {
         void this.audio.unlockFromUserGesture();
       },
@@ -980,7 +1064,15 @@ class RustBoyAdvanceApp {
       : 'Custom / open-source BIOS loaded';
   }
 
+  private revokeLibraryThumbUrls(): void {
+    for (const url of this.libraryThumbUrls) {
+      URL.revokeObjectURL(url);
+    }
+    this.libraryThumbUrls = [];
+  }
+
   private async refreshLibraryUi(): Promise<void> {
+    this.revokeLibraryThumbUrls();
     const roms = await this.storage.listRoms();
     const listEl = byId<HTMLUListElement>('rom-list');
     const emptyEl = byId('rom-empty-state');
@@ -999,6 +1091,35 @@ class RustBoyAdvanceApp {
     for (const rom of roms) {
       const li = document.createElement('li');
       li.className = 'rom-item';
+
+      // Save screenshot thumbnail or tasteful GBA cartridge fallback artwork
+      const thumb = document.createElement('div');
+      if (rom.saveScreenshotPng && rom.saveScreenshotPng.byteLength > 0) {
+        thumb.className = 'rom-thumb';
+        const copy = new Uint8Array(rom.saveScreenshotPng.byteLength);
+        copy.set(rom.saveScreenshotPng);
+        const blobUrl = URL.createObjectURL(new Blob([copy], { type: 'image/png' }));
+        this.libraryThumbUrls.push(blobUrl);
+        const img = document.createElement('img');
+        img.className = 'rom-thumb-img';
+        img.src = blobUrl;
+        img.alt = `Latest save preview for ${rom.title}`;
+        img.width = 96;
+        img.height = 64;
+        thumb.appendChild(img);
+      } else {
+        thumb.className = 'rom-thumb rom-thumb--placeholder';
+        thumb.setAttribute('aria-hidden', 'true');
+        const label = document.createElement('span');
+        label.className = 'rom-thumb-cart-label mono';
+        label.textContent = rom.gameCode || 'GBA';
+        const subLabel = document.createElement('span');
+        subLabel.className = 'rom-thumb-cart-sub';
+        subLabel.textContent = rom.hasSave ? 'Saved' : 'No Save';
+        thumb.appendChild(label);
+        thumb.appendChild(subLabel);
+      }
+      li.appendChild(thumb);
 
       const info = document.createElement('div');
       info.className = 'rom-info';
@@ -1032,6 +1153,13 @@ class RustBoyAdvanceApp {
       info.appendChild(titleRow);
       info.appendChild(sub);
 
+      if (rom.hasSave && rom.saveUpdatedAt) {
+        const saveMeta = document.createElement('div');
+        saveMeta.className = 'rom-save-meta';
+        saveMeta.textContent = `Save updated ${formatRelativeTime(rom.saveUpdatedAt)} (${formatShortTimestamp(rom.saveUpdatedAt)})`;
+        info.appendChild(saveMeta);
+      }
+
       const actions = document.createElement('div');
       actions.className = 'rom-actions';
 
@@ -1053,17 +1181,42 @@ class RustBoyAdvanceApp {
           void this.exportRomSaveFromLibrary(rom);
         });
         actions.appendChild(exportBtn);
+
+        const exportBundleBtn = document.createElement('button');
+        exportBundleBtn.type = 'button';
+        exportBundleBtn.className = 'btn btn--secondary btn--sm';
+        exportBundleBtn.textContent = 'Bundle (.zip)';
+        exportBundleBtn.title = 'Export .sav + save-meta.json + screenshot.png bundle';
+        exportBundleBtn.addEventListener('click', () => {
+          void this.exportRomSaveBundleFromLibrary(rom);
+        });
+        actions.appendChild(exportBundleBtn);
       }
 
       const importSavBtn = document.createElement('button');
       importSavBtn.type = 'button';
       importSavBtn.className = 'btn btn--secondary btn--sm';
       importSavBtn.textContent = 'Import .sav';
+      importSavBtn.title = 'Import raw .sav or save bundle .zip';
       importSavBtn.addEventListener('click', () => {
         this.pendingImportSaveRomId = rom.id;
         byId<HTMLInputElement>('library-import-sav-input').click();
       });
       actions.appendChild(importSavBtn);
+
+      if (rom.hasPreOverwriteBackup) {
+        const restoreBtn = document.createElement('button');
+        restoreBtn.type = 'button';
+        restoreBtn.className = 'btn btn--ghost btn--sm';
+        restoreBtn.textContent = 'Restore Prev .sav';
+        restoreBtn.title = rom.preOverwriteBackupAt
+          ? `Restore backup saved ${formatShortTimestamp(rom.preOverwriteBackupAt)}`
+          : 'Restore previous .sav backup';
+        restoreBtn.addEventListener('click', () => {
+          void this.restoreBackupForRom(rom.id, rom.title);
+        });
+        actions.appendChild(restoreBtn);
+      }
 
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
@@ -1099,7 +1252,10 @@ class RustBoyAdvanceApp {
     }
   }
 
-  private async handleRomFilesSelected(files: FileList | File[]): Promise<void> {
+  private async handleRomFilesSelected(
+    files: FileList | File[],
+    mode: LocalImportMode = 'rom-or-save',
+  ): Promise<void> {
     if (!this.wasmReady) {
       this.showToast('WebAssembly module is still loading. Try again in a moment.', 'error');
       return;
@@ -1107,46 +1263,125 @@ class RustBoyAdvanceApp {
     const list = Array.from(files);
     if (list.length === 0) return;
 
-    let added = 0;
+    const payloads: Array<{ name: string; bytes: Uint8Array }> = [];
+    const readErrors: Array<{ fileName: string; error: string }> = [];
     for (const file of list) {
       try {
         const rawBytes = await readFileBytes(file);
-        const validation = validateRomOrZipBytes(rawBytes, file.name);
-        if (!validation.valid) {
-          this.showToast(validation.error ?? `Invalid file: ${file.name}`, 'error');
-          continue;
-        }
-
-        // Extract .gba from .zip inside WASM once on import so playback starts instantaneously.
-        const romBytes = extract_rom(rawBytes);
-        const info = parse_rom_header(romBytes);
-        const title = sanitizeRomTitle(info.get_game_title(), file.name);
-        const gameCode = sanitizeGameCode(info.get_game_code());
-        info.free();
-
-        const id = computeRomId(gameCode, romBytes);
-        const now = Date.now();
-        await this.storage.saveRom({
-          id,
-          title,
-          gameCode,
-          fileName: file.name,
-          bytes: romBytes,
-          size: romBytes.byteLength,
-          addedAt: now,
-          lastPlayedAt: 0,
-        });
-        added += 1;
+        payloads.push({ name: file.name, bytes: rawBytes });
       } catch (err) {
-        this.showToast(`Could not import "${file.name}": ${String(err)}`, 'error');
+        readErrors.push({
+          fileName: file.name,
+          error: `Could not read "${file.name}": ${String(err)}`,
+        });
       }
     }
 
-    if (added > 0) {
+    const batch = await processLocalFilesBatch({
+      storage: this.storage,
+      files: payloads,
+      mode,
+      extractRom: (bytes) => extract_rom(bytes),
+      parseRomHeader: (romBytes) => {
+        const info = parse_rom_header(romBytes);
+        try {
+          return {
+            gameTitle: info.get_game_title(),
+            gameCode: info.get_game_code(),
+          };
+        } finally {
+          info.free();
+        }
+      },
+    });
+
+    const allErrors = [...readErrors, ...batch.errors];
+    const addedRoms = batch.romOutcomes.filter((o) => o.status === 'imported');
+    const duplicateRoms = batch.romOutcomes.filter((o) => o.status === 'duplicate');
+
+    if (addedRoms.length > 0) {
       await this.refreshLibraryUi();
+    }
+
+    // If any .sav or save-bundle .zip files were selected (e.g. multi-file import from
+    // iOS Files / Google Drive / iCloud Drive or drag-and-drop), open our save target
+    // verification & overwrite confirmation panel.
+    if (batch.stagedSaves.length > 0) {
+      const summary: DriveSummaryEntry[] = [];
+      for (const r of addedRoms) {
+        summary.push({
+          kind: 'ok',
+          message: `Imported ROM "${r.title}" (${r.gameCode}) from ${r.fileName}`,
+        });
+      }
+      for (const d of duplicateRoms) {
+        summary.push({
+          kind: 'duplicate',
+          message: `Skipped duplicate ROM "${d.fileName}" — already in library as "${d.existingTitle}"`,
+        });
+      }
+      for (const e of allErrors) {
+        summary.push({ kind: 'error', message: e.error });
+      }
+
+      this.driveModalMode = 'local-saves';
+      this.driveSummaryEntries = summary;
+      this.driveAvailableRoms = await this.storage.listRoms();
+      this.drivePendingSaves = batch.stagedSaves.map((entry, idx) => {
+        const match = matchSaveToLibraryRoms(
+          {
+            fileName: entry.parsed.saveFileName || entry.fileName,
+            bundleMeta: entry.parsed.meta,
+          },
+          this.driveAvailableRoms,
+        );
+        return {
+          driveFile: {
+            id: `local-${idx}`,
+            name: entry.fileName,
+            mimeType: 'application/octet-stream',
+            size: entry.rawBytes.byteLength,
+            modifiedTime: null,
+            category: 'save-sav',
+          },
+          rawBytes: entry.rawBytes,
+          parsed: entry.parsed,
+          match,
+          selectedRomId: match.bestRomId ?? '',
+          overwriteConfirmed: false,
+        };
+      });
+
+      this.setDriveError(null);
+      byId('drive-modal-title').textContent = 'Import Saves';
+      byId('drive-connection-subtitle').textContent =
+        'Match each save to its game · Existing saves are backed up automatically';
+      byId('drive-privacy-bar').hidden = true;
+      byId('btn-drive-browse-more').hidden = true;
+      this.renderDriveSaveReviewPanel();
+      this.setDriveActivePanel('save-review');
+      byId('drive-modal').hidden = false;
+      return;
+    }
+
+    for (const err of allErrors) {
+      this.showToast(err.error, 'error');
+    }
+
+    if (addedRoms.length > 0) {
+      const dupSuffix =
+        duplicateRoms.length > 0 ? ` (${duplicateRoms.length} duplicate skipped)` : '';
       this.showToast(
-        added === 1 ? 'ROM added to your library.' : `${added} ROMs added to your library.`,
+        (addedRoms.length === 1
+          ? 'ROM added to your library.'
+          : `${addedRoms.length} ROMs added to your library.`) + dupSuffix,
         'success',
+      );
+    } else if (duplicateRoms.length > 0 && allErrors.length === 0) {
+      this.showToast(
+        duplicateRoms.length === 1
+          ? 'Skipped duplicate ROM (already in your library).'
+          : `Skipped ${duplicateRoms.length} duplicate ROMs (already in your library).`,
       );
     }
   }
@@ -1471,6 +1706,49 @@ class RustBoyAdvanceApp {
       : 'Cartridge backup active. Saves automatically to IndexedDB when you save in-game.';
   }
 
+  private async captureActiveSaveThumbnailBestEffort(romId: string, updatedAt = Date.now()): Promise<void> {
+    if (!this.emulator) return;
+    try {
+      const rgb = this.emulator.get_framebuffer_rgb24();
+      if (rgb.byteLength === GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT * 3) {
+        const png = await encodeRgb24ToPng(rgb, GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT);
+        await this.storage.putSaveMetadata(
+          romId,
+          png,
+          GBA_SCREEN_WIDTH,
+          GBA_SCREEN_HEIGHT,
+          updatedAt,
+        );
+      }
+    } catch {
+      // Best-effort thumbnail update; never interfere with .sav operations
+    }
+  }
+
+  private confirmLocalSaveOverwrite(ctx: SaveOverwriteContext): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      if (this.pendingOverwriteResolver) {
+        this.pendingOverwriteResolver(false);
+      }
+      this.pendingOverwriteResolver = resolve;
+      this.pendingOverwriteContext = ctx;
+
+      const msgEl = byId('save-overwrite-message');
+      msgEl.textContent =
+        `"${ctx.romTitle}" already has a save (${formatBytes(ctx.existingSaveBytes.byteLength)}, updated ${formatShortTimestamp(ctx.existingSaveUpdatedAt)}). ` +
+        `Replace it with "${ctx.incomingFileName}" (${formatBytes(ctx.incomingSizeBytes)})?`;
+      byId('save-overwrite-modal').hidden = false;
+    });
+  }
+
+  private finishLocalSaveOverwriteModal(confirmed: boolean): void {
+    byId('save-overwrite-modal').hidden = true;
+    const resolver = this.pendingOverwriteResolver;
+    this.pendingOverwriteResolver = null;
+    this.pendingOverwriteContext = null;
+    resolver?.(confirmed);
+  }
+
   private async exportCurrentSave(): Promise<void> {
     if (!this.emulator || !this.activeRomId) return;
     if (!this.emulator.has_backup()) {
@@ -1479,12 +1757,43 @@ class RustBoyAdvanceApp {
     }
     const bytes = this.emulator.export_backup();
     if (!bytes) return;
-    await this.storage.putSave(this.activeRomId, bytes);
+    const record = await this.storage.putSave(this.activeRomId, bytes);
     this.saveSync.recordPersistedBytes(bytes);
     this.emulator.clear_backup_dirty();
+    void this.captureActiveSaveThumbnailBestEffort(this.activeRomId, record.updatedAt);
     const fileName = buildSaveFileName(this.activeRomTitle, this.activeRomCode);
     triggerBinaryDownload(bytes, fileName);
     this.showToast(`Exported ${fileName}`, 'success');
+  }
+
+  private async exportCurrentSaveBundle(): Promise<void> {
+    if (!this.emulator || !this.activeRomId) return;
+    if (!this.emulator.has_backup()) {
+      this.showToast('This cartridge has no backup save memory.', 'error');
+      return;
+    }
+    const bytes = this.emulator.export_backup();
+    if (!bytes) return;
+    const record = await this.storage.putSave(this.activeRomId, bytes);
+    this.saveSync.recordPersistedBytes(bytes);
+    this.emulator.clear_backup_dirty();
+    await this.captureActiveSaveThumbnailBestEffort(this.activeRomId, record.updatedAt);
+    const meta = await this.storage.getSaveMetadata(this.activeRomId);
+    const zipBytes = await buildSaveBundleZip({
+      romId: this.activeRomId,
+      romTitle: this.activeRomTitle,
+      gameCode: this.activeRomCode,
+      romSha256: this.activeRomSha256,
+      saveBytes: bytes,
+      saveUpdatedAt: record.updatedAt,
+      screenshotPng: meta?.screenshotPng ?? null,
+      screenshotWidth: meta?.width ?? null,
+      screenshotHeight: meta?.height ?? null,
+      screenshotUpdatedAt: meta?.updatedAt ?? null,
+    });
+    const fileName = buildSaveBundleFileName(this.activeRomTitle, this.activeRomCode);
+    triggerBinaryDownload(zipBytes, fileName, 'application/zip');
+    this.showToast(`Exported save bundle ${fileName}`, 'success');
   }
 
   private async exportRomSaveFromLibrary(rom: RomMetadata): Promise<void> {
@@ -1496,6 +1805,43 @@ class RustBoyAdvanceApp {
     const fileName = buildSaveFileName(rom.title, rom.gameCode);
     triggerBinaryDownload(new Uint8Array(save.bytes), fileName);
     this.showToast(`Exported ${fileName}`, 'success');
+  }
+
+  private async exportRomSaveBundleFromLibrary(rom: RomMetadata): Promise<void> {
+    const save = await this.storage.getSave(rom.id);
+    if (!save) {
+      this.showToast('No saved data found for this game.', 'error');
+      return;
+    }
+    const meta = await this.storage.getSaveMetadata(rom.id);
+    const zipBytes = await buildSaveBundleZip({
+      romId: rom.id,
+      romTitle: rom.title,
+      gameCode: rom.gameCode,
+      romSha256: rom.sha256,
+      saveBytes: new Uint8Array(save.bytes),
+      saveUpdatedAt: save.updatedAt,
+      screenshotPng: meta?.screenshotPng ?? null,
+      screenshotWidth: meta?.width ?? null,
+      screenshotHeight: meta?.height ?? null,
+      screenshotUpdatedAt: meta?.updatedAt ?? null,
+    });
+    const fileName = buildSaveBundleFileName(rom.title, rom.gameCode);
+    triggerBinaryDownload(zipBytes, fileName, 'application/zip');
+    this.showToast(`Exported save bundle ${fileName}`, 'success');
+  }
+
+  private async restoreBackupForRom(romId: string, romTitle: string): Promise<void> {
+    if (!window.confirm(`Restore the previous pre-overwrite .sav backup for "${romTitle}"?`)) {
+      return;
+    }
+    const res = await restorePreOverwriteSaveBackup(this.storage, romId);
+    if (!res.ok) {
+      this.showToast(res.error, 'error');
+      return;
+    }
+    await this.refreshLibraryUi();
+    this.showToast(`Restored previous .sav backup for ${romTitle}.`, 'success');
   }
 
   private async importSaveIntoCurrentGame(file: File | undefined): Promise<void> {
@@ -1524,12 +1870,17 @@ class RustBoyAdvanceApp {
       skipBios: this.settings.skipBios,
       createEmulator: (biosBytes, romBytes) =>
         new Emulator(biosBytes, romBytes, this.audio.getSampleRate()),
+      confirmOverwrite: (ctx) => this.confirmLocalSaveOverwrite(ctx),
     });
 
     if (!result.ok) {
-      this.saveErrorMessage = result.error;
-      this.updateSaveStatusText();
-      this.showToast(result.error, 'error');
+      if (!result.cancelled) {
+        this.saveErrorMessage = result.error;
+        this.updateSaveStatusText();
+        this.showToast(result.error, 'error');
+      } else {
+        this.showToast(result.error);
+      }
       return;
     }
 
@@ -1555,7 +1906,12 @@ class RustBoyAdvanceApp {
     this.pausedBeforeModal = false;
     this.closeSettingsModal();
     this.debugLog.logLifecycle('Imported .sav and cold-restarted emulator');
-    this.showToast('Imported .sav and restarted game.', 'success');
+    this.showToast(
+      result.backupCreated
+        ? 'Imported save (previous .sav backed up) and restarted game.'
+        : 'Imported save and restarted game.',
+      'success',
+    );
   }
 
   private async importSaveIntoLibraryRom(romId: string | null, file: File | undefined): Promise<void> {
@@ -1580,15 +1936,20 @@ class RustBoyAdvanceApp {
       saveBytes: bytes,
       validateAndNormalizeBackup: (romBytes, saveBytes) =>
         validate_and_normalize_backup(romBytes, saveBytes),
+      confirmOverwrite: (ctx) => this.confirmLocalSaveOverwrite(ctx),
     });
 
     if (!result.ok) {
-      this.showToast(result.error, 'error');
+      this.showToast(result.error, result.cancelled ? 'info' : 'error');
       return;
     }
 
     await this.refreshLibraryUi();
-    this.showToast(`Imported .sav for ${result.romTitle}.`, 'success');
+    const extras: string[] = [];
+    if (result.restoredScreenshot) extras.push('screenshot restored');
+    if (result.backupCreated) extras.push('previous save backed up');
+    const suffix = extras.length > 0 ? ` (${extras.join(', ')})` : '';
+    this.showToast(`Imported save for ${result.romTitle}${suffix}.`, 'success');
   }
 
   private async deleteRom(romId: string): Promise<void> {
@@ -1632,8 +1993,9 @@ class RustBoyAdvanceApp {
       const backupBytes = rec.backupBytes ? new Uint8Array(rec.backupBytes) : null;
       this.emulator.restore_state(stateBytes, backupBytes);
       if (backupBytes) {
-        await this.storage.putSave(this.activeRomId, backupBytes);
+        const savedRec = await this.storage.putSave(this.activeRomId, backupBytes);
         this.saveSync.recordPersistedBytes(backupBytes);
+        void this.captureActiveSaveThumbnailBestEffort(this.activeRomId, savedRec.updatedAt);
       }
       this.abortRewind();
       this.replayBuffer.reset();
@@ -1704,6 +2066,892 @@ class RustBoyAdvanceApp {
     const dzPct = Math.round(this.settings.gamepad.deadzone * 100);
     byId<HTMLInputElement>('setting-deadzone').value = String(dzPct);
     byId('setting-deadzone-label').textContent = this.settings.gamepad.deadzone.toFixed(2);
+    this.updateDriveSettingsUi();
+  }
+
+  private getResolvedGoogleClientId() {
+    return resolveGoogleDriveClientId({
+      settingsClientId: this.settings.googleDriveClientId,
+      envClientId: import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '',
+    });
+  }
+
+  private updateDriveSettingsUi(): void {
+    const resolved = this.getResolvedGoogleClientId();
+    const authState = this.driveAuth.getState();
+
+    const input = byId<HTMLInputElement>('setting-google-client-id');
+    input.value = this.settings.googleDriveClientId;
+
+    const badge = byId('settings-drive-status-badge');
+    const note = byId('settings-google-client-id-note');
+    const disconnectBtn = byId<HTMLButtonElement>('btn-settings-drive-disconnect');
+
+    if (authState.connected) {
+      badge.textContent = 'Connected';
+      badge.className = 'badge badge--ok';
+    } else if (resolved.clientId) {
+      badge.textContent = 'Configured';
+      badge.className = 'badge badge--ok';
+    } else {
+      badge.textContent = 'Not Configured';
+      badge.className = 'badge badge--warn';
+    }
+
+    if (resolved.warning) {
+      note.textContent = resolved.warning;
+      note.className = 'text-error small';
+    } else if (resolved.source === 'settings' && resolved.clientId) {
+      note.textContent = authState.connected && authState.email
+        ? `Using Settings override · Connected as ${authState.email}`
+        : 'Using Settings override Client ID (stored locally in IndexedDB).';
+      note.className = 'muted small';
+    } else if (resolved.source === 'env' && resolved.clientId) {
+      note.textContent = authState.connected && authState.email
+        ? `Using build-time VITE_GOOGLE_CLIENT_ID · Connected as ${authState.email}`
+        : 'Using build-time VITE_GOOGLE_CLIENT_ID. Paste above only if you want to override it.';
+      note.className = 'muted small';
+    } else {
+      note.textContent =
+        'No Client ID configured yet. Paste a Google Web OAuth Client ID or set VITE_GOOGLE_CLIENT_ID in repository variables.';
+      note.className = 'muted small';
+    }
+
+    disconnectBtn.hidden = !authState.connected;
+  }
+
+  private async saveGoogleClientIdSetting(rawValue: string): Promise<boolean> {
+    const trimmed = rawValue.trim();
+    if (trimmed.length > 0) {
+      const check = validateGoogleClientId(trimmed);
+      if (!check.valid) {
+        this.showToast(check.warning ?? 'Invalid Google OAuth Client ID.', 'error');
+        return false;
+      }
+    }
+
+    const previous = this.settings.googleDriveClientId;
+    this.settings = { ...this.settings, googleDriveClientId: trimmed };
+    await this.persistSettings();
+
+    if (previous !== trimmed && this.driveAuth.isConnected()) {
+      await this.driveAuth.disconnect();
+    }
+
+    this.updateDriveSettingsUi();
+    if (!byId('drive-modal').hidden) {
+      this.renderDriveModalChrome();
+    }
+    this.showToast(
+      trimmed ? 'Saved Google OAuth Client ID.' : 'Cleared Settings Google Client ID override.',
+      'success',
+    );
+    return true;
+  }
+
+  // ==================== GOOGLE DRIVE IMPORT MODAL ====================
+
+  private openDriveModal(): void {
+    this.driveModalMode = 'drive';
+    byId('drive-modal-title').textContent = 'Import from Google Drive';
+    byId('drive-connection-subtitle').textContent =
+      'Read-only access · Files stay strictly on this device';
+    byId('drive-privacy-bar').hidden = false;
+    byId('btn-drive-browse-more').hidden = false;
+    this.setDriveError(null);
+    this.drivePendingSaves = [];
+    this.driveSummaryEntries = [];
+    this.renderDriveSetupOrigins();
+    this.renderDriveModalChrome();
+    byId('drive-modal').hidden = false;
+
+    if (this.driveAuth.isConnected()) {
+      void this.loadDriveCurrentView();
+    }
+  }
+
+  private closeDriveModal(): void {
+    if (this.driveImportAbort) {
+      this.driveImportAbort.abort();
+      this.driveImportAbort = null;
+    }
+    byId('drive-modal').hidden = true;
+  }
+
+  private renderDriveSetupOrigins(): void {
+    const container = byId('drive-setup-origins');
+    container.innerHTML = '';
+    const origins = getRecommendedAuthorizedOrigins(window.location.origin);
+    for (const origin of origins) {
+      const chip = document.createElement('span');
+      chip.className = 'drive-origin-chip';
+      chip.textContent = origin;
+      container.appendChild(chip);
+    }
+  }
+
+  private setDriveError(message: string | null): void {
+    const box = byId('drive-error-box');
+    if (!message) {
+      box.hidden = true;
+      box.textContent = '';
+      return;
+    }
+    box.textContent = message;
+    box.hidden = false;
+  }
+
+  private setDriveActivePanel(
+    panel: 'setup' | 'disconnected' | 'browser' | 'progress' | 'save-review' | 'summary',
+  ): void {
+    byId('drive-setup-panel').hidden = panel !== 'setup';
+    byId('drive-browser-panel').hidden = panel !== 'browser';
+    byId('drive-progress-panel').hidden = panel !== 'progress';
+    byId('drive-save-review-panel').hidden = panel !== 'save-review';
+    byId('drive-summary-panel').hidden = panel !== 'summary';
+    byId('drive-selection-footer').hidden = panel !== 'browser';
+  }
+
+  private renderDriveModalChrome(): void {
+    const resolved = this.getResolvedGoogleClientId();
+    const authState = this.driveAuth.getState();
+
+    const statusPill = byId('drive-status-pill');
+    const statusText = byId('drive-status-text');
+    const connectBtn = byId<HTMLButtonElement>('btn-drive-connect');
+    const switchBtn = byId<HTMLButtonElement>('btn-drive-switch-account');
+    const disconnectBtn = byId<HTMLButtonElement>('btn-drive-disconnect');
+
+    statusPill.classList.toggle('status-pill--connected', authState.connected);
+    statusPill.classList.toggle('status-pill--muted', !authState.connected);
+
+    if (authState.connected) {
+      statusText.textContent = authState.email
+        ? `Connected: ${authState.email}`
+        : authState.displayName
+          ? `Connected: ${authState.displayName}`
+          : 'Connected (read-only)';
+      connectBtn.hidden = true;
+      switchBtn.hidden = false;
+      disconnectBtn.hidden = false;
+      this.setDriveActivePanel('browser');
+      this.updateDriveSelectionFooter();
+    } else if (!resolved.clientId) {
+      statusText.textContent = 'Client ID not configured';
+      connectBtn.hidden = true;
+      switchBtn.hidden = true;
+      disconnectBtn.hidden = true;
+      if (resolved.warning) {
+        this.setDriveError(resolved.warning);
+      }
+      byId<HTMLInputElement>('drive-setup-client-id-input').value =
+        this.settings.googleDriveClientId;
+      this.setDriveActivePanel('setup');
+    } else {
+      statusText.textContent = authState.email
+        ? `Signed out (${authState.email})`
+        : 'Not connected';
+      connectBtn.hidden = false;
+      connectBtn.disabled = false;
+      switchBtn.hidden = true;
+      disconnectBtn.hidden = true;
+      this.setDriveActivePanel('disconnected');
+    }
+
+    this.updateDriveSettingsUi();
+  }
+
+  private async connectGoogleDrive(forceAccountChooser = false): Promise<void> {
+    const resolved = this.getResolvedGoogleClientId();
+    if (!resolved.clientId) {
+      this.renderDriveModalChrome();
+      return;
+    }
+
+    this.setDriveError(null);
+    const connectBtn = byId<HTMLButtonElement>('btn-drive-connect');
+    const switchBtn = byId<HTMLButtonElement>('btn-drive-switch-account');
+    connectBtn.disabled = true;
+    switchBtn.disabled = true;
+
+    try {
+      const token = await this.driveAuth.connect(resolved.clientId, {
+        interactive: true,
+        forceAccountChooser,
+      });
+
+      // Fetch non-sensitive user email/displayName using the same read-only Drive scope
+      try {
+        const profile = await fetchDriveAccountInfo({ accessToken: token });
+        this.driveAuth.setAccountProfile(profile);
+      } catch {
+        // Non-fatal: browsing still works even if about endpoint fails
+      }
+
+      this.driveFolderStack = [{ id: 'root', name: 'My Drive' }];
+      this.driveSearchQuery = '';
+      byId<HTMLInputElement>('drive-search-input').value = '';
+      byId('btn-drive-clear-search').hidden = true;
+      this.driveSelectedItems.clear();
+      this.renderDriveModalChrome();
+      await this.loadDriveCurrentView();
+      this.showToast('Connected to Google Drive (read-only).', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setDriveError(msg);
+      this.renderDriveModalChrome();
+    } finally {
+      connectBtn.disabled = false;
+      switchBtn.disabled = false;
+    }
+  }
+
+  private async disconnectGoogleDrive(): Promise<void> {
+    await this.driveAuth.disconnect();
+    this.driveItems = [];
+    this.driveNextPageToken = null;
+    this.driveSelectedItems.clear();
+    this.drivePendingSaves = [];
+    this.driveSummaryEntries = [];
+    this.driveFolderStack = [{ id: 'root', name: 'My Drive' }];
+    this.driveSearchQuery = '';
+    this.setDriveError(null);
+    this.renderDriveModalChrome();
+    this.showToast('Disconnected from Google Drive.');
+  }
+
+  private async loadDriveCurrentView(append = false): Promise<void> {
+    const token = this.driveAuth.getAccessToken();
+    if (!token) {
+      this.renderDriveModalChrome();
+      this.setDriveError('Google Drive session expired. Tap Connect Google Drive to continue.');
+      return;
+    }
+    if (this.driveLoading) return;
+
+    this.driveLoading = true;
+    this.setDriveError(null);
+    byId('drive-loading').hidden = false;
+    byId('drive-empty').hidden = true;
+    if (!append) {
+      this.driveItems = [];
+      this.driveNextPageToken = null;
+      byId('drive-file-list').innerHTML = '';
+    }
+
+    const currentFolder = this.driveFolderStack[this.driveFolderStack.length - 1] ?? {
+      id: 'root',
+      name: 'My Drive',
+    };
+    this.renderDriveBreadcrumbs();
+
+    try {
+      const result = await listDriveFiles({
+        accessToken: token,
+        folderId: currentFolder.id,
+        searchQuery: this.driveSearchQuery,
+        pageToken: append ? this.driveNextPageToken : null,
+      });
+
+      this.driveItems = append ? [...this.driveItems, ...result.items] : result.items;
+      this.driveNextPageToken = result.nextPageToken;
+      this.renderDriveFileList();
+    } catch (err) {
+      if (err instanceof DriveApiError && err.isAuthError) {
+        this.driveAuth.invalidateToken();
+        this.renderDriveModalChrome();
+        this.setDriveError(
+          'Google Drive authorization expired or was revoked. Tap Connect Google Drive to sign in again.',
+        );
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setDriveError(msg);
+      }
+    } finally {
+      this.driveLoading = false;
+      byId('drive-loading').hidden = true;
+    }
+  }
+
+  private renderDriveBreadcrumbs(): void {
+    const nav = byId('drive-breadcrumbs');
+    nav.innerHTML = '';
+    const backBtn = byId<HTMLButtonElement>('btn-drive-back');
+
+    if (this.driveSearchQuery) {
+      backBtn.disabled = false;
+      const span = document.createElement('span');
+      span.className = 'muted';
+      span.textContent = `Search results for "${this.driveSearchQuery}"`;
+      nav.appendChild(span);
+      return;
+    }
+
+    backBtn.disabled = this.driveFolderStack.length <= 1;
+    this.driveFolderStack.forEach((crumb, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'drive-crumb-sep';
+        sep.textContent = '/';
+        nav.appendChild(sep);
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'drive-crumb-btn';
+      btn.textContent = crumb.name;
+      const isCurrent = idx === this.driveFolderStack.length - 1;
+      if (isCurrent) {
+        btn.setAttribute('aria-current', 'location');
+      } else {
+        btn.addEventListener('click', () => {
+          this.driveFolderStack = this.driveFolderStack.slice(0, idx + 1);
+          void this.loadDriveCurrentView();
+        });
+      }
+      nav.appendChild(btn);
+    });
+  }
+
+  private renderDriveFileList(): void {
+    const listEl = byId<HTMLUListElement>('drive-file-list');
+    const emptyEl = byId('drive-empty');
+    const loadMoreRow = byId('drive-load-more-row');
+    listEl.innerHTML = '';
+
+    if (this.driveItems.length === 0) {
+      emptyEl.hidden = false;
+      loadMoreRow.hidden = true;
+      return;
+    }
+
+    emptyEl.hidden = true;
+    loadMoreRow.hidden = !this.driveNextPageToken;
+
+    for (const item of this.driveItems) {
+      const li = document.createElement('li');
+      const isSelected = this.driveSelectedItems.has(item.id);
+      li.className = `drive-file-row ${isSelected ? 'is-selected' : ''}`;
+
+      if (item.category === 'folder') {
+        const tag = document.createElement('span');
+        tag.className = 'drive-type-tag drive-type-tag--folder';
+        tag.textContent = 'Folder';
+
+        const meta = document.createElement('div');
+        meta.className = 'drive-file-meta';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'drive-file-name';
+        nameEl.textContent = item.name;
+        meta.appendChild(nameEl);
+
+        li.appendChild(tag);
+        li.appendChild(meta);
+        li.addEventListener('click', () => {
+          this.driveSearchQuery = '';
+          byId<HTMLInputElement>('drive-search-input').value = '';
+          byId('btn-drive-clear-search').hidden = true;
+          this.driveFolderStack.push({ id: item.id, name: item.name });
+          void this.loadDriveCurrentView();
+        });
+      } else if (isImportableDriveItem(item)) {
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'drive-file-check';
+        checkbox.checked = isSelected;
+        checkbox.setAttribute('aria-label', `Select ${item.name}`);
+
+        const tag = document.createElement('span');
+        if (item.category === 'rom-gba') {
+          tag.className = 'drive-type-tag drive-type-tag--rom';
+          tag.textContent = 'ROM';
+        } else if (item.category === 'save-sav') {
+          tag.className = 'drive-type-tag drive-type-tag--save';
+          tag.textContent = 'SAV';
+        } else {
+          tag.className = 'drive-type-tag drive-type-tag--zip';
+          tag.textContent = 'ZIP';
+        }
+
+        const meta = document.createElement('div');
+        meta.className = 'drive-file-meta';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'drive-file-name';
+        nameEl.textContent = item.name;
+        const subEl = document.createElement('span');
+        subEl.className = 'drive-file-sub';
+        const sizeLabel = item.size !== null ? formatBytes(item.size) : 'Unknown size';
+        const dateLabel = item.modifiedTime
+          ? ` · Modified ${formatShortTimestamp(Date.parse(item.modifiedTime))}`
+          : '';
+        subEl.textContent = `${sizeLabel}${dateLabel}`;
+        meta.appendChild(nameEl);
+        meta.appendChild(subEl);
+
+        const toggleSelection = () => {
+          if (this.driveSelectedItems.has(item.id)) {
+            this.driveSelectedItems.delete(item.id);
+          } else {
+            this.driveSelectedItems.set(item.id, item);
+          }
+          const nowSelected = this.driveSelectedItems.has(item.id);
+          checkbox.checked = nowSelected;
+          li.classList.toggle('is-selected', nowSelected);
+          this.updateDriveSelectionFooter();
+        };
+
+        checkbox.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleSelection();
+        });
+        li.addEventListener('click', () => {
+          toggleSelection();
+        });
+
+        li.appendChild(checkbox);
+        li.appendChild(tag);
+        li.appendChild(meta);
+      }
+
+      listEl.appendChild(li);
+    }
+
+    this.updateDriveSelectionFooter();
+  }
+
+  private updateDriveSelectionFooter(): void {
+    const count = this.driveSelectedItems.size;
+    byId('drive-selection-count').textContent =
+      count === 1 ? '1 file selected' : `${count} files selected`;
+    byId<HTMLButtonElement>('btn-drive-clear-selection').disabled = count === 0;
+    const importBtn = byId<HTMLButtonElement>('btn-drive-import-selected');
+    importBtn.disabled = count === 0;
+    importBtn.textContent = count > 0 ? `Import Selected (${count})` : 'Import Selected';
+  }
+
+  private updateDriveProgressUi(
+    fileIndex: number,
+    totalFiles: number,
+    fileName: string,
+    loadedBytes: number,
+    totalBytes: number | null,
+    percent: number | null,
+  ): void {
+    byId('drive-progress-title').textContent = `Importing ${fileIndex} of ${totalFiles}: ${fileName}`;
+    const sizeText = totalBytes
+      ? `${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)}${percent !== null ? ` (${percent}%)` : ''}`
+      : `${formatBytes(loadedBytes)} downloaded`;
+    byId('drive-progress-detail').textContent = sizeText;
+    const clampedPct = percent !== null ? Math.max(0, Math.min(100, percent)) : 30;
+    byId('drive-progress-fill').style.width = `${clampedPct}%`;
+    byId('drive-progress-track').setAttribute('aria-valuenow', String(clampedPct));
+  }
+
+  private async importSelectedDriveItems(): Promise<void> {
+    if (!this.wasmReady) {
+      this.setDriveError('WebAssembly module is still loading. Try again in a moment.');
+      return;
+    }
+    const token = this.driveAuth.getAccessToken();
+    if (!token) {
+      this.renderDriveModalChrome();
+      this.setDriveError('Google Drive session expired. Tap Connect Google Drive to continue.');
+      return;
+    }
+
+    const selected = Array.from(this.driveSelectedItems.values());
+    if (selected.length === 0) return;
+
+    // Order ROMs/ZIPs before .sav files so any ROMs imported in this batch are available
+    // when matching .sav files right afterward.
+    const ordered = [...selected].sort((a, b) => {
+      const rank = (cat: DriveFileItem['category']) =>
+        cat === 'rom-gba' ? 0 : cat === 'archive-zip' ? 1 : 2;
+      return rank(a.category) - rank(b.category);
+    });
+
+    this.setDriveError(null);
+    this.driveSummaryEntries = [];
+    this.drivePendingSaves = [];
+    const abort = new AbortController();
+    this.driveImportAbort = abort;
+    this.setDriveActivePanel('progress');
+
+    const downloadedSaves: Array<{
+      driveFile: DriveFileItem;
+      rawBytes: Uint8Array;
+      parsed: ParsedSaveInput;
+    }> = [];
+
+    try {
+      for (let i = 0; i < ordered.length; i++) {
+        if (abort.signal.aborted) break;
+        const item = ordered[i];
+        this.updateDriveProgressUi(i + 1, ordered.length, item.name, 0, item.size, 0);
+
+        let bytes: Uint8Array;
+        try {
+          bytes = await downloadDriveFile({
+            accessToken: token,
+            fileId: item.id,
+            expectedSizeBytes: item.size,
+            signal: abort.signal,
+            onProgress: (p) => {
+              this.updateDriveProgressUi(
+                i + 1,
+                ordered.length,
+                item.name,
+                p.loadedBytes,
+                p.totalBytes,
+                p.percent,
+              );
+            },
+          });
+        } catch (err) {
+          if (abort.signal.aborted) {
+            this.driveSummaryEntries.push({
+              kind: 'error',
+              message: `Import cancelled during "${item.name}".`,
+            });
+            break;
+          }
+          if (err instanceof DriveApiError && err.isAuthError) {
+            this.driveAuth.invalidateToken();
+            this.setDriveError('Google Drive session expired during download. Reconnect and retry.');
+            this.renderDriveModalChrome();
+            return;
+          }
+          this.driveSummaryEntries.push({
+            kind: 'error',
+            message: `Download failed for "${item.name}": ${err instanceof Error ? err.message : String(err)}`,
+          });
+          continue;
+        }
+
+        // Yield briefly to keep UI responsive between large 32 MB ROMs
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        let treatAsSave = item.category === 'save-sav';
+        if (item.category === 'archive-zip') {
+          const zipKind = await inspectZipContentKind(bytes);
+          if (zipKind === 'save-bundle') {
+            treatAsSave = true;
+          }
+        }
+
+        if (treatAsSave) {
+          try {
+            const parsed = await parseSaveFileOrBundle(item.name, bytes);
+            downloadedSaves.push({ driveFile: item, rawBytes: bytes, parsed });
+          } catch (err) {
+            this.driveSummaryEntries.push({
+              kind: 'error',
+              message: `Could not read save "${item.name}": ${err instanceof Error ? err.message : String(err)}`,
+            });
+          }
+          continue;
+        }
+
+        // ROM import (.gba or zipped .gba) with SHA-256 / ROM ID deduplication
+        const outcome = await importRomWithDeduplication({
+          storage: this.storage,
+          fileName: item.name,
+          rawBytes: bytes,
+          extractRom: (raw) => extract_rom(raw),
+          parseRomHeader: (romBytes) => {
+            const info = parse_rom_header(romBytes);
+            try {
+              return {
+                gameTitle: info.get_game_title(),
+                gameCode: info.get_game_code(),
+              };
+            } finally {
+              info.free();
+            }
+          },
+        });
+
+        if (outcome.status === 'imported') {
+          this.driveSummaryEntries.push({
+            kind: 'ok',
+            message: `Imported ROM "${outcome.title}" (${outcome.gameCode}) from ${item.name}`,
+          });
+        } else if (outcome.status === 'duplicate') {
+          this.driveSummaryEntries.push({
+            kind: 'duplicate',
+            message: `Skipped duplicate ROM "${item.name}" — already in library as "${outcome.existingTitle}"`,
+          });
+        } else {
+          this.driveSummaryEntries.push({
+            kind: 'error',
+            message: outcome.error ?? `Failed to import ROM "${item.name}"`,
+          });
+        }
+      }
+    } finally {
+      this.driveImportAbort = null;
+    }
+
+    this.driveSelectedItems.clear();
+    await this.refreshLibraryUi();
+
+    if (downloadedSaves.length > 0) {
+      this.driveAvailableRoms = await this.storage.listRoms();
+      this.drivePendingSaves = downloadedSaves.map((entry) => {
+        const match = matchSaveToLibraryRoms(
+          {
+            fileName: entry.parsed.saveFileName || entry.driveFile.name,
+            bundleMeta: entry.parsed.meta,
+          },
+          this.driveAvailableRoms,
+        );
+        return {
+          driveFile: entry.driveFile,
+          rawBytes: entry.rawBytes,
+          parsed: entry.parsed,
+          match,
+          selectedRomId: match.bestRomId ?? '',
+          overwriteConfirmed: false,
+        };
+      });
+      this.renderDriveSaveReviewPanel();
+      this.setDriveActivePanel('save-review');
+      return;
+    }
+
+    this.renderDriveSummaryPanel();
+    this.setDriveActivePanel('summary');
+  }
+
+  private renderDriveSaveReviewPanel(): void {
+    const container = byId('drive-save-review-list');
+    container.innerHTML = '';
+
+    const romById = new Map(this.driveAvailableRoms.map((r) => [r.id, r]));
+
+    this.drivePendingSaves.forEach((pending) => {
+      const card = document.createElement('div');
+      card.className = 'drive-save-card';
+
+      const header = document.createElement('div');
+      header.className = 'drive-save-card-header';
+
+      const title = document.createElement('strong');
+      title.className = 'small';
+      title.textContent = `${pending.driveFile.name} (${formatBytes(pending.parsed.saveBytes.byteLength)})`;
+
+      const badge = document.createElement('span');
+      if (pending.match.status === 'matched') {
+        badge.className = 'badge badge--ok';
+        badge.textContent = 'Matched';
+      } else if (pending.match.status === 'ambiguous') {
+        badge.className = 'badge badge--warn';
+        badge.textContent = 'Ambiguous — pick game';
+      } else {
+        badge.className = 'badge badge--warn';
+        badge.textContent = 'Unmatched — pick game';
+      }
+
+      header.appendChild(title);
+      header.appendChild(badge);
+      card.appendChild(header);
+
+      const reason = document.createElement('div');
+      reason.className = 'muted small';
+      const shotNote = pending.parsed.screenshotPng ? ' · includes save screenshot' : '';
+      reason.textContent = `${pending.match.reason}${shotNote}`;
+      card.appendChild(reason);
+
+      const select = document.createElement('select');
+      select.className = 'drive-save-select';
+      select.setAttribute('aria-label', `Target game for ${pending.driveFile.name}`);
+
+      const skipOpt = document.createElement('option');
+      skipOpt.value = '';
+      skipOpt.textContent =
+        this.driveAvailableRoms.length === 0
+          ? '-- No ROMs in library (skip) --'
+          : '-- Select target game (or skip) --';
+      select.appendChild(skipOpt);
+
+      // Put top match candidates first, then remaining ROMs
+      const prioritizedIds = new Set(pending.match.candidates.map((c) => c.rom.id));
+      const orderedRoms = [
+        ...pending.match.candidates.map((c) => c.rom),
+        ...this.driveAvailableRoms.filter((r) => !prioritizedIds.has(r.id)),
+      ];
+
+      for (const rom of orderedRoms) {
+        const opt = document.createElement('option');
+        opt.value = rom.id;
+        opt.textContent = `${rom.title} [${rom.gameCode}]${rom.hasSave ? ' (has existing save)' : ''}`;
+        select.appendChild(opt);
+      }
+      select.value = pending.selectedRomId;
+
+      const overwriteContainer = document.createElement('div');
+      const renderOverwriteWarning = () => {
+        overwriteContainer.innerHTML = '';
+        const chosenRom = romById.get(pending.selectedRomId);
+        if (!chosenRom || !chosenRom.hasSave) return;
+
+        const box = document.createElement('div');
+        box.className = 'drive-overwrite-box';
+
+        const warnText = document.createElement('div');
+        const tsText = chosenRom.saveUpdatedAt
+          ? formatShortTimestamp(chosenRom.saveUpdatedAt)
+          : 'unknown time';
+        warnText.textContent = `Warning: "${chosenRom.title}" already has a save (updated ${tsText}). An automatic backup will be stored locally before overwriting.`;
+        box.appendChild(warnText);
+
+        const actionsRow = document.createElement('div');
+        actionsRow.className = 'row-actions';
+        const downloadExistingBtn = document.createElement('button');
+        downloadExistingBtn.type = 'button';
+        downloadExistingBtn.className = 'btn btn--secondary btn--sm';
+        downloadExistingBtn.textContent = 'Download Existing .sav';
+        downloadExistingBtn.addEventListener('click', () => {
+          void this.exportRomSaveFromLibrary(chosenRom);
+        });
+        actionsRow.appendChild(downloadExistingBtn);
+        box.appendChild(actionsRow);
+
+        const confirmLabel = document.createElement('label');
+        confirmLabel.className = 'drive-overwrite-confirm-label';
+        const confirmCheck = document.createElement('input');
+        confirmCheck.type = 'checkbox';
+        confirmCheck.checked = pending.overwriteConfirmed;
+        confirmCheck.addEventListener('change', () => {
+          pending.overwriteConfirmed = confirmCheck.checked;
+        });
+        const labelSpan = document.createElement('span');
+        labelSpan.textContent = `Confirm overwriting existing save for "${chosenRom.title}"`;
+        confirmLabel.appendChild(confirmCheck);
+        confirmLabel.appendChild(labelSpan);
+        box.appendChild(confirmLabel);
+
+        overwriteContainer.appendChild(box);
+      };
+
+      select.addEventListener('change', () => {
+        pending.selectedRomId = select.value;
+        pending.overwriteConfirmed = false;
+        renderOverwriteWarning();
+      });
+
+      card.appendChild(select);
+      renderOverwriteWarning();
+      card.appendChild(overwriteContainer);
+      container.appendChild(card);
+    });
+  }
+
+  private async confirmDriveSaveImports(): Promise<void> {
+    const romById = new Map(this.driveAvailableRoms.map((r) => [r.id, r]));
+
+    // Require explicit confirmation checkbox for any selected target that already has a save
+    for (const pending of this.drivePendingSaves) {
+      if (!pending.selectedRomId) continue;
+      const rom = romById.get(pending.selectedRomId);
+      if (rom?.hasSave && !pending.overwriteConfirmed) {
+        this.setDriveError(
+          `Please tick "Confirm overwriting existing save for ${rom.title}" (or unselect it) before importing.`,
+        );
+        return;
+      }
+    }
+
+    this.setDriveError(null);
+
+    for (const pending of this.drivePendingSaves) {
+      if (!pending.selectedRomId) {
+        this.driveSummaryEntries.push({
+          kind: 'duplicate',
+          message: `Skipped save "${pending.driveFile.name}" (no target game selected).`,
+        });
+        continue;
+      }
+
+      const targetRomId = pending.selectedRomId;
+      const res = await importSaveForLibraryRom({
+        storage: this.storage,
+        romId: targetRomId,
+        fileName: pending.driveFile.name,
+        saveBytes: pending.rawBytes,
+        validateAndNormalizeBackup: (romBytes, saveBytes) =>
+          validate_and_normalize_backup(romBytes, saveBytes),
+        // Confirmation was already checked explicitly in the review panel above
+        confirmOverwrite: () => pending.overwriteConfirmed,
+      });
+
+      if (res.ok) {
+        const notes: string[] = [];
+        if (res.restoredScreenshot) notes.push('screenshot restored');
+        if (res.backupCreated) notes.push('previous save backed up');
+        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+        this.driveSummaryEntries.push({
+          kind: 'ok',
+          message: `Imported save "${pending.driveFile.name}" into "${res.romTitle}"${suffix}`,
+          restoreRomId: res.backupCreated ? targetRomId : undefined,
+          restoreRomTitle: res.backupCreated ? res.romTitle : undefined,
+        });
+      } else {
+        this.driveSummaryEntries.push({
+          kind: 'error',
+          message: res.error,
+        });
+      }
+    }
+
+    this.drivePendingSaves = [];
+    await this.refreshLibraryUi();
+    this.renderDriveSummaryPanel();
+    this.setDriveActivePanel('summary');
+  }
+
+  private renderDriveSummaryPanel(): void {
+    const listEl = byId<HTMLUListElement>('drive-summary-list');
+    listEl.innerHTML = '';
+
+    if (this.driveSummaryEntries.length === 0) {
+      const li = document.createElement('li');
+      li.className = 'drive-summary-item';
+      li.textContent = 'No files were imported.';
+      listEl.appendChild(li);
+      return;
+    }
+
+    for (const entry of this.driveSummaryEntries) {
+      const li = document.createElement('li');
+      li.className = `drive-summary-item drive-summary-item--${entry.kind}`;
+
+      const msg = document.createElement('span');
+      msg.textContent = entry.message;
+      li.appendChild(msg);
+
+      if (entry.restoreRomId && entry.restoreRomTitle) {
+        const romId = entry.restoreRomId;
+        const romTitle = entry.restoreRomTitle;
+        const undoBtn = document.createElement('button');
+        undoBtn.type = 'button';
+        undoBtn.className = 'btn btn--ghost btn--sm';
+        undoBtn.textContent = 'Undo / Restore Prev .sav';
+        undoBtn.addEventListener('click', async () => {
+          const restored = await restorePreOverwriteSaveBackup(this.storage, romId);
+          if (!restored.ok) {
+            this.showToast(restored.error, 'error');
+            return;
+          }
+          undoBtn.disabled = true;
+          undoBtn.textContent = 'Restored';
+          await this.refreshLibraryUi();
+          this.showToast(`Restored previous .sav for ${romTitle}.`, 'success');
+        });
+        li.appendChild(undoBtn);
+      }
+
+      listEl.appendChild(li);
+    }
   }
 
   private updateSettingsGamepadStatus(): void {
@@ -1878,13 +3126,150 @@ class RustBoyAdvanceApp {
       });
     }
 
-    // ROM input
+    // Google Drive import button on Library screen
+    byId('btn-open-drive-import').addEventListener('click', () => {
+      this.openDriveModal();
+    });
+
+    // Google Drive modal controls
+    byId('btn-close-drive-modal').addEventListener('click', () => this.closeDriveModal());
+    byId('btn-drive-done').addEventListener('click', () => this.closeDriveModal());
+    byId('drive-modal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget && !this.driveImportAbort) {
+        this.closeDriveModal();
+      }
+    });
+
+    byId('btn-drive-connect').addEventListener('click', () => {
+      void this.connectGoogleDrive(false);
+    });
+    byId('btn-drive-switch-account').addEventListener('click', () => {
+      void this.connectGoogleDrive(true);
+    });
+    byId('btn-drive-disconnect').addEventListener('click', () => {
+      void this.disconnectGoogleDrive();
+    });
+    byId('btn-drive-setup-save').addEventListener('click', () => {
+      const input = byId<HTMLInputElement>('drive-setup-client-id-input');
+      void this.saveGoogleClientIdSetting(input.value);
+    });
+
+    byId<HTMLFormElement>('drive-search-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = byId<HTMLInputElement>('drive-search-input').value.trim();
+      this.driveSearchQuery = q;
+      byId('btn-drive-clear-search').hidden = q.length === 0;
+      void this.loadDriveCurrentView();
+    });
+    byId('btn-drive-clear-search').addEventListener('click', () => {
+      this.driveSearchQuery = '';
+      byId<HTMLInputElement>('drive-search-input').value = '';
+      byId('btn-drive-clear-search').hidden = true;
+      void this.loadDriveCurrentView();
+    });
+    byId('btn-drive-back').addEventListener('click', () => {
+      if (this.driveSearchQuery) {
+        this.driveSearchQuery = '';
+        byId<HTMLInputElement>('drive-search-input').value = '';
+        byId('btn-drive-clear-search').hidden = true;
+        void this.loadDriveCurrentView();
+        return;
+      }
+      if (this.driveFolderStack.length > 1) {
+        this.driveFolderStack.pop();
+        void this.loadDriveCurrentView();
+      }
+    });
+    byId('btn-drive-refresh').addEventListener('click', () => {
+      void this.loadDriveCurrentView();
+    });
+    byId('btn-drive-load-more').addEventListener('click', () => {
+      void this.loadDriveCurrentView(true);
+    });
+    byId('btn-drive-clear-selection').addEventListener('click', () => {
+      this.driveSelectedItems.clear();
+      this.renderDriveFileList();
+    });
+    byId('btn-drive-import-selected').addEventListener('click', () => {
+      void this.importSelectedDriveItems();
+    });
+    byId('btn-drive-cancel-import').addEventListener('click', () => {
+      this.driveImportAbort?.abort();
+    });
+    byId('btn-drive-confirm-saves').addEventListener('click', () => {
+      void this.confirmDriveSaveImports();
+    });
+    byId('btn-drive-skip-saves').addEventListener('click', () => {
+      for (const pending of this.drivePendingSaves) {
+        this.driveSummaryEntries.push({
+          kind: 'duplicate',
+          message: `Skipped save "${pending.driveFile.name}".`,
+        });
+      }
+      this.drivePendingSaves = [];
+      this.renderDriveSummaryPanel();
+      this.setDriveActivePanel('summary');
+    });
+    byId('btn-drive-browse-more').addEventListener('click', () => {
+      if (this.driveModalMode !== 'drive') {
+        this.closeDriveModal();
+        return;
+      }
+      this.setDriveError(null);
+      this.renderDriveModalChrome();
+      if (this.driveAuth.isConnected()) {
+        void this.loadDriveCurrentView();
+      }
+    });
+
+    // Settings Google Drive OAuth Client ID controls
+    byId('btn-save-google-client-id').addEventListener('click', () => {
+      const input = byId<HTMLInputElement>('setting-google-client-id');
+      void this.saveGoogleClientIdSetting(input.value);
+    });
+    byId('btn-clear-google-client-id').addEventListener('click', () => {
+      void this.saveGoogleClientIdSetting('');
+    });
+    byId('btn-settings-drive-disconnect').addEventListener('click', () => {
+      void this.disconnectGoogleDrive();
+    });
+
+    // Local save overwrite confirmation modal
+    byId('btn-save-overwrite-download').addEventListener('click', () => {
+      const ctx = this.pendingOverwriteContext;
+      if (!ctx) return;
+      const safeName = buildSaveFileName(ctx.romTitle, 'backup');
+      triggerBinaryDownload(ctx.existingSaveBytes, safeName);
+      this.showToast(`Downloaded backup ${safeName}`, 'success');
+    });
+    byId('btn-save-overwrite-cancel').addEventListener('click', () => {
+      this.finishLocalSaveOverwriteModal(false);
+    });
+    byId('btn-save-overwrite-confirm').addEventListener('click', () => {
+      this.finishLocalSaveOverwriteModal(true);
+    });
+    byId('save-overwrite-modal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        this.finishLocalSaveOverwriteModal(false);
+      }
+    });
+
+    // ROM input (multi-select; also accepts .sav / save-bundle .zip via native iOS Files / Drive / iCloud)
     const romInput = byId<HTMLInputElement>('rom-file-input');
     romInput.addEventListener('change', () => {
       if (romInput.files) {
-        void this.handleRomFilesSelected(romInput.files);
+        void this.handleRomFilesSelected(romInput.files, 'rom-or-save');
       }
       romInput.value = '';
+    });
+
+    // Batch Save Import input (multi-select .sav / save-bundle .zip via native iOS Files / Drive / iCloud)
+    const batchSavInput = byId<HTMLInputElement>('library-batch-import-sav-input');
+    batchSavInput.addEventListener('change', () => {
+      if (batchSavInput.files) {
+        void this.handleRomFilesSelected(batchSavInput.files, 'save-only');
+      }
+      batchSavInput.value = '';
     });
 
     // Drag-and-drop ROMs on library card
@@ -2077,9 +3462,22 @@ class RustBoyAdvanceApp {
       void this.persistSettings();
     });
 
-    // Escape exits fullscreen (and native fullscreenchange syncs state)
+    // Escape closes active modals or exits fullscreen (and native fullscreenchange syncs state)
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && byId('settings-modal').hidden) {
+      if (e.key !== 'Escape') return;
+      if (!byId('save-overwrite-modal').hidden) {
+        e.preventDefault();
+        this.finishLocalSaveOverwriteModal(false);
+        return;
+      }
+      if (!byId('drive-modal').hidden) {
+        if (!this.driveImportAbort) {
+          e.preventDefault();
+          this.closeDriveModal();
+        }
+        return;
+      }
+      if (byId('settings-modal').hidden) {
         if (this.fullscreen.handleEscapeKey()) {
           e.preventDefault();
         }
@@ -2127,6 +3525,10 @@ class RustBoyAdvanceApp {
     // In-game save actions
     byId('btn-export-sav').addEventListener('click', () => {
       void this.exportCurrentSave();
+    });
+
+    byId('btn-export-save-bundle').addEventListener('click', () => {
+      void this.exportCurrentSaveBundle();
     });
 
     const importSavInput = byId<HTMLInputElement>('import-sav-input');

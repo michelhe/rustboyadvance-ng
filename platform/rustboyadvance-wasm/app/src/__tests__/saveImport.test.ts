@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { encodeRgb24ToPng } from '../pngEncoder';
+import { buildSaveBundleZip } from '../saveBundle';
 import {
   importSaveForLibraryRom,
   importSaveIntoActiveGame,
+  restorePreOverwriteSaveBackup,
   type SaveEmulatorLike,
 } from '../saveImport';
 import { MemoryStorage } from '../storage';
@@ -264,5 +267,135 @@ describe('.sav import validation, normalization, and no-overwrite guarantees', (
 
     const stored = await storage.getSave('BPEE-12345678');
     expect(new Uint8Array(stored!.bytes)).toEqual(existingSave);
+  });
+
+  it('prompts before overwriting an existing save, creates a restorable backup, and respects cancellation', async () => {
+    const { storage, existingSave } = await seedStorageWithRomAndSave();
+    const newSave = new Uint8Array(128 * 1024).fill(0x33);
+    newSave[0] = 0xbe;
+    newSave[1] = 0xef;
+
+    // 1. User declines overwrite -> existing save untouched and no backup created
+    const cancelRes = await importSaveForLibraryRom({
+      storage,
+      romId: 'BPEE-12345678',
+      fileName: 'replacement.sav',
+      saveBytes: newSave,
+      validateAndNormalizeBackup: (_rom, save) => save,
+      confirmOverwrite: (ctx) => {
+        expect(ctx.romTitle).toBe('POKEMON EMER');
+        expect(ctx.existingSaveBytes).toEqual(existingSave);
+        return false;
+      },
+    });
+    expect(cancelRes.ok).toBe(false);
+    if (!cancelRes.ok) expect(cancelRes.cancelled).toBe(true);
+    expect(new Uint8Array((await storage.getSave('BPEE-12345678'))!.bytes)).toEqual(existingSave);
+    expect(await storage.getSaveBackup('BPEE-12345678')).toBeNull();
+
+    // 2. User confirms overwrite -> backup stored automatically, new save written, and backup is restorable
+    const okRes = await importSaveForLibraryRom({
+      storage,
+      romId: 'BPEE-12345678',
+      fileName: 'replacement.sav',
+      saveBytes: newSave,
+      validateAndNormalizeBackup: (_rom, save) => save,
+      confirmOverwrite: () => true,
+    });
+    expect(okRes.ok).toBe(true);
+    if (!okRes.ok) return;
+    expect(okRes.overwritten).toBe(true);
+    expect(okRes.backupCreated).toBe(true);
+    expect(new Uint8Array((await storage.getSave('BPEE-12345678'))!.bytes)).toEqual(newSave);
+
+    const backup = await storage.getSaveBackup('BPEE-12345678');
+    expect(backup).not.toBeNull();
+    expect(new Uint8Array(backup!.bytes)).toEqual(existingSave);
+
+    // 3. Restoring pre-overwrite backup brings back exact original bytes
+    const restored = await restorePreOverwriteSaveBackup(storage, 'BPEE-12345678');
+    expect(restored.ok).toBe(true);
+    expect(new Uint8Array((await storage.getSave('BPEE-12345678'))!.bytes)).toEqual(existingSave);
+    expect(await storage.getSaveBackup('BPEE-12345678')).toBeNull();
+  });
+
+  it('rolls back existing save and reports loud error if storage.putSave fails during overwrite', async () => {
+    const { storage, existingSave } = await seedStorageWithRomAndSave();
+    const newSave = new Uint8Array(128 * 1024).fill(0x77);
+    const realPutSave = storage.putSave.bind(storage);
+    let attempts = 0;
+
+    storage.putSave = async (romId, bytes) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('QuotaExceededError');
+      }
+      return realPutSave(romId, bytes);
+    };
+
+    const failRes = await importSaveForLibraryRom({
+      storage,
+      romId: 'BPEE-12345678',
+      fileName: 'incoming.sav',
+      saveBytes: newSave,
+      validateAndNormalizeBackup: (_rom, save) => save,
+      confirmOverwrite: () => true,
+    });
+    expect(failRes.ok).toBe(false);
+    if (!failRes.ok) expect(failRes.error).toContain('QuotaExceededError');
+
+    // Rollback + pre-overwrite backup both preserve the original save
+    expect(new Uint8Array((await storage.getSave('BPEE-12345678'))!.bytes)).toEqual(existingSave);
+    const backup = await storage.getSaveBackup('BPEE-12345678');
+    expect(new Uint8Array(backup!.bytes)).toEqual(existingSave);
+  });
+
+  it('imports a save-bundle .zip restoring both .sav bytes and screenshot sidecar metadata', async () => {
+    const { storage } = await seedStorageWithRomAndSave();
+    const bundledSav = new Uint8Array(128 * 1024).fill(0x42);
+    const rgb = new Uint8Array(240 * 160 * 3).fill(0x88);
+    const png = await encodeRgb24ToPng(rgb, 240, 160);
+
+    const zipBytes = await buildSaveBundleZip({
+      romId: 'BPEE-12345678',
+      romTitle: 'POKEMON EMER',
+      gameCode: 'BPEE',
+      saveBytes: bundledSav,
+      saveUpdatedAt: 1700001234000,
+      screenshotPng: png,
+      screenshotWidth: 240,
+      screenshotHeight: 160,
+    });
+
+    const res = await importSaveForLibraryRom({
+      storage,
+      romId: 'BPEE-12345678',
+      fileName: 'POKEMON_EMER_save.zip',
+      saveBytes: zipBytes,
+      validateAndNormalizeBackup: (_rom, save) => save,
+      confirmOverwrite: () => true,
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.restoredScreenshot).toBe(true);
+    expect(new Uint8Array((await storage.getSave('BPEE-12345678'))!.bytes)).toEqual(bundledSav);
+    const meta = await storage.getSaveMetadata('BPEE-12345678');
+    expect(meta?.screenshotPng).toEqual(png);
+    expect(meta?.width).toBe(240);
+    expect(meta?.height).toBe(160);
+
+    // Subsequent plain .sav import clears stale screenshot sidecar cleanly
+    const plainRes = await importSaveForLibraryRom({
+      storage,
+      romId: 'BPEE-12345678',
+      fileName: 'plain_emerald.sav',
+      saveBytes: new Uint8Array(128 * 1024).fill(0x11),
+      validateAndNormalizeBackup: (_rom, save) => save,
+      confirmOverwrite: () => true,
+    });
+    expect(plainRes.ok).toBe(true);
+    if (plainRes.ok) expect(plainRes.restoredScreenshot).toBe(false);
+    expect(await storage.getSaveMetadata('BPEE-12345678')).toBeNull();
   });
 });

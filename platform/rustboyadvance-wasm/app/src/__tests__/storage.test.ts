@@ -1,10 +1,114 @@
 import { describe, expect, it } from 'vitest';
 import {
   createDefaultSettings,
+  IndexedDbStorage,
   MemoryStorage,
   normalizeSettings,
   parseLegacyBiosLocalStorage,
 } from '../storage';
+
+/**
+ * Minimal in-memory IDBFactory mock that models schema version upgrades (`onupgradeneeded`),
+ * object store creation, and transactions so we can test v1 -> v2 IndexedDB upgrades deterministically.
+ */
+function createMockIdbFactory(initialVersion = 0) {
+  let currentVersion = initialVersion;
+  const stores = new Map<string, { keyPath: string; data: Map<string, unknown> }>();
+
+  const makeStoreNames = () =>
+    ({
+      contains: (name: string) => stores.has(name),
+    }) as unknown as DOMStringList;
+
+  const makeReq = <T>(compute: () => T): IDBRequest<T> => {
+    const req = {
+      result: undefined as unknown as T,
+      error: null as DOMException | null,
+      onsuccess: null as null | ((ev: Event) => void),
+      onerror: null as null | ((ev: Event) => void),
+    };
+    queueMicrotask(() => {
+      try {
+        req.result = compute();
+        req.onsuccess?.(new Event('success'));
+      } catch (err) {
+        req.error = err as DOMException;
+        req.onerror?.(new Event('error'));
+      }
+    });
+    return req as unknown as IDBRequest<T>;
+  };
+
+  const db = {
+    get objectStoreNames() {
+      return makeStoreNames();
+    },
+    createObjectStore(name: string, opts: { keyPath: string }) {
+      if (!stores.has(name)) {
+        stores.set(name, { keyPath: opts.keyPath, data: new Map() });
+      }
+      return {} as IDBObjectStore;
+    },
+    transaction(storeNames: string | string[]) {
+      const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+      const tx = {
+        oncomplete: null as null | ((ev: Event) => void),
+        onerror: null as null | ((ev: Event) => void),
+        onabort: null as null | ((ev: Event) => void),
+        error: null,
+        objectStore(name: string) {
+          if (!names.includes(name) || !stores.has(name)) {
+            throw new Error(`Missing object store: ${name}`);
+          }
+          const store = stores.get(name)!;
+          return {
+            get: (key: string) => makeReq(() => store.data.get(key)),
+            getAll: () => makeReq(() => Array.from(store.data.values())),
+            put: (value: Record<string, unknown>) =>
+              makeReq(() => {
+                const key = String(value[store.keyPath]);
+                store.data.set(key, value);
+                return key;
+              }),
+            delete: (key: string) =>
+              makeReq(() => {
+                store.data.delete(key);
+                return undefined;
+              }),
+          };
+        },
+      };
+      // Complete transaction after queued store microtasks finish
+      setTimeout(() => {
+        tx.oncomplete?.(new Event('complete'));
+      }, 0);
+      return tx as unknown as IDBTransaction;
+    },
+  } as unknown as IDBDatabase;
+
+  const factory = {
+    open(_name: string, version?: number) {
+      const targetVersion = version ?? 1;
+      const req = {
+        result: db,
+        error: null,
+        onupgradeneeded: null as null | ((ev: IDBVersionChangeEvent) => void),
+        onsuccess: null as null | ((ev: Event) => void),
+        onerror: null as null | ((ev: Event) => void),
+      };
+      queueMicrotask(() => {
+        if (targetVersion > currentVersion) {
+          currentVersion = targetVersion;
+          req.onupgradeneeded?.({} as IDBVersionChangeEvent);
+        }
+        req.onsuccess?.(new Event('success'));
+      });
+      return req as unknown as IDBOpenDBRequest;
+    },
+  } as unknown as IDBFactory;
+
+  return { factory, stores, getVersion: () => currentVersion };
+}
 
 describe('storage & legacy migration helpers', () => {
   it('migrates legacy localStorage biosCached and skipBios into storage', async () => {
@@ -99,5 +203,104 @@ describe('storage & legacy migration helpers', () => {
     const loaded = await storage.getSettings();
     expect(loaded.rewindEnabled).toBe(false);
     expect(loaded.rewindSpeed).toBe(4);
+  });
+
+  it('non-destructively upgrades IndexedDB v1 -> v2 and supports saveMetadata & saveBackups CRUD', async () => {
+    const mockIdb = createMockIdbFactory(1);
+    // Pre-populate v1 stores as if an existing user already had ROMs and raw .sav bytes stored
+    const existingRawSav = new Uint8Array([0x10, 0x20, 0x30, 0x40]);
+    mockIdb.stores.set('bios', { keyPath: 'key', data: new Map() });
+    mockIdb.stores.set('roms', {
+      keyPath: 'id',
+      data: new Map([
+        [
+          'BPEE-0001',
+          {
+            id: 'BPEE-0001',
+            title: 'POKEMON EMER',
+            gameCode: 'BPEE',
+            fileName: 'emerald.gba',
+            bytes: new Uint8Array([1, 2, 3, 4]).buffer,
+            size: 4,
+            addedAt: 100,
+            lastPlayedAt: 200,
+          },
+        ],
+      ]),
+    });
+    mockIdb.stores.set('saves', {
+      keyPath: 'romId',
+      data: new Map([
+        [
+          'BPEE-0001',
+          {
+            romId: 'BPEE-0001',
+            bytes: existingRawSav.slice().buffer,
+            updatedAt: 5000,
+          },
+        ],
+      ]),
+    });
+    mockIdb.stores.set('savestates', { keyPath: 'key', data: new Map() });
+    mockIdb.stores.set('settings', { keyPath: 'key', data: new Map() });
+
+    const idbStorage = new IndexedDbStorage(mockIdb.factory, 'test-upgrade-db');
+
+    // Opening triggers v1 -> v2 upgrade without touching existing saves
+    const saveBefore = await idbStorage.getSave('BPEE-0001');
+    expect(mockIdb.getVersion()).toBe(2);
+    expect(mockIdb.stores.has('saveMetadata')).toBe(true);
+    expect(mockIdb.stores.has('saveBackups')).toBe(true);
+    expect(new Uint8Array(saveBefore!.bytes)).toEqual(existingRawSav);
+
+    // Sidecar save screenshot metadata CRUD
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7]);
+    await idbStorage.putSaveMetadata('BPEE-0001', pngBytes, 240, 160, 6000);
+    const loadedMeta = await idbStorage.getSaveMetadata('BPEE-0001');
+    expect(loadedMeta?.width).toBe(240);
+    expect(loadedMeta?.height).toBe(160);
+    expect(loadedMeta?.updatedAt).toBe(6000);
+    expect(loadedMeta?.screenshotPng).toEqual(pngBytes);
+
+    // Pre-overwrite backup CRUD
+    await idbStorage.putSaveBackup('BPEE-0001', existingRawSav, 'new_emerald.sav', 7000);
+    const backup = await idbStorage.getSaveBackup('BPEE-0001');
+    expect(new Uint8Array(backup!.bytes)).toEqual(existingRawSav);
+    expect(backup?.replacedByFileName).toBe('new_emerald.sav');
+
+    // listRoms surfaces sidecar screenshot + backup flags cleanly
+    const roms = await idbStorage.listRoms();
+    expect(roms).toHaveLength(1);
+    expect(roms[0].hasSave).toBe(true);
+    expect(roms[0].saveScreenshotPng).toEqual(pngBytes);
+    expect(roms[0].hasPreOverwriteBackup).toBe(true);
+
+    // Raw .sav bytes remain 100% untouched
+    const saveAfter = await idbStorage.getSave('BPEE-0001');
+    expect(new Uint8Array(saveAfter!.bytes)).toEqual(existingRawSav);
+
+    // Deleting save cleans up sidecar screenshot metadata too
+    await idbStorage.deleteSave('BPEE-0001');
+    expect(await idbStorage.getSave('BPEE-0001')).toBeNull();
+    expect(await idbStorage.getSaveMetadata('BPEE-0001')).toBeNull();
+
+    // Deleting ROM cleans up remaining backup record too
+    await idbStorage.deleteRom('BPEE-0001');
+    expect(await idbStorage.getSaveBackup('BPEE-0001')).toBeNull();
+  });
+
+  it('persists and normalizes googleDriveClientId setting', async () => {
+    const normalized = normalizeSettings({
+      googleDriveClientId: '  12345-abc.apps.googleusercontent.com  ',
+    });
+    expect(normalized.googleDriveClientId).toBe('12345-abc.apps.googleusercontent.com');
+
+    const storage = new MemoryStorage();
+    await storage.saveSettings({
+      ...createDefaultSettings(),
+      googleDriveClientId: '99999-xyz.apps.googleusercontent.com',
+    });
+    const loaded = await storage.getSettings();
+    expect(loaded.googleDriveClientId).toBe('99999-xyz.apps.googleusercontent.com');
   });
 });
