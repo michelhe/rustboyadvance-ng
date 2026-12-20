@@ -26,6 +26,81 @@ const METHOD_DEFLATE = 8;
 
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
+/**
+ * Returns true for macOS Finder archive metadata entries (`__MACOSX/...` or AppleDouble `._*`)
+ * that should be ignored when inspecting or extracting `.gba` / `.sav` entries from a ZIP.
+ */
+export function isMacOsZipJunkEntry(entryName: string): boolean {
+  const normalized = entryName.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (normalized.startsWith('__MACOSX/') || normalized.includes('/__MACOSX/')) {
+    return true;
+  }
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+  return base.startsWith('._');
+}
+
+/**
+ * Fast, header-only Central Directory listing (zero decompression).
+ * Safe to call on 32 MB+ ROM `.zip` archives without inflating entries in JavaScript.
+ */
+export function listZipEntryNames(
+  bytes: Uint8Array,
+  options: { maxEntries?: number; ignoreMacOsJunk?: boolean } = {},
+): string[] {
+  const maxEntries = options.maxEntries ?? 1024;
+  const ignoreMacOsJunk = options.ignoreMacOsJunk ?? true;
+
+  if (bytes.byteLength < 22) {
+    throw new Error('Invalid ZIP archive: file is too small.');
+  }
+
+  const eocdOffset = findEocdOffset(bytes);
+  if (eocdOffset < 0) {
+    throw new Error('Invalid ZIP archive: End of Central Directory record not found.');
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const entryCount = view.getUint16(eocdOffset + 10, true);
+  const centralSize = view.getUint32(eocdOffset + 12, true);
+  const centralOffset = view.getUint32(eocdOffset + 16, true);
+
+  if (entryCount > maxEntries) {
+    throw new Error(`ZIP archive contains too many entries (${entryCount}, limit ${maxEntries}).`);
+  }
+  if (centralOffset + centralSize > eocdOffset) {
+    throw new Error('Invalid ZIP archive: Central Directory exceeds file bounds.');
+  }
+
+  const names: string[] = [];
+  let cursor = centralOffset;
+  for (let i = 0; i < entryCount; i++) {
+    if (cursor + 46 > centralOffset + centralSize) {
+      throw new Error('Invalid ZIP archive: truncated Central Directory header.');
+    }
+    if (view.getUint32(cursor, true) !== CENTRAL_HEADER_SIGNATURE) {
+      throw new Error('Invalid ZIP archive: corrupt Central Directory signature.');
+    }
+
+    const nameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd + extraLen + commentLen > centralOffset + centralSize) {
+      throw new Error('Invalid ZIP archive: Central Directory entry extends past directory end.');
+    }
+
+    const name = textDecoder.decode(bytes.subarray(nameStart, nameEnd));
+    cursor = nameEnd + extraLen + commentLen;
+
+    if (name.endsWith('/')) continue;
+    if (ignoreMacOsJunk && isMacOsZipJunkEntry(name)) continue;
+    names.push(name);
+  }
+
+  return names;
+}
+
 async function inflateRaw(compressed: Uint8Array, maxBytes: number): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('This browser does not support DEFLATE ZIP decompression (DecompressionStream).');

@@ -158,8 +158,15 @@ interface BatchImportSummaryEntry {
 }
 
 async function readFileBytes(file: File): Promise<Uint8Array> {
-  const buf = await file.arrayBuffer();
-  return new Uint8Array(buf);
+  try {
+    const buf = await file.arrayBuffer();
+    return new Uint8Array(buf);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Browser could not read "${file.name}" (${detail}). If selected from Google Drive or iCloud Drive on iOS, download it locally in the Files app first and try again.`,
+    );
+  }
 }
 
 class RustBoyAdvanceApp {
@@ -1234,16 +1241,16 @@ class RustBoyAdvanceApp {
     const list = Array.from(files);
     if (list.length === 0) return;
 
-    const payloads: Array<{ name: string; bytes: Uint8Array }> = [];
+    const payloads: Array<{ name: string; bytes: Uint8Array; mimeType?: string }> = [];
     const readErrors: Array<{ fileName: string; error: string }> = [];
     for (const file of list) {
       try {
         const rawBytes = await readFileBytes(file);
-        payloads.push({ name: file.name, bytes: rawBytes });
+        payloads.push({ name: file.name, bytes: rawBytes, mimeType: file.type });
       } catch (err) {
         readErrors.push({
           fileName: file.name,
-          error: `Could not read "${file.name}": ${String(err)}`,
+          error: err instanceof Error ? err.message : `Could not read "${file.name}": ${String(err)}`,
         });
       }
     }
@@ -2445,12 +2452,14 @@ class RustBoyAdvanceApp {
       void this.checkForAppUpdate();
     });
 
-    // BIOS inputs
+    // BIOS inputs — reset input.value ONLY after async read finishes so iOS FileProvider handles stay alive
     for (const id of ['bios-file-input', 'bios-replace-input']) {
       const input = byId<HTMLInputElement>(id);
       input.addEventListener('change', () => {
-        void this.handleBiosSelected(input.files?.[0]);
-        input.value = '';
+        const selected = input.files?.[0];
+        void this.handleBiosSelected(selected).finally(() => {
+          input.value = '';
+        });
       });
     }
 
@@ -2498,21 +2507,24 @@ class RustBoyAdvanceApp {
     });
 
     // ROM input (multi-select; works with iOS Files picker across iCloud Drive, Google Drive & SMB shares)
+    // Reset input.value in finally AFTER async read completes so iOS Safari keeps FileProvider handles valid.
     const romInput = byId<HTMLInputElement>('rom-file-input');
     romInput.addEventListener('change', () => {
-      if (romInput.files) {
-        void this.handleRomFilesSelected(romInput.files, 'rom-or-save');
-      }
-      romInput.value = '';
+      const selected = romInput.files ? Array.from(romInput.files) : [];
+      if (selected.length === 0) return;
+      void this.handleRomFilesSelected(selected, 'rom-or-save').finally(() => {
+        romInput.value = '';
+      });
     });
 
     // Batch Save Import input (multi-select .sav / save-bundle .zip via native Files picker)
     const batchSavInput = byId<HTMLInputElement>('library-batch-import-sav-input');
     batchSavInput.addEventListener('change', () => {
-      if (batchSavInput.files) {
-        void this.handleRomFilesSelected(batchSavInput.files, 'save-only');
-      }
-      batchSavInput.value = '';
+      const selected = batchSavInput.files ? Array.from(batchSavInput.files) : [];
+      if (selected.length === 0) return;
+      void this.handleRomFilesSelected(selected, 'save-only').finally(() => {
+        batchSavInput.value = '';
+      });
     });
 
     // Drag-and-drop ROMs on library card
@@ -2542,10 +2554,13 @@ class RustBoyAdvanceApp {
       const targetId = this.pendingImportSaveRomId;
       this.pendingImportSaveRomId = null;
       const selectedFile = libSavInput.files?.[0];
-      libSavInput.value = '';
-      if (selectedFile) {
-        void this.importSaveIntoLibraryRom(targetId, selectedFile);
+      if (!selectedFile) {
+        libSavInput.value = '';
+        return;
       }
+      void this.importSaveIntoLibraryRom(targetId, selectedFile).finally(() => {
+        libSavInput.value = '';
+      });
     });
 
     // Player HUD buttons
@@ -2775,10 +2790,13 @@ class RustBoyAdvanceApp {
     const importSavInput = byId<HTMLInputElement>('import-sav-input');
     importSavInput.addEventListener('change', () => {
       const selectedFile = importSavInput.files?.[0];
-      importSavInput.value = '';
-      if (selectedFile) {
-        void this.importSaveIntoCurrentGame(selectedFile);
+      if (!selectedFile) {
+        importSavInput.value = '';
+        return;
       }
+      void this.importSaveIntoCurrentGame(selectedFile).finally(() => {
+        importSavInput.value = '';
+      });
     });
 
     byId('btn-soft-reset').addEventListener('click', () => {

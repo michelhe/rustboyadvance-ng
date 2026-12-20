@@ -1,6 +1,6 @@
 import { buildSaveFileName, isZipBytes } from './romUtils';
 import { buildZipArchive, type ZipEntryInput } from './zipBuilder';
-import { readZipEntries } from './zipReader';
+import { isMacOsZipJunkEntry, listZipEntryNames, readZipEntries } from './zipReader';
 
 export const SAVE_BUNDLE_FORMAT_VERSION = 1;
 export const SAVE_META_FILE_NAME = 'save-meta.json';
@@ -185,21 +185,18 @@ function parseMetaJsonSafe(bytes: Uint8Array): SaveBundleMetadataJson | null {
 }
 
 /**
- * Inspects a ZIP byte buffer to quickly check whether it contains a `.sav` entry
- * (as opposed to a `.gba` ROM archive).
+ * Inspects a ZIP byte buffer via its Central Directory (zero decompression, ignoring
+ * macOS `__MACOSX/` and `._*` junk entries) to determine whether it contains a `.gba` ROM
+ * or a `.sav` save bundle.
  */
 export async function inspectZipContentKind(
   bytes: Uint8Array,
 ): Promise<'rom' | 'save-bundle' | 'unknown'> {
   if (!isZipBytes(bytes)) return 'unknown';
   try {
-    const entries = await readZipEntries(bytes, {
-      maxEntries: 64,
-      maxTotalUncompressedBytes: 64 * 1024 * 1024,
-      verifyCrc: false,
-    });
-    const hasGba = entries.some((e) => /\.gba$/i.test(e.name));
-    const hasSav = entries.some((e) => /\.sav$/i.test(e.name));
+    const names = listZipEntryNames(bytes, { maxEntries: 512, ignoreMacOsJunk: true });
+    const hasGba = names.some((name) => /\.gba$/i.test(baseName(name).trim()));
+    const hasSav = names.some((name) => /\.sav$/i.test(baseName(name).trim()));
     if (hasGba && !hasSav) return 'rom';
     if (hasSav && !hasGba) return 'save-bundle';
     if (hasGba) return 'rom';
@@ -230,14 +227,15 @@ export async function parseSaveFileOrBundle(
     };
   }
 
-  const entries = await readZipEntries(bytes, {
+  const allEntries = await readZipEntries(bytes, {
     maxEntries: 64,
     maxTotalUncompressedBytes: MAX_SAVE_BUNDLE_BYTES,
     verifyCrc: true,
   });
+  const entries = allEntries.filter((e) => !isMacOsZipJunkEntry(e.name));
 
-  const savEntries = entries.filter((e) => /\.sav$/i.test(baseName(e.name)));
-  const gbaEntries = entries.filter((e) => /\.gba$/i.test(baseName(e.name)));
+  const savEntries = entries.filter((e) => /\.sav$/i.test(baseName(e.name).trim()));
+  const gbaEntries = entries.filter((e) => /\.gba$/i.test(baseName(e.name).trim()));
 
   if (savEntries.length === 0) {
     if (gbaEntries.length > 0) {
