@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import indexHtml from '../../index.html?raw';
-import { matchSaveToLibraryRoms } from '../driveImportHelpers';
+import { matchSaveToLibraryRoms } from '../libraryImportHelpers';
 import { processLocalFilesBatch } from '../localFileImport';
 import { encodeRgb24ToPng } from '../pngEncoder';
 import { GBA_HEADER_FIXED_VALUE, GBA_HEADER_FIXED_VALUE_OFFSET } from '../romUtils';
@@ -40,10 +40,12 @@ describe('Native iOS Files picker attributes (no accept grey-out trap) & multi-f
     expect(batchSavInputTag).toBeDefined();
     expect(batchSavInputTag).toMatch(/\bmultiple\b/i);
 
-    // Drag-and-drop container and iOS Files provider hint remain intact
+    // Drag-and-drop container and iOS Files provider hints (iCloud, Google Drive, SMB/TrueNAS)
     expect(html).toContain('id="rom-library-card" class="card drop-target"');
     expect(html).toContain('iCloud Drive');
     expect(html).toContain('Google Drive');
+    expect(html).toContain('SMB');
+    expect(html).toContain('TrueNAS');
   });
 
   it('handles mixed multi-file selection / drag-and-drop (.gba + .sav + .zip) importing ROMs first and matching saves', async () => {

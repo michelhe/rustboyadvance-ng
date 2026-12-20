@@ -73,8 +73,6 @@ jobs:
 
       - name: Build Vite PWA bundle
         working-directory: platform/rustboyadvance-wasm/app
-        env:
-          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
         run: npm run build
 
       - name: Verify PWA build output

@@ -288,19 +288,4 @@ describe('storage & legacy migration helpers', () => {
     await idbStorage.deleteRom('BPEE-0001');
     expect(await idbStorage.getSaveBackup('BPEE-0001')).toBeNull();
   });
-
-  it('persists and normalizes googleDriveClientId setting', async () => {
-    const normalized = normalizeSettings({
-      googleDriveClientId: '  12345-abc.apps.googleusercontent.com  ',
-    });
-    expect(normalized.googleDriveClientId).toBe('12345-abc.apps.googleusercontent.com');
-
-    const storage = new MemoryStorage();
-    await storage.saveSettings({
-      ...createDefaultSettings(),
-      googleDriveClientId: '99999-xyz.apps.googleusercontent.com',
-    });
-    const loaded = await storage.getSettings();
-    expect(loaded.googleDriveClientId).toBe('99999-xyz.apps.googleusercontent.com');
-  });
 });

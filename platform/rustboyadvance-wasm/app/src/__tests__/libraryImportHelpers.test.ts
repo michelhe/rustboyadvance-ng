@@ -3,7 +3,7 @@ import {
   importRomWithDeduplication,
   matchSaveToLibraryRoms,
   normalizeMatchKey,
-} from '../driveImportHelpers';
+} from '../libraryImportHelpers';
 import { GBA_HEADER_FIXED_VALUE, GBA_HEADER_FIXED_VALUE_OFFSET } from '../romUtils';
 import { MemoryStorage, type RomMetadata } from '../storage';
 
@@ -61,7 +61,7 @@ describe('ROM deduplication & .sav library matching', () => {
     // Re-importing the same ROM under a different filename is detected as a duplicate
     const second = await importRomWithDeduplication({
       storage,
-      fileName: 'emerald_copy_from_drive.gba',
+      fileName: 'emerald_copy_from_files.gba',
       rawBytes: romBytes.slice(),
       extractRom: (b) => b,
       parseRomHeader: () => ({ gameTitle: 'POKEMON EMER', gameCode: 'BPEE' }),

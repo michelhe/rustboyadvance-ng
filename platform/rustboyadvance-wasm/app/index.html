@@ -113,21 +113,18 @@
             <h2>2. Game Library</h2>
             <p class="muted">
               Add <code>.gba</code>, <code>.zip</code>, or <code>.sav</code> files (multi-select &amp; drag-and-drop supported).
-              On iOS/iPadOS, the native Files picker can also browse <strong>iCloud Drive</strong> and <strong>Google Drive</strong> (when the Drive app is installed).
+              On iOS/iPadOS, the native Files picker works directly with <strong>iCloud Drive</strong>, <strong>Google Drive</strong> (when the app is installed), and <strong>network/SMB shares</strong> (e.g. TrueNAS).
             </p>
           </div>
           <div class="row-actions">
-            <button id="btn-open-drive-import" class="btn btn--secondary btn--sm" type="button">
-              Import from Google Drive
-            </button>
             <label class="btn btn--secondary btn--sm file-btn">
               Import .sav
-              <!-- Omit accept attribute so iOS Files picker / Drive / iCloud never grey out .sav or .zip -->
+              <!-- Omit accept attribute so iOS Files picker (iCloud, Google Drive, SMB shares) never greys out .sav or .zip -->
               <input id="library-batch-import-sav-input" type="file" multiple class="sr-only" />
             </label>
             <label class="btn btn--primary btn--sm file-btn">
               + Add ROM
-              <!-- Omit accept attribute so iOS Files picker / Drive / iCloud never grey out .gba, .zip, or .sav -->
+              <!-- Omit accept attribute so iOS Files picker (iCloud, Google Drive, SMB shares) never greys out .gba, .zip, or .sav -->
               <input id="rom-file-input" type="file" multiple class="sr-only" />
             </label>
           </div>
@@ -136,7 +133,7 @@
         <div id="rom-empty-state" class="empty-state">
           <p>No games in your library yet.</p>
           <p class="muted">
-            Tap <strong>+ Add ROM</strong> to pick <code>.gba</code> / <code>.zip</code> files via Files (including iCloud Drive &amp; Google Drive on iOS), or use <strong>Import from Google Drive</strong> for in-app Drive browsing.
+            Tap <strong>+ Add ROM</strong> to import <code>.gba</code>, <code>.zip</code>, or <code>.sav</code> files from Files (iCloud Drive, Google Drive, or SMB/TrueNAS shares) or drag &amp; drop them here.
           </p>
         </div>
 
@@ -479,40 +476,6 @@
             </p>
           </section>
 
-          <!-- Google Drive (Read-Only Import) -->
-          <section class="settings-section">
-            <div class="section-title-row">
-              <h3>Google Drive Import (Read-Only)</h3>
-              <span id="settings-drive-status-badge" class="badge badge--warn">Not Configured</span>
-            </div>
-            <p class="muted small">
-              Read-only access to Google Drive. Imported ROMs and saves stay strictly on this device — nothing is uploaded to any server.
-            </p>
-            <div class="drive-config-field">
-              <label class="small muted" for="setting-google-client-id">
-                Google OAuth Client ID (optional override; falls back to build-time <code>VITE_GOOGLE_CLIENT_ID</code>)
-              </label>
-              <div class="drive-config-input-row">
-                <input
-                  id="setting-google-client-id"
-                  class="text-input mono"
-                  type="text"
-                  placeholder="1234567890-xxxx.apps.googleusercontent.com"
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-                <button id="btn-save-google-client-id" class="btn btn--primary btn--sm" type="button">Save</button>
-                <button id="btn-clear-google-client-id" class="btn btn--ghost btn--sm" type="button">Clear</button>
-              </div>
-              <p id="settings-google-client-id-note" class="muted small"></p>
-            </div>
-            <div class="row-actions">
-              <button id="btn-settings-drive-disconnect" class="btn btn--danger btn--sm" type="button" hidden>
-                Disconnect Google Drive
-              </button>
-            </div>
-          </section>
-
           <!-- Keyboard Reference -->
           <section class="settings-section">
             <h3>Keyboard Shortcuts</h3>
@@ -535,173 +498,48 @@
       </div>
     </div>
 
-    <!-- GOOGLE DRIVE IMPORT MODAL -->
-    <div id="drive-modal" class="modal-backdrop" hidden>
-      <div class="modal-sheet modal-sheet--wide" role="dialog" aria-modal="true" aria-labelledby="drive-modal-title">
+    <!-- BATCH SAVE IMPORT MODAL (target matching, overwrite safety & summary) -->
+    <div id="batch-save-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet modal-sheet--wide" role="dialog" aria-modal="true" aria-labelledby="batch-save-modal-title">
         <header class="modal-header">
           <div>
-            <h2 id="drive-modal-title">Import from Google Drive</h2>
-            <p id="drive-connection-subtitle" class="muted small">Read-only access &middot; Files stay strictly on this device</p>
+            <h2 id="batch-save-modal-title">Import Saves</h2>
+            <p class="muted small">Match each save to its game &middot; Existing saves are backed up automatically</p>
           </div>
-          <button id="btn-close-drive-modal" class="btn btn--ghost btn--sm" type="button">Close</button>
+          <button id="btn-close-batch-save-modal" class="btn btn--ghost btn--sm" type="button">Close</button>
         </header>
 
         <div class="modal-body">
-          <!-- Privacy & Account Status Bar -->
-          <section id="drive-privacy-bar" class="drive-privacy-bar">
-            <p class="small">
-              <strong>Privacy:</strong> Read-only Google Drive access (<code>drive.readonly</code>). Files download directly from Google to IndexedDB on this device and are never uploaded to any server. Access tokens stay in memory only.
-            </p>
-            <div class="drive-auth-row">
-              <span id="drive-status-pill" class="status-pill status-pill--muted">
-                <span class="dot"></span>
-                <span id="drive-status-text" class="pill-text">Not connected</span>
-              </span>
-              <div class="row-actions">
-                <button id="btn-drive-connect" class="btn btn--primary btn--sm" type="button">
-                  Connect Google Drive
-                </button>
-                <button id="btn-drive-switch-account" class="btn btn--secondary btn--sm" type="button" hidden>
-                  Switch Account
-                </button>
-                <button id="btn-drive-disconnect" class="btn btn--danger btn--sm" type="button" hidden>
-                  Disconnect
-                </button>
-              </div>
-            </div>
-          </section>
-
-          <!-- Inline Error / Alert Box -->
-          <div id="drive-error-box" class="drive-alert drive-alert--error" role="alert" hidden></div>
-
-          <!-- Setup Guide Panel (shown when no Client ID is configured) -->
-          <section id="drive-setup-panel" class="drive-setup-panel" hidden>
-            <h3>Google Cloud Setup Required</h3>
-            <p class="small muted">
-              No Google OAuth Client ID is configured yet. Create your own free Google Cloud OAuth Web Client ID (no client secret needed):
-            </p>
-            <ol class="drive-setup-steps small">
-              <li>Open <strong>Google Cloud Console</strong> &rarr; create or select a project &rarr; enable <strong>Google Drive API</strong>.</li>
-              <li>Go to <strong>Google Auth Platform / OAuth consent screen</strong> &rarr; set Audience to <strong>External (Testing)</strong> and add your Google email under <strong>Test users</strong>.</li>
-              <li>Go to <strong>Clients / Credentials</strong> &rarr; <strong>Create OAuth client ID</strong> &rarr; Application type: <strong>Web application</strong>.</li>
-              <li>Under <strong>Authorized JavaScript origins</strong>, add:
-                <div id="drive-setup-origins" class="drive-origins-list mono"></div>
-              </li>
-              <li>Set GitHub repository variable <code>VITE_GOOGLE_CLIENT_ID</code> for GitHub Pages builds, <strong>or</strong> paste your Client ID below (saved locally in Settings):</li>
-            </ol>
-            <div class="drive-config-input-row">
-              <input
-                id="drive-setup-client-id-input"
-                class="text-input mono"
-                type="text"
-                placeholder="1234567890-xxxx.apps.googleusercontent.com"
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <button id="btn-drive-setup-save" class="btn btn--primary btn--sm" type="button">
-                Save &amp; Enable
-              </button>
-            </div>
-            <p class="tip-box small">
-              <strong>iOS / iPadOS shortcut (no OAuth needed):</strong> If the Google Drive app is installed on your iPhone/iPad, tap <strong>+ Add ROM</strong> or <strong>Import .sav</strong> on the Library screen and choose Google Drive or iCloud Drive directly inside the native Files picker.
-            </p>
-            <p class="tip-box small">
-              <strong>iOS Safari &amp; PWA note:</strong> Google Drive uses the in-app Drive API v3 browser (not Google Picker iframes, which iOS ITP blocks). If iOS Home Screen standalone mode blocks the Google sign-in popup, open this URL in Safari to connect or import.
-            </p>
-          </section>
-
-          <!-- In-App Google Drive Browser (shown when connected) -->
-          <section id="drive-browser-panel" class="drive-browser-panel" hidden>
-            <form id="drive-search-form" class="drive-search-row">
-              <input
-                id="drive-search-input"
-                class="text-input"
-                type="search"
-                placeholder="Search .gba, .zip, or .sav in Drive..."
-                aria-label="Search Google Drive"
-              />
-              <button id="btn-drive-search" class="btn btn--secondary btn--sm" type="submit">Search</button>
-              <button id="btn-drive-clear-search" class="btn btn--ghost btn--sm" type="button" hidden>Clear</button>
-            </form>
-
-            <div class="drive-nav-bar">
-              <button id="btn-drive-back" class="btn btn--ghost btn--sm" type="button" disabled>
-                &larr; Back
-              </button>
-              <nav id="drive-breadcrumbs" class="drive-breadcrumbs" aria-label="Google Drive Folder Path"></nav>
-              <button id="btn-drive-refresh" class="btn btn--ghost btn--sm" type="button">Refresh</button>
-            </div>
-
-            <div id="drive-loading" class="drive-loading muted small" hidden>Loading Google Drive files...</div>
-            <div id="drive-empty" class="empty-state small" hidden>
-              No folders or <code>.gba</code> / <code>.zip</code> / <code>.sav</code> files found here.
-            </div>
-            <ul id="drive-file-list" class="drive-file-list"></ul>
-
-            <div id="drive-load-more-row" class="drive-load-more" hidden>
-              <button id="btn-drive-load-more" class="btn btn--secondary btn--sm" type="button">Load More</button>
-            </div>
-          </section>
-
-          <!-- Download / Import Progress Panel -->
-          <section id="drive-progress-panel" class="drive-progress-panel" hidden>
-            <div class="section-title-row">
-              <strong id="drive-progress-title">Importing from Google Drive...</strong>
-              <button id="btn-drive-cancel-import" class="btn btn--danger btn--sm" type="button">Cancel</button>
-            </div>
-            <p id="drive-progress-detail" class="muted small">Preparing download...</p>
-            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="drive-progress-track">
-              <div id="drive-progress-fill" class="progress-fill" style="width: 0%"></div>
-            </div>
-          </section>
+          <div id="batch-save-error-box" class="inline-alert inline-alert--error" role="alert" hidden></div>
 
           <!-- Save Matching & Overwrite Confirmation Panel -->
-          <section id="drive-save-review-panel" class="drive-save-review-panel" hidden>
+          <section id="batch-save-review-panel" class="batch-save-review-panel" hidden>
             <h3>Confirm Save Import Targets</h3>
             <p class="muted small">
               Verify which library game each <code>.sav</code> (or save bundle <code>.zip</code>) belongs to. Existing saves require explicit confirmation and are automatically backed up first.
             </p>
-            <div id="drive-save-review-list" class="drive-save-review-list"></div>
+            <div id="batch-save-review-list" class="batch-save-review-list"></div>
             <div class="row-actions">
-              <button id="btn-drive-confirm-saves" class="btn btn--primary btn--sm" type="button">
+              <button id="btn-batch-confirm-saves" class="btn btn--primary btn--sm" type="button">
                 Import Selected Saves
               </button>
-              <button id="btn-drive-skip-saves" class="btn btn--ghost btn--sm" type="button">
+              <button id="btn-batch-skip-saves" class="btn btn--ghost btn--sm" type="button">
                 Skip Saves
               </button>
             </div>
           </section>
 
           <!-- Import Summary Panel -->
-          <section id="drive-summary-panel" class="drive-summary-panel" hidden>
+          <section id="batch-save-summary-panel" class="batch-save-summary-panel" hidden>
             <h3>Import Summary</h3>
-            <ul id="drive-summary-list" class="drive-summary-list"></ul>
+            <ul id="batch-save-summary-list" class="batch-save-summary-list"></ul>
             <div class="row-actions">
-              <button id="btn-drive-browse-more" class="btn btn--secondary btn--sm" type="button">
-                Back to Drive Browser
-              </button>
-              <button id="btn-drive-done" class="btn btn--primary btn--sm" type="button">
+              <button id="btn-batch-save-done" class="btn btn--primary btn--sm" type="button">
                 Done
               </button>
             </div>
           </section>
-
-          <p class="muted small drive-footnote">
-            Only <code>.gba</code> ROMs, <code>.sav</code> battery saves, and <code>.zip</code> archives are shown. Savestates are managed locally inside the in-game menu.
-          </p>
         </div>
-
-        <footer id="drive-selection-footer" class="modal-footer" hidden>
-          <span id="drive-selection-count" class="small muted">0 files selected</span>
-          <div class="row-actions">
-            <button id="btn-drive-clear-selection" class="btn btn--ghost btn--sm" type="button" disabled>
-              Clear
-            </button>
-            <button id="btn-drive-import-selected" class="btn btn--primary btn--sm" type="button" disabled>
-              Import Selected
-            </button>
-          </div>
-        </footer>
       </div>
     </div>
 

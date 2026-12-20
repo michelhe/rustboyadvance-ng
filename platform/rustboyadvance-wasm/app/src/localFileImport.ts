@@ -1,9 +1,9 @@
 // Local & native iOS Files picker multi-file import helpers.
 // Because iOS Safari/Files UTI filtering greys out custom extensions (.gba, .sav)
-// when `accept` is set (including inside Google Drive and iCloud Drive document providers),
-// file inputs intentionally omit `accept` and rely on strict JS validation here.
+// when `accept` is set (including inside iCloud Drive, Google Drive, and SMB/network
+// share providers), file inputs intentionally omit `accept` and rely on strict JS validation here.
 
-import { importRomWithDeduplication, type RomImportOutcome } from './driveImportHelpers';
+import { importRomWithDeduplication, type RomImportOutcome } from './libraryImportHelpers';
 import { isZipBytes } from './romUtils';
 import { inspectZipContentKind, type ParsedSaveInput, parseSaveFileOrBundle } from './saveBundle';
 import type { StorageBackend } from './storage';
@@ -51,8 +51,8 @@ export function describeUnsupportedLocalFile(
 }
 
 /**
- * Processes a multi-file selection (from native iOS Files picker / iCloud / Google Drive
- * document provider, desktop file picker, or drag-and-drop).
+ * Processes a multi-file selection (from native iOS Files picker / iCloud Drive /
+ * Google Drive / SMB network shares, desktop file picker, or drag-and-drop).
  *
  * - Imports ROMs (`.gba` / ROM `.zip`) FIRST with SHA-256 / ID deduplication so any `.sav`
  *   selected alongside a ROM in the same batch can immediately match it.

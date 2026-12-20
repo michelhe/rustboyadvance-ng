@@ -98,7 +98,6 @@ export interface AppSettings {
   replayBufferCapMb: number;
   rewindEnabled: boolean;
   rewindSpeed: number;
-  googleDriveClientId: string;
 }
 
 export function createDefaultSettings(): AppSettings {
@@ -112,7 +111,6 @@ export function createDefaultSettings(): AppSettings {
     replayBufferCapMb: 32,
     rewindEnabled: true,
     rewindSpeed: 2,
-    googleDriveClientId: '',
   };
 }
 
@@ -131,8 +129,6 @@ export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSetting
     raw.rewindSpeed <= 4
       ? Math.floor(raw.rewindSpeed)
       : defaults.rewindSpeed;
-  const googleDriveClientId =
-    typeof raw.googleDriveClientId === 'string' ? raw.googleDriveClientId.trim() : '';
   return {
     skipBios: typeof raw.skipBios === 'boolean' ? raw.skipBios : defaults.skipBios,
     touchControlsMode:
@@ -157,7 +153,6 @@ export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSetting
     rewindEnabled:
       typeof raw.rewindEnabled === 'boolean' ? raw.rewindEnabled : defaults.rewindEnabled,
     rewindSpeed,
-    googleDriveClientId,
   };
 }
 

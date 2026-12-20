@@ -20,10 +20,9 @@ import {
 } from './debugBundle';
 import { type CrashMetadata, DebugLogRing } from './debugLog';
 import {
-  importRomWithDeduplication,
   matchSaveToLibraryRoms,
   type SaveMatchResult,
-} from './driveImportHelpers';
+} from './libraryImportHelpers';
 import { FramePacer } from './framePacer';
 import {
   computeGbaCanvasRect,
@@ -45,20 +44,6 @@ import {
   type GbaKeyName,
   sanitizeDpadMask,
 } from './gbaKeys';
-import {
-  downloadDriveFile,
-  DriveApiError,
-  type DriveFileItem,
-  fetchDriveAccountInfo,
-  isImportableDriveItem,
-  listDriveFiles,
-} from './googleDriveApi';
-import { GoogleDriveAuthClient } from './googleDriveAuth';
-import {
-  getRecommendedAuthorizedOrigins,
-  resolveGoogleDriveClientId,
-  validateGoogleClientId,
-} from './googleDriveConfig';
 import { KeyboardControls } from './keyboardControls';
 import { type LocalImportMode, processLocalFilesBatch } from './localFileImport';
 import { encodeRgb24ToPng } from './pngEncoder';
@@ -77,9 +62,7 @@ import {
 import {
   buildSaveBundleFileName,
   buildSaveBundleZip,
-  inspectZipContentKind,
   type ParsedSaveInput,
-  parseSaveFileOrBundle,
 } from './saveBundle';
 import {
   importSaveForLibraryRom,
@@ -158,8 +141,8 @@ function formatShortTimestamp(ts: number): string {
   }
 }
 
-interface PendingDriveSave {
-  driveFile: DriveFileItem;
+interface PendingBatchSave {
+  fileName: string;
   rawBytes: Uint8Array;
   parsed: ParsedSaveInput;
   match: SaveMatchResult;
@@ -167,7 +150,7 @@ interface PendingDriveSave {
   overwriteConfirmed: boolean;
 }
 
-interface DriveSummaryEntry {
+interface BatchImportSummaryEntry {
   kind: 'ok' | 'duplicate' | 'error';
   message: string;
   restoreRomId?: string;
@@ -197,21 +180,12 @@ class RustBoyAdvanceApp {
   private videoRecorder: CanvasVideoRecorder;
   private swUpdater: ServiceWorkerUpdater | null = null;
   private checkingUpdate = false;
-  private driveAuth: GoogleDriveAuthClient;
   private libraryThumbUrls: string[] = [];
 
-  // Google Drive modal & browser state
-  private driveModalMode: 'drive' | 'local-saves' = 'drive';
-  private driveFolderStack: Array<{ id: string; name: string }> = [{ id: 'root', name: 'My Drive' }];
-  private driveSearchQuery = '';
-  private driveItems: DriveFileItem[] = [];
-  private driveNextPageToken: string | null = null;
-  private driveSelectedItems = new Map<string, DriveFileItem>();
-  private driveLoading = false;
-  private driveImportAbort: AbortController | null = null;
-  private drivePendingSaves: PendingDriveSave[] = [];
-  private driveSummaryEntries: DriveSummaryEntry[] = [];
-  private driveAvailableRoms: RomMetadata[] = [];
+  // Batch save import modal state (multi-file .sav / save-bundle .zip matching & overwrite confirmation)
+  private pendingBatchSaves: PendingBatchSave[] = [];
+  private batchSummaryEntries: BatchImportSummaryEntry[] = [];
+  private batchAvailableRoms: RomMetadata[] = [];
 
   // Local save overwrite confirmation modal resolver
   private pendingOverwriteResolver: ((confirmed: boolean) => void) | null = null;
@@ -254,9 +228,6 @@ class RustBoyAdvanceApp {
   constructor() {
     this.storage = typeof indexedDB !== 'undefined' ? new IndexedDbStorage() : new MemoryStorage();
     this.saveSync = new SaveRollbackCoordinator(this.storage);
-    this.driveAuth = new GoogleDriveAuthClient({
-      isStandalonePwa: () => isStandalonePwa(),
-    });
     this.canvas = byId<HTMLCanvasElement>('gba-screen');
     const ctx = this.canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Could not acquire 2D canvas context');
@@ -297,7 +268,7 @@ class RustBoyAdvanceApp {
       isActive: () =>
         this.emulator !== null &&
         byId('settings-modal').hidden &&
-        byId('drive-modal').hidden &&
+        byId('batch-save-modal').hidden &&
         byId('save-overwrite-modal').hidden,
       onUserGesture: () => {
         void this.audio.unlockFromUserGesture();
@@ -1304,10 +1275,10 @@ class RustBoyAdvanceApp {
     }
 
     // If any .sav or save-bundle .zip files were selected (e.g. multi-file import from
-    // iOS Files / Google Drive / iCloud Drive or drag-and-drop), open our save target
-    // verification & overwrite confirmation panel.
+    // iOS Files / iCloud Drive / Google Drive / SMB shares or drag-and-drop), open the
+    // save target verification & overwrite confirmation modal.
     if (batch.stagedSaves.length > 0) {
-      const summary: DriveSummaryEntry[] = [];
+      const summary: BatchImportSummaryEntry[] = [];
       for (const r of addedRoms) {
         summary.push({
           kind: 'ok',
@@ -1324,26 +1295,18 @@ class RustBoyAdvanceApp {
         summary.push({ kind: 'error', message: e.error });
       }
 
-      this.driveModalMode = 'local-saves';
-      this.driveSummaryEntries = summary;
-      this.driveAvailableRoms = await this.storage.listRoms();
-      this.drivePendingSaves = batch.stagedSaves.map((entry, idx) => {
+      this.batchSummaryEntries = summary;
+      this.batchAvailableRoms = await this.storage.listRoms();
+      this.pendingBatchSaves = batch.stagedSaves.map((entry) => {
         const match = matchSaveToLibraryRoms(
           {
             fileName: entry.parsed.saveFileName || entry.fileName,
             bundleMeta: entry.parsed.meta,
           },
-          this.driveAvailableRoms,
+          this.batchAvailableRoms,
         );
         return {
-          driveFile: {
-            id: `local-${idx}`,
-            name: entry.fileName,
-            mimeType: 'application/octet-stream',
-            size: entry.rawBytes.byteLength,
-            modifiedTime: null,
-            category: 'save-sav',
-          },
+          fileName: entry.fileName,
           rawBytes: entry.rawBytes,
           parsed: entry.parsed,
           match,
@@ -1352,15 +1315,10 @@ class RustBoyAdvanceApp {
         };
       });
 
-      this.setDriveError(null);
-      byId('drive-modal-title').textContent = 'Import Saves';
-      byId('drive-connection-subtitle').textContent =
-        'Match each save to its game · Existing saves are backed up automatically';
-      byId('drive-privacy-bar').hidden = true;
-      byId('btn-drive-browse-more').hidden = true;
-      this.renderDriveSaveReviewPanel();
-      this.setDriveActivePanel('save-review');
-      byId('drive-modal').hidden = false;
+      this.setBatchSaveError(null);
+      this.renderBatchSaveReviewPanel();
+      this.setBatchSaveModalPanel('review');
+      byId('batch-save-modal').hidden = false;
       return;
     }
 
@@ -2066,765 +2024,136 @@ class RustBoyAdvanceApp {
     const dzPct = Math.round(this.settings.gamepad.deadzone * 100);
     byId<HTMLInputElement>('setting-deadzone').value = String(dzPct);
     byId('setting-deadzone-label').textContent = this.settings.gamepad.deadzone.toFixed(2);
-    this.updateDriveSettingsUi();
   }
 
-  private getResolvedGoogleClientId() {
-    return resolveGoogleDriveClientId({
-      settingsClientId: this.settings.googleDriveClientId,
-      envClientId: import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '',
-    });
+  // ==================== BATCH SAVE IMPORT MODAL ====================
+
+  private closeBatchSaveModal(): void {
+    this.pendingBatchSaves = [];
+    this.batchSummaryEntries = [];
+    this.setBatchSaveError(null);
+    byId("batch-save-modal").hidden = true;
   }
 
-  private updateDriveSettingsUi(): void {
-    const resolved = this.getResolvedGoogleClientId();
-    const authState = this.driveAuth.getState();
-
-    const input = byId<HTMLInputElement>('setting-google-client-id');
-    input.value = this.settings.googleDriveClientId;
-
-    const badge = byId('settings-drive-status-badge');
-    const note = byId('settings-google-client-id-note');
-    const disconnectBtn = byId<HTMLButtonElement>('btn-settings-drive-disconnect');
-
-    if (authState.connected) {
-      badge.textContent = 'Connected';
-      badge.className = 'badge badge--ok';
-    } else if (resolved.clientId) {
-      badge.textContent = 'Configured';
-      badge.className = 'badge badge--ok';
-    } else {
-      badge.textContent = 'Not Configured';
-      badge.className = 'badge badge--warn';
-    }
-
-    if (resolved.warning) {
-      note.textContent = resolved.warning;
-      note.className = 'text-error small';
-    } else if (resolved.source === 'settings' && resolved.clientId) {
-      note.textContent = authState.connected && authState.email
-        ? `Using Settings override · Connected as ${authState.email}`
-        : 'Using Settings override Client ID (stored locally in IndexedDB).';
-      note.className = 'muted small';
-    } else if (resolved.source === 'env' && resolved.clientId) {
-      note.textContent = authState.connected && authState.email
-        ? `Using build-time VITE_GOOGLE_CLIENT_ID · Connected as ${authState.email}`
-        : 'Using build-time VITE_GOOGLE_CLIENT_ID. Paste above only if you want to override it.';
-      note.className = 'muted small';
-    } else {
-      note.textContent =
-        'No Client ID configured yet. Paste a Google Web OAuth Client ID or set VITE_GOOGLE_CLIENT_ID in repository variables.';
-      note.className = 'muted small';
-    }
-
-    disconnectBtn.hidden = !authState.connected;
-  }
-
-  private async saveGoogleClientIdSetting(rawValue: string): Promise<boolean> {
-    const trimmed = rawValue.trim();
-    if (trimmed.length > 0) {
-      const check = validateGoogleClientId(trimmed);
-      if (!check.valid) {
-        this.showToast(check.warning ?? 'Invalid Google OAuth Client ID.', 'error');
-        return false;
-      }
-    }
-
-    const previous = this.settings.googleDriveClientId;
-    this.settings = { ...this.settings, googleDriveClientId: trimmed };
-    await this.persistSettings();
-
-    if (previous !== trimmed && this.driveAuth.isConnected()) {
-      await this.driveAuth.disconnect();
-    }
-
-    this.updateDriveSettingsUi();
-    if (!byId('drive-modal').hidden) {
-      this.renderDriveModalChrome();
-    }
-    this.showToast(
-      trimmed ? 'Saved Google OAuth Client ID.' : 'Cleared Settings Google Client ID override.',
-      'success',
-    );
-    return true;
-  }
-
-  // ==================== GOOGLE DRIVE IMPORT MODAL ====================
-
-  private openDriveModal(): void {
-    this.driveModalMode = 'drive';
-    byId('drive-modal-title').textContent = 'Import from Google Drive';
-    byId('drive-connection-subtitle').textContent =
-      'Read-only access · Files stay strictly on this device';
-    byId('drive-privacy-bar').hidden = false;
-    byId('btn-drive-browse-more').hidden = false;
-    this.setDriveError(null);
-    this.drivePendingSaves = [];
-    this.driveSummaryEntries = [];
-    this.renderDriveSetupOrigins();
-    this.renderDriveModalChrome();
-    byId('drive-modal').hidden = false;
-
-    if (this.driveAuth.isConnected()) {
-      void this.loadDriveCurrentView();
-    }
-  }
-
-  private closeDriveModal(): void {
-    if (this.driveImportAbort) {
-      this.driveImportAbort.abort();
-      this.driveImportAbort = null;
-    }
-    byId('drive-modal').hidden = true;
-  }
-
-  private renderDriveSetupOrigins(): void {
-    const container = byId('drive-setup-origins');
-    container.innerHTML = '';
-    const origins = getRecommendedAuthorizedOrigins(window.location.origin);
-    for (const origin of origins) {
-      const chip = document.createElement('span');
-      chip.className = 'drive-origin-chip';
-      chip.textContent = origin;
-      container.appendChild(chip);
-    }
-  }
-
-  private setDriveError(message: string | null): void {
-    const box = byId('drive-error-box');
+  private setBatchSaveError(message: string | null): void {
+    const box = byId("batch-save-error-box");
     if (!message) {
       box.hidden = true;
-      box.textContent = '';
+      box.textContent = "";
       return;
     }
     box.textContent = message;
     box.hidden = false;
   }
 
-  private setDriveActivePanel(
-    panel: 'setup' | 'disconnected' | 'browser' | 'progress' | 'save-review' | 'summary',
-  ): void {
-    byId('drive-setup-panel').hidden = panel !== 'setup';
-    byId('drive-browser-panel').hidden = panel !== 'browser';
-    byId('drive-progress-panel').hidden = panel !== 'progress';
-    byId('drive-save-review-panel').hidden = panel !== 'save-review';
-    byId('drive-summary-panel').hidden = panel !== 'summary';
-    byId('drive-selection-footer').hidden = panel !== 'browser';
+  private setBatchSaveModalPanel(panel: "review" | "summary"): void {
+    byId("batch-save-review-panel").hidden = panel !== "review";
+    byId("batch-save-summary-panel").hidden = panel !== "summary";
   }
 
-  private renderDriveModalChrome(): void {
-    const resolved = this.getResolvedGoogleClientId();
-    const authState = this.driveAuth.getState();
+  private renderBatchSaveReviewPanel(): void {
+    const container = byId("batch-save-review-list");
+    container.innerHTML = "";
 
-    const statusPill = byId('drive-status-pill');
-    const statusText = byId('drive-status-text');
-    const connectBtn = byId<HTMLButtonElement>('btn-drive-connect');
-    const switchBtn = byId<HTMLButtonElement>('btn-drive-switch-account');
-    const disconnectBtn = byId<HTMLButtonElement>('btn-drive-disconnect');
+    const romById = new Map(this.batchAvailableRoms.map((r) => [r.id, r]));
 
-    statusPill.classList.toggle('status-pill--connected', authState.connected);
-    statusPill.classList.toggle('status-pill--muted', !authState.connected);
+    this.pendingBatchSaves.forEach((pending) => {
+      const card = document.createElement("div");
+      card.className = "save-review-card";
 
-    if (authState.connected) {
-      statusText.textContent = authState.email
-        ? `Connected: ${authState.email}`
-        : authState.displayName
-          ? `Connected: ${authState.displayName}`
-          : 'Connected (read-only)';
-      connectBtn.hidden = true;
-      switchBtn.hidden = false;
-      disconnectBtn.hidden = false;
-      this.setDriveActivePanel('browser');
-      this.updateDriveSelectionFooter();
-    } else if (!resolved.clientId) {
-      statusText.textContent = 'Client ID not configured';
-      connectBtn.hidden = true;
-      switchBtn.hidden = true;
-      disconnectBtn.hidden = true;
-      if (resolved.warning) {
-        this.setDriveError(resolved.warning);
-      }
-      byId<HTMLInputElement>('drive-setup-client-id-input').value =
-        this.settings.googleDriveClientId;
-      this.setDriveActivePanel('setup');
-    } else {
-      statusText.textContent = authState.email
-        ? `Signed out (${authState.email})`
-        : 'Not connected';
-      connectBtn.hidden = false;
-      connectBtn.disabled = false;
-      switchBtn.hidden = true;
-      disconnectBtn.hidden = true;
-      this.setDriveActivePanel('disconnected');
-    }
+      const header = document.createElement("div");
+      header.className = "save-review-card-header";
 
-    this.updateDriveSettingsUi();
-  }
+      const title = document.createElement("strong");
+      title.className = "small";
+      title.textContent = `${pending.fileName} (${formatBytes(pending.parsed.saveBytes.byteLength)})`;
 
-  private async connectGoogleDrive(forceAccountChooser = false): Promise<void> {
-    const resolved = this.getResolvedGoogleClientId();
-    if (!resolved.clientId) {
-      this.renderDriveModalChrome();
-      return;
-    }
-
-    this.setDriveError(null);
-    const connectBtn = byId<HTMLButtonElement>('btn-drive-connect');
-    const switchBtn = byId<HTMLButtonElement>('btn-drive-switch-account');
-    connectBtn.disabled = true;
-    switchBtn.disabled = true;
-
-    try {
-      const token = await this.driveAuth.connect(resolved.clientId, {
-        interactive: true,
-        forceAccountChooser,
-      });
-
-      // Fetch non-sensitive user email/displayName using the same read-only Drive scope
-      try {
-        const profile = await fetchDriveAccountInfo({ accessToken: token });
-        this.driveAuth.setAccountProfile(profile);
-      } catch {
-        // Non-fatal: browsing still works even if about endpoint fails
-      }
-
-      this.driveFolderStack = [{ id: 'root', name: 'My Drive' }];
-      this.driveSearchQuery = '';
-      byId<HTMLInputElement>('drive-search-input').value = '';
-      byId('btn-drive-clear-search').hidden = true;
-      this.driveSelectedItems.clear();
-      this.renderDriveModalChrome();
-      await this.loadDriveCurrentView();
-      this.showToast('Connected to Google Drive (read-only).', 'success');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setDriveError(msg);
-      this.renderDriveModalChrome();
-    } finally {
-      connectBtn.disabled = false;
-      switchBtn.disabled = false;
-    }
-  }
-
-  private async disconnectGoogleDrive(): Promise<void> {
-    await this.driveAuth.disconnect();
-    this.driveItems = [];
-    this.driveNextPageToken = null;
-    this.driveSelectedItems.clear();
-    this.drivePendingSaves = [];
-    this.driveSummaryEntries = [];
-    this.driveFolderStack = [{ id: 'root', name: 'My Drive' }];
-    this.driveSearchQuery = '';
-    this.setDriveError(null);
-    this.renderDriveModalChrome();
-    this.showToast('Disconnected from Google Drive.');
-  }
-
-  private async loadDriveCurrentView(append = false): Promise<void> {
-    const token = this.driveAuth.getAccessToken();
-    if (!token) {
-      this.renderDriveModalChrome();
-      this.setDriveError('Google Drive session expired. Tap Connect Google Drive to continue.');
-      return;
-    }
-    if (this.driveLoading) return;
-
-    this.driveLoading = true;
-    this.setDriveError(null);
-    byId('drive-loading').hidden = false;
-    byId('drive-empty').hidden = true;
-    if (!append) {
-      this.driveItems = [];
-      this.driveNextPageToken = null;
-      byId('drive-file-list').innerHTML = '';
-    }
-
-    const currentFolder = this.driveFolderStack[this.driveFolderStack.length - 1] ?? {
-      id: 'root',
-      name: 'My Drive',
-    };
-    this.renderDriveBreadcrumbs();
-
-    try {
-      const result = await listDriveFiles({
-        accessToken: token,
-        folderId: currentFolder.id,
-        searchQuery: this.driveSearchQuery,
-        pageToken: append ? this.driveNextPageToken : null,
-      });
-
-      this.driveItems = append ? [...this.driveItems, ...result.items] : result.items;
-      this.driveNextPageToken = result.nextPageToken;
-      this.renderDriveFileList();
-    } catch (err) {
-      if (err instanceof DriveApiError && err.isAuthError) {
-        this.driveAuth.invalidateToken();
-        this.renderDriveModalChrome();
-        this.setDriveError(
-          'Google Drive authorization expired or was revoked. Tap Connect Google Drive to sign in again.',
-        );
+      const badge = document.createElement("span");
+      if (pending.match.status === "matched") {
+        badge.className = "badge badge--ok";
+        badge.textContent = "Matched";
+      } else if (pending.match.status === "ambiguous") {
+        badge.className = "badge badge--warn";
+        badge.textContent = "Ambiguous — pick game";
       } else {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.setDriveError(msg);
-      }
-    } finally {
-      this.driveLoading = false;
-      byId('drive-loading').hidden = true;
-    }
-  }
-
-  private renderDriveBreadcrumbs(): void {
-    const nav = byId('drive-breadcrumbs');
-    nav.innerHTML = '';
-    const backBtn = byId<HTMLButtonElement>('btn-drive-back');
-
-    if (this.driveSearchQuery) {
-      backBtn.disabled = false;
-      const span = document.createElement('span');
-      span.className = 'muted';
-      span.textContent = `Search results for "${this.driveSearchQuery}"`;
-      nav.appendChild(span);
-      return;
-    }
-
-    backBtn.disabled = this.driveFolderStack.length <= 1;
-    this.driveFolderStack.forEach((crumb, idx) => {
-      if (idx > 0) {
-        const sep = document.createElement('span');
-        sep.className = 'drive-crumb-sep';
-        sep.textContent = '/';
-        nav.appendChild(sep);
-      }
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'drive-crumb-btn';
-      btn.textContent = crumb.name;
-      const isCurrent = idx === this.driveFolderStack.length - 1;
-      if (isCurrent) {
-        btn.setAttribute('aria-current', 'location');
-      } else {
-        btn.addEventListener('click', () => {
-          this.driveFolderStack = this.driveFolderStack.slice(0, idx + 1);
-          void this.loadDriveCurrentView();
-        });
-      }
-      nav.appendChild(btn);
-    });
-  }
-
-  private renderDriveFileList(): void {
-    const listEl = byId<HTMLUListElement>('drive-file-list');
-    const emptyEl = byId('drive-empty');
-    const loadMoreRow = byId('drive-load-more-row');
-    listEl.innerHTML = '';
-
-    if (this.driveItems.length === 0) {
-      emptyEl.hidden = false;
-      loadMoreRow.hidden = true;
-      return;
-    }
-
-    emptyEl.hidden = true;
-    loadMoreRow.hidden = !this.driveNextPageToken;
-
-    for (const item of this.driveItems) {
-      const li = document.createElement('li');
-      const isSelected = this.driveSelectedItems.has(item.id);
-      li.className = `drive-file-row ${isSelected ? 'is-selected' : ''}`;
-
-      if (item.category === 'folder') {
-        const tag = document.createElement('span');
-        tag.className = 'drive-type-tag drive-type-tag--folder';
-        tag.textContent = 'Folder';
-
-        const meta = document.createElement('div');
-        meta.className = 'drive-file-meta';
-        const nameEl = document.createElement('span');
-        nameEl.className = 'drive-file-name';
-        nameEl.textContent = item.name;
-        meta.appendChild(nameEl);
-
-        li.appendChild(tag);
-        li.appendChild(meta);
-        li.addEventListener('click', () => {
-          this.driveSearchQuery = '';
-          byId<HTMLInputElement>('drive-search-input').value = '';
-          byId('btn-drive-clear-search').hidden = true;
-          this.driveFolderStack.push({ id: item.id, name: item.name });
-          void this.loadDriveCurrentView();
-        });
-      } else if (isImportableDriveItem(item)) {
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.className = 'drive-file-check';
-        checkbox.checked = isSelected;
-        checkbox.setAttribute('aria-label', `Select ${item.name}`);
-
-        const tag = document.createElement('span');
-        if (item.category === 'rom-gba') {
-          tag.className = 'drive-type-tag drive-type-tag--rom';
-          tag.textContent = 'ROM';
-        } else if (item.category === 'save-sav') {
-          tag.className = 'drive-type-tag drive-type-tag--save';
-          tag.textContent = 'SAV';
-        } else {
-          tag.className = 'drive-type-tag drive-type-tag--zip';
-          tag.textContent = 'ZIP';
-        }
-
-        const meta = document.createElement('div');
-        meta.className = 'drive-file-meta';
-        const nameEl = document.createElement('span');
-        nameEl.className = 'drive-file-name';
-        nameEl.textContent = item.name;
-        const subEl = document.createElement('span');
-        subEl.className = 'drive-file-sub';
-        const sizeLabel = item.size !== null ? formatBytes(item.size) : 'Unknown size';
-        const dateLabel = item.modifiedTime
-          ? ` · Modified ${formatShortTimestamp(Date.parse(item.modifiedTime))}`
-          : '';
-        subEl.textContent = `${sizeLabel}${dateLabel}`;
-        meta.appendChild(nameEl);
-        meta.appendChild(subEl);
-
-        const toggleSelection = () => {
-          if (this.driveSelectedItems.has(item.id)) {
-            this.driveSelectedItems.delete(item.id);
-          } else {
-            this.driveSelectedItems.set(item.id, item);
-          }
-          const nowSelected = this.driveSelectedItems.has(item.id);
-          checkbox.checked = nowSelected;
-          li.classList.toggle('is-selected', nowSelected);
-          this.updateDriveSelectionFooter();
-        };
-
-        checkbox.addEventListener('click', (e) => {
-          e.stopPropagation();
-          toggleSelection();
-        });
-        li.addEventListener('click', () => {
-          toggleSelection();
-        });
-
-        li.appendChild(checkbox);
-        li.appendChild(tag);
-        li.appendChild(meta);
-      }
-
-      listEl.appendChild(li);
-    }
-
-    this.updateDriveSelectionFooter();
-  }
-
-  private updateDriveSelectionFooter(): void {
-    const count = this.driveSelectedItems.size;
-    byId('drive-selection-count').textContent =
-      count === 1 ? '1 file selected' : `${count} files selected`;
-    byId<HTMLButtonElement>('btn-drive-clear-selection').disabled = count === 0;
-    const importBtn = byId<HTMLButtonElement>('btn-drive-import-selected');
-    importBtn.disabled = count === 0;
-    importBtn.textContent = count > 0 ? `Import Selected (${count})` : 'Import Selected';
-  }
-
-  private updateDriveProgressUi(
-    fileIndex: number,
-    totalFiles: number,
-    fileName: string,
-    loadedBytes: number,
-    totalBytes: number | null,
-    percent: number | null,
-  ): void {
-    byId('drive-progress-title').textContent = `Importing ${fileIndex} of ${totalFiles}: ${fileName}`;
-    const sizeText = totalBytes
-      ? `${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)}${percent !== null ? ` (${percent}%)` : ''}`
-      : `${formatBytes(loadedBytes)} downloaded`;
-    byId('drive-progress-detail').textContent = sizeText;
-    const clampedPct = percent !== null ? Math.max(0, Math.min(100, percent)) : 30;
-    byId('drive-progress-fill').style.width = `${clampedPct}%`;
-    byId('drive-progress-track').setAttribute('aria-valuenow', String(clampedPct));
-  }
-
-  private async importSelectedDriveItems(): Promise<void> {
-    if (!this.wasmReady) {
-      this.setDriveError('WebAssembly module is still loading. Try again in a moment.');
-      return;
-    }
-    const token = this.driveAuth.getAccessToken();
-    if (!token) {
-      this.renderDriveModalChrome();
-      this.setDriveError('Google Drive session expired. Tap Connect Google Drive to continue.');
-      return;
-    }
-
-    const selected = Array.from(this.driveSelectedItems.values());
-    if (selected.length === 0) return;
-
-    // Order ROMs/ZIPs before .sav files so any ROMs imported in this batch are available
-    // when matching .sav files right afterward.
-    const ordered = [...selected].sort((a, b) => {
-      const rank = (cat: DriveFileItem['category']) =>
-        cat === 'rom-gba' ? 0 : cat === 'archive-zip' ? 1 : 2;
-      return rank(a.category) - rank(b.category);
-    });
-
-    this.setDriveError(null);
-    this.driveSummaryEntries = [];
-    this.drivePendingSaves = [];
-    const abort = new AbortController();
-    this.driveImportAbort = abort;
-    this.setDriveActivePanel('progress');
-
-    const downloadedSaves: Array<{
-      driveFile: DriveFileItem;
-      rawBytes: Uint8Array;
-      parsed: ParsedSaveInput;
-    }> = [];
-
-    try {
-      for (let i = 0; i < ordered.length; i++) {
-        if (abort.signal.aborted) break;
-        const item = ordered[i];
-        this.updateDriveProgressUi(i + 1, ordered.length, item.name, 0, item.size, 0);
-
-        let bytes: Uint8Array;
-        try {
-          bytes = await downloadDriveFile({
-            accessToken: token,
-            fileId: item.id,
-            expectedSizeBytes: item.size,
-            signal: abort.signal,
-            onProgress: (p) => {
-              this.updateDriveProgressUi(
-                i + 1,
-                ordered.length,
-                item.name,
-                p.loadedBytes,
-                p.totalBytes,
-                p.percent,
-              );
-            },
-          });
-        } catch (err) {
-          if (abort.signal.aborted) {
-            this.driveSummaryEntries.push({
-              kind: 'error',
-              message: `Import cancelled during "${item.name}".`,
-            });
-            break;
-          }
-          if (err instanceof DriveApiError && err.isAuthError) {
-            this.driveAuth.invalidateToken();
-            this.setDriveError('Google Drive session expired during download. Reconnect and retry.');
-            this.renderDriveModalChrome();
-            return;
-          }
-          this.driveSummaryEntries.push({
-            kind: 'error',
-            message: `Download failed for "${item.name}": ${err instanceof Error ? err.message : String(err)}`,
-          });
-          continue;
-        }
-
-        // Yield briefly to keep UI responsive between large 32 MB ROMs
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        let treatAsSave = item.category === 'save-sav';
-        if (item.category === 'archive-zip') {
-          const zipKind = await inspectZipContentKind(bytes);
-          if (zipKind === 'save-bundle') {
-            treatAsSave = true;
-          }
-        }
-
-        if (treatAsSave) {
-          try {
-            const parsed = await parseSaveFileOrBundle(item.name, bytes);
-            downloadedSaves.push({ driveFile: item, rawBytes: bytes, parsed });
-          } catch (err) {
-            this.driveSummaryEntries.push({
-              kind: 'error',
-              message: `Could not read save "${item.name}": ${err instanceof Error ? err.message : String(err)}`,
-            });
-          }
-          continue;
-        }
-
-        // ROM import (.gba or zipped .gba) with SHA-256 / ROM ID deduplication
-        const outcome = await importRomWithDeduplication({
-          storage: this.storage,
-          fileName: item.name,
-          rawBytes: bytes,
-          extractRom: (raw) => extract_rom(raw),
-          parseRomHeader: (romBytes) => {
-            const info = parse_rom_header(romBytes);
-            try {
-              return {
-                gameTitle: info.get_game_title(),
-                gameCode: info.get_game_code(),
-              };
-            } finally {
-              info.free();
-            }
-          },
-        });
-
-        if (outcome.status === 'imported') {
-          this.driveSummaryEntries.push({
-            kind: 'ok',
-            message: `Imported ROM "${outcome.title}" (${outcome.gameCode}) from ${item.name}`,
-          });
-        } else if (outcome.status === 'duplicate') {
-          this.driveSummaryEntries.push({
-            kind: 'duplicate',
-            message: `Skipped duplicate ROM "${item.name}" — already in library as "${outcome.existingTitle}"`,
-          });
-        } else {
-          this.driveSummaryEntries.push({
-            kind: 'error',
-            message: outcome.error ?? `Failed to import ROM "${item.name}"`,
-          });
-        }
-      }
-    } finally {
-      this.driveImportAbort = null;
-    }
-
-    this.driveSelectedItems.clear();
-    await this.refreshLibraryUi();
-
-    if (downloadedSaves.length > 0) {
-      this.driveAvailableRoms = await this.storage.listRoms();
-      this.drivePendingSaves = downloadedSaves.map((entry) => {
-        const match = matchSaveToLibraryRoms(
-          {
-            fileName: entry.parsed.saveFileName || entry.driveFile.name,
-            bundleMeta: entry.parsed.meta,
-          },
-          this.driveAvailableRoms,
-        );
-        return {
-          driveFile: entry.driveFile,
-          rawBytes: entry.rawBytes,
-          parsed: entry.parsed,
-          match,
-          selectedRomId: match.bestRomId ?? '',
-          overwriteConfirmed: false,
-        };
-      });
-      this.renderDriveSaveReviewPanel();
-      this.setDriveActivePanel('save-review');
-      return;
-    }
-
-    this.renderDriveSummaryPanel();
-    this.setDriveActivePanel('summary');
-  }
-
-  private renderDriveSaveReviewPanel(): void {
-    const container = byId('drive-save-review-list');
-    container.innerHTML = '';
-
-    const romById = new Map(this.driveAvailableRoms.map((r) => [r.id, r]));
-
-    this.drivePendingSaves.forEach((pending) => {
-      const card = document.createElement('div');
-      card.className = 'drive-save-card';
-
-      const header = document.createElement('div');
-      header.className = 'drive-save-card-header';
-
-      const title = document.createElement('strong');
-      title.className = 'small';
-      title.textContent = `${pending.driveFile.name} (${formatBytes(pending.parsed.saveBytes.byteLength)})`;
-
-      const badge = document.createElement('span');
-      if (pending.match.status === 'matched') {
-        badge.className = 'badge badge--ok';
-        badge.textContent = 'Matched';
-      } else if (pending.match.status === 'ambiguous') {
-        badge.className = 'badge badge--warn';
-        badge.textContent = 'Ambiguous — pick game';
-      } else {
-        badge.className = 'badge badge--warn';
-        badge.textContent = 'Unmatched — pick game';
+        badge.className = "badge badge--warn";
+        badge.textContent = "Unmatched — pick game";
       }
 
       header.appendChild(title);
       header.appendChild(badge);
       card.appendChild(header);
 
-      const reason = document.createElement('div');
-      reason.className = 'muted small';
-      const shotNote = pending.parsed.screenshotPng ? ' · includes save screenshot' : '';
+      const reason = document.createElement("div");
+      reason.className = "muted small";
+      const shotNote = pending.parsed.screenshotPng ? " · includes save screenshot" : "";
       reason.textContent = `${pending.match.reason}${shotNote}`;
       card.appendChild(reason);
 
-      const select = document.createElement('select');
-      select.className = 'drive-save-select';
-      select.setAttribute('aria-label', `Target game for ${pending.driveFile.name}`);
+      const select = document.createElement("select");
+      select.className = "save-target-select";
+      select.setAttribute("aria-label", `Target game for ${pending.fileName}`);
 
-      const skipOpt = document.createElement('option');
-      skipOpt.value = '';
+      const skipOpt = document.createElement("option");
+      skipOpt.value = "";
       skipOpt.textContent =
-        this.driveAvailableRoms.length === 0
-          ? '-- No ROMs in library (skip) --'
-          : '-- Select target game (or skip) --';
+        this.batchAvailableRoms.length === 0
+          ? "-- No ROMs in library (skip) --"
+          : "-- Select target game (or skip) --";
       select.appendChild(skipOpt);
 
       // Put top match candidates first, then remaining ROMs
       const prioritizedIds = new Set(pending.match.candidates.map((c) => c.rom.id));
       const orderedRoms = [
         ...pending.match.candidates.map((c) => c.rom),
-        ...this.driveAvailableRoms.filter((r) => !prioritizedIds.has(r.id)),
+        ...this.batchAvailableRoms.filter((r) => !prioritizedIds.has(r.id)),
       ];
 
       for (const rom of orderedRoms) {
-        const opt = document.createElement('option');
+        const opt = document.createElement("option");
         opt.value = rom.id;
-        opt.textContent = `${rom.title} [${rom.gameCode}]${rom.hasSave ? ' (has existing save)' : ''}`;
+        opt.textContent = `${rom.title} [${rom.gameCode}]${rom.hasSave ? " (has existing save)" : ""}`;
         select.appendChild(opt);
       }
       select.value = pending.selectedRomId;
 
-      const overwriteContainer = document.createElement('div');
+      const overwriteContainer = document.createElement("div");
       const renderOverwriteWarning = () => {
-        overwriteContainer.innerHTML = '';
+        overwriteContainer.innerHTML = "";
         const chosenRom = romById.get(pending.selectedRomId);
         if (!chosenRom || !chosenRom.hasSave) return;
 
-        const box = document.createElement('div');
-        box.className = 'drive-overwrite-box';
+        const box = document.createElement("div");
+        box.className = "save-overwrite-box";
 
-        const warnText = document.createElement('div');
+        const warnText = document.createElement("div");
         const tsText = chosenRom.saveUpdatedAt
           ? formatShortTimestamp(chosenRom.saveUpdatedAt)
-          : 'unknown time';
+          : "unknown time";
         warnText.textContent = `Warning: "${chosenRom.title}" already has a save (updated ${tsText}). An automatic backup will be stored locally before overwriting.`;
         box.appendChild(warnText);
 
-        const actionsRow = document.createElement('div');
-        actionsRow.className = 'row-actions';
-        const downloadExistingBtn = document.createElement('button');
-        downloadExistingBtn.type = 'button';
-        downloadExistingBtn.className = 'btn btn--secondary btn--sm';
-        downloadExistingBtn.textContent = 'Download Existing .sav';
-        downloadExistingBtn.addEventListener('click', () => {
+        const actionsRow = document.createElement("div");
+        actionsRow.className = "row-actions";
+        const downloadExistingBtn = document.createElement("button");
+        downloadExistingBtn.type = "button";
+        downloadExistingBtn.className = "btn btn--secondary btn--sm";
+        downloadExistingBtn.textContent = "Download Existing .sav";
+        downloadExistingBtn.addEventListener("click", () => {
           void this.exportRomSaveFromLibrary(chosenRom);
         });
         actionsRow.appendChild(downloadExistingBtn);
         box.appendChild(actionsRow);
 
-        const confirmLabel = document.createElement('label');
-        confirmLabel.className = 'drive-overwrite-confirm-label';
-        const confirmCheck = document.createElement('input');
-        confirmCheck.type = 'checkbox';
+        const confirmLabel = document.createElement("label");
+        confirmLabel.className = "save-overwrite-confirm-label";
+        const confirmCheck = document.createElement("input");
+        confirmCheck.type = "checkbox";
         confirmCheck.checked = pending.overwriteConfirmed;
-        confirmCheck.addEventListener('change', () => {
+        confirmCheck.addEventListener("change", () => {
           pending.overwriteConfirmed = confirmCheck.checked;
         });
-        const labelSpan = document.createElement('span');
+        const labelSpan = document.createElement("span");
         labelSpan.textContent = `Confirm overwriting existing save for "${chosenRom.title}"`;
         confirmLabel.appendChild(confirmCheck);
         confirmLabel.appendChild(labelSpan);
@@ -2833,7 +2162,7 @@ class RustBoyAdvanceApp {
         overwriteContainer.appendChild(box);
       };
 
-      select.addEventListener('change', () => {
+      select.addEventListener("change", () => {
         pending.selectedRomId = select.value;
         pending.overwriteConfirmed = false;
         renderOverwriteWarning();
@@ -2846,28 +2175,28 @@ class RustBoyAdvanceApp {
     });
   }
 
-  private async confirmDriveSaveImports(): Promise<void> {
-    const romById = new Map(this.driveAvailableRoms.map((r) => [r.id, r]));
+  private async confirmBatchSaveImports(): Promise<void> {
+    const romById = new Map(this.batchAvailableRoms.map((r) => [r.id, r]));
 
     // Require explicit confirmation checkbox for any selected target that already has a save
-    for (const pending of this.drivePendingSaves) {
+    for (const pending of this.pendingBatchSaves) {
       if (!pending.selectedRomId) continue;
       const rom = romById.get(pending.selectedRomId);
       if (rom?.hasSave && !pending.overwriteConfirmed) {
-        this.setDriveError(
+        this.setBatchSaveError(
           `Please tick "Confirm overwriting existing save for ${rom.title}" (or unselect it) before importing.`,
         );
         return;
       }
     }
 
-    this.setDriveError(null);
+    this.setBatchSaveError(null);
 
-    for (const pending of this.drivePendingSaves) {
+    for (const pending of this.pendingBatchSaves) {
       if (!pending.selectedRomId) {
-        this.driveSummaryEntries.push({
-          kind: 'duplicate',
-          message: `Skipped save "${pending.driveFile.name}" (no target game selected).`,
+        this.batchSummaryEntries.push({
+          kind: "duplicate",
+          message: `Skipped save "${pending.fileName}" (no target game selected).`,
         });
         continue;
       }
@@ -2876,76 +2205,75 @@ class RustBoyAdvanceApp {
       const res = await importSaveForLibraryRom({
         storage: this.storage,
         romId: targetRomId,
-        fileName: pending.driveFile.name,
+        fileName: pending.fileName,
         saveBytes: pending.rawBytes,
         validateAndNormalizeBackup: (romBytes, saveBytes) =>
           validate_and_normalize_backup(romBytes, saveBytes),
-        // Confirmation was already checked explicitly in the review panel above
         confirmOverwrite: () => pending.overwriteConfirmed,
       });
 
       if (res.ok) {
         const notes: string[] = [];
-        if (res.restoredScreenshot) notes.push('screenshot restored');
-        if (res.backupCreated) notes.push('previous save backed up');
-        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
-        this.driveSummaryEntries.push({
-          kind: 'ok',
-          message: `Imported save "${pending.driveFile.name}" into "${res.romTitle}"${suffix}`,
+        if (res.restoredScreenshot) notes.push("screenshot restored");
+        if (res.backupCreated) notes.push("previous save backed up");
+        const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
+        this.batchSummaryEntries.push({
+          kind: "ok",
+          message: `Imported save "${pending.fileName}" into "${res.romTitle}"${suffix}`,
           restoreRomId: res.backupCreated ? targetRomId : undefined,
           restoreRomTitle: res.backupCreated ? res.romTitle : undefined,
         });
       } else {
-        this.driveSummaryEntries.push({
-          kind: 'error',
+        this.batchSummaryEntries.push({
+          kind: "error",
           message: res.error,
         });
       }
     }
 
-    this.drivePendingSaves = [];
+    this.pendingBatchSaves = [];
     await this.refreshLibraryUi();
-    this.renderDriveSummaryPanel();
-    this.setDriveActivePanel('summary');
+    this.renderBatchSaveSummaryPanel();
+    this.setBatchSaveModalPanel("summary");
   }
 
-  private renderDriveSummaryPanel(): void {
-    const listEl = byId<HTMLUListElement>('drive-summary-list');
-    listEl.innerHTML = '';
+  private renderBatchSaveSummaryPanel(): void {
+    const listEl = byId<HTMLUListElement>("batch-save-summary-list");
+    listEl.innerHTML = "";
 
-    if (this.driveSummaryEntries.length === 0) {
-      const li = document.createElement('li');
-      li.className = 'drive-summary-item';
-      li.textContent = 'No files were imported.';
+    if (this.batchSummaryEntries.length === 0) {
+      const li = document.createElement("li");
+      li.className = "import-summary-item";
+      li.textContent = "No files were imported.";
       listEl.appendChild(li);
       return;
     }
 
-    for (const entry of this.driveSummaryEntries) {
-      const li = document.createElement('li');
-      li.className = `drive-summary-item drive-summary-item--${entry.kind}`;
+    for (const entry of this.batchSummaryEntries) {
+      const li = document.createElement("li");
+      li.className = `import-summary-item import-summary-item--${entry.kind}`;
 
-      const msg = document.createElement('span');
+      const msg = document.createElement("span");
       msg.textContent = entry.message;
       li.appendChild(msg);
 
       if (entry.restoreRomId && entry.restoreRomTitle) {
         const romId = entry.restoreRomId;
         const romTitle = entry.restoreRomTitle;
-        const undoBtn = document.createElement('button');
-        undoBtn.type = 'button';
-        undoBtn.className = 'btn btn--ghost btn--sm';
-        undoBtn.textContent = 'Undo / Restore Prev .sav';
-        undoBtn.addEventListener('click', async () => {
+        const undoBtn = document.createElement("button");
+        undoBtn.type = "button";
+        undoBtn.className = "btn btn--ghost btn--sm";
+        undoBtn.textContent = "Undo / Restore Prev .sav";
+        undoBtn.addEventListener("click", async () => {
           const restored = await restorePreOverwriteSaveBackup(this.storage, romId);
           if (!restored.ok) {
-            this.showToast(restored.error, 'error');
+            this.showToast(restored.error, "error");
             return;
           }
           undoBtn.disabled = true;
-          undoBtn.textContent = 'Restored';
+          undoBtn.textContent = "Restored";
           await this.refreshLibraryUi();
-          this.showToast(`Restored previous .sav for ${romTitle}.`, 'success');
+          this.showToast(`Restored previous .sav for ${romTitle}.`, "success");
         });
         li.appendChild(undoBtn);
       }
@@ -3126,112 +2454,27 @@ class RustBoyAdvanceApp {
       });
     }
 
-    // Google Drive import button on Library screen
-    byId('btn-open-drive-import').addEventListener('click', () => {
-      this.openDriveModal();
-    });
-
-    // Google Drive modal controls
-    byId('btn-close-drive-modal').addEventListener('click', () => this.closeDriveModal());
-    byId('btn-drive-done').addEventListener('click', () => this.closeDriveModal());
-    byId('drive-modal').addEventListener('click', (e) => {
-      if (e.target === e.currentTarget && !this.driveImportAbort) {
-        this.closeDriveModal();
+    // Batch save import modal controls
+    byId('btn-close-batch-save-modal').addEventListener('click', () => this.closeBatchSaveModal());
+    byId('btn-batch-save-done').addEventListener('click', () => this.closeBatchSaveModal());
+    byId('batch-save-modal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        this.closeBatchSaveModal();
       }
     });
-
-    byId('btn-drive-connect').addEventListener('click', () => {
-      void this.connectGoogleDrive(false);
+    byId('btn-batch-confirm-saves').addEventListener('click', () => {
+      void this.confirmBatchSaveImports();
     });
-    byId('btn-drive-switch-account').addEventListener('click', () => {
-      void this.connectGoogleDrive(true);
-    });
-    byId('btn-drive-disconnect').addEventListener('click', () => {
-      void this.disconnectGoogleDrive();
-    });
-    byId('btn-drive-setup-save').addEventListener('click', () => {
-      const input = byId<HTMLInputElement>('drive-setup-client-id-input');
-      void this.saveGoogleClientIdSetting(input.value);
-    });
-
-    byId<HTMLFormElement>('drive-search-form').addEventListener('submit', (e) => {
-      e.preventDefault();
-      const q = byId<HTMLInputElement>('drive-search-input').value.trim();
-      this.driveSearchQuery = q;
-      byId('btn-drive-clear-search').hidden = q.length === 0;
-      void this.loadDriveCurrentView();
-    });
-    byId('btn-drive-clear-search').addEventListener('click', () => {
-      this.driveSearchQuery = '';
-      byId<HTMLInputElement>('drive-search-input').value = '';
-      byId('btn-drive-clear-search').hidden = true;
-      void this.loadDriveCurrentView();
-    });
-    byId('btn-drive-back').addEventListener('click', () => {
-      if (this.driveSearchQuery) {
-        this.driveSearchQuery = '';
-        byId<HTMLInputElement>('drive-search-input').value = '';
-        byId('btn-drive-clear-search').hidden = true;
-        void this.loadDriveCurrentView();
-        return;
-      }
-      if (this.driveFolderStack.length > 1) {
-        this.driveFolderStack.pop();
-        void this.loadDriveCurrentView();
-      }
-    });
-    byId('btn-drive-refresh').addEventListener('click', () => {
-      void this.loadDriveCurrentView();
-    });
-    byId('btn-drive-load-more').addEventListener('click', () => {
-      void this.loadDriveCurrentView(true);
-    });
-    byId('btn-drive-clear-selection').addEventListener('click', () => {
-      this.driveSelectedItems.clear();
-      this.renderDriveFileList();
-    });
-    byId('btn-drive-import-selected').addEventListener('click', () => {
-      void this.importSelectedDriveItems();
-    });
-    byId('btn-drive-cancel-import').addEventListener('click', () => {
-      this.driveImportAbort?.abort();
-    });
-    byId('btn-drive-confirm-saves').addEventListener('click', () => {
-      void this.confirmDriveSaveImports();
-    });
-    byId('btn-drive-skip-saves').addEventListener('click', () => {
-      for (const pending of this.drivePendingSaves) {
-        this.driveSummaryEntries.push({
+    byId('btn-batch-skip-saves').addEventListener('click', () => {
+      for (const pending of this.pendingBatchSaves) {
+        this.batchSummaryEntries.push({
           kind: 'duplicate',
-          message: `Skipped save "${pending.driveFile.name}".`,
+          message: `Skipped save "${pending.fileName}".`,
         });
       }
-      this.drivePendingSaves = [];
-      this.renderDriveSummaryPanel();
-      this.setDriveActivePanel('summary');
-    });
-    byId('btn-drive-browse-more').addEventListener('click', () => {
-      if (this.driveModalMode !== 'drive') {
-        this.closeDriveModal();
-        return;
-      }
-      this.setDriveError(null);
-      this.renderDriveModalChrome();
-      if (this.driveAuth.isConnected()) {
-        void this.loadDriveCurrentView();
-      }
-    });
-
-    // Settings Google Drive OAuth Client ID controls
-    byId('btn-save-google-client-id').addEventListener('click', () => {
-      const input = byId<HTMLInputElement>('setting-google-client-id');
-      void this.saveGoogleClientIdSetting(input.value);
-    });
-    byId('btn-clear-google-client-id').addEventListener('click', () => {
-      void this.saveGoogleClientIdSetting('');
-    });
-    byId('btn-settings-drive-disconnect').addEventListener('click', () => {
-      void this.disconnectGoogleDrive();
+      this.pendingBatchSaves = [];
+      this.renderBatchSaveSummaryPanel();
+      this.setBatchSaveModalPanel('summary');
     });
 
     // Local save overwrite confirmation modal
@@ -3254,7 +2497,7 @@ class RustBoyAdvanceApp {
       }
     });
 
-    // ROM input (multi-select; also accepts .sav / save-bundle .zip via native iOS Files / Drive / iCloud)
+    // ROM input (multi-select; works with iOS Files picker across iCloud Drive, Google Drive & SMB shares)
     const romInput = byId<HTMLInputElement>('rom-file-input');
     romInput.addEventListener('change', () => {
       if (romInput.files) {
@@ -3263,7 +2506,7 @@ class RustBoyAdvanceApp {
       romInput.value = '';
     });
 
-    // Batch Save Import input (multi-select .sav / save-bundle .zip via native iOS Files / Drive / iCloud)
+    // Batch Save Import input (multi-select .sav / save-bundle .zip via native Files picker)
     const batchSavInput = byId<HTMLInputElement>('library-batch-import-sav-input');
     batchSavInput.addEventListener('change', () => {
       if (batchSavInput.files) {
@@ -3470,11 +2713,9 @@ class RustBoyAdvanceApp {
         this.finishLocalSaveOverwriteModal(false);
         return;
       }
-      if (!byId('drive-modal').hidden) {
-        if (!this.driveImportAbort) {
-          e.preventDefault();
-          this.closeDriveModal();
-        }
+      if (!byId('batch-save-modal').hidden) {
+        e.preventDefault();
+        this.closeBatchSaveModal();
         return;
       }
       if (byId('settings-modal').hidden) {
