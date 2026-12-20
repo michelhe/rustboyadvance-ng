@@ -90,7 +90,7 @@ impl SoundController {
         let resampler = CosineResampler::new(32768_f32, audio_device_sample_rate);
         let dc_blocker = DcBlocker::new(audio_device_sample_rate);
         let cycles_per_sample = 512;
-        sched.schedule((EventType::Apu(ApuEvent::Sample), cycles_per_sample as u64));
+        sched.schedule((EventType::Apu(ApuEvent::Sample), cycles_per_sample));
         SoundController {
             mse: false,
             left_volume: 0,
@@ -390,10 +390,7 @@ impl SoundController {
                     as i16,
             ]);
         });
-        (
-            EventType::Apu(ApuEvent::Sample),
-            self.cycles_per_sample as u64,
-        )
+        (EventType::Apu(ApuEvent::Sample), self.cycles_per_sample)
     }
 
     pub fn on_event(

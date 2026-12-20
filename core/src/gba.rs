@@ -30,7 +30,7 @@ pub struct GameBoyAdvance {
     pub cpu: Box<Arm7tdmiCore<SysBus>>,
     interrupt_flags: SharedInterruptFlags,
     audio_interface: DynAudioInterface,
-    overshoot: u64,
+    overshoot: usize,
     pub(crate) debugger: Option<DebuggerRequestHandler>,
 }
 
@@ -134,7 +134,7 @@ impl GameBoyAdvance {
             cpu: arm7tdmi,
             interrupt_flags: interrupts,
             audio_interface,
-            overshoot: decoded.overshoot,
+            overshoot: decoded.overshoot as usize,
             debugger: None,
         })
     }
@@ -149,7 +149,7 @@ impl GameBoyAdvance {
             ewram: Box::from(bus.get_ewram()),
             interrupt_flags: self.interrupt_flags.get().value(),
             scheduler: bus.scheduler.clone(),
-            overshoot: self.overshoot,
+            overshoot: self.overshoot as u64,
             bios_last_opcode: bus.bios.last_opcode(),
         };
 
@@ -173,7 +173,7 @@ impl GameBoyAdvance {
         bus.bios.set_last_opcode(decoded.bios_last_opcode);
         bus.on_waitcnt_written(bus.io.waitcnt);
         bus.cartridge.update_from(decoded.cartridge);
-        self.overshoot = decoded.overshoot;
+        self.overshoot = decoded.overshoot as usize;
 
         Ok(())
     }
@@ -305,9 +305,9 @@ impl GameBoyAdvance {
     /// Runs the emulation for a given amount of cycles
     /// @return number of cycle actually ran
     #[inline]
-    pub(super) fn run<const CHECK_BREAKPOINTS: bool>(&mut self, cycles_to_run: u64) -> u64 {
+    pub(super) fn run<const CHECK_BREAKPOINTS: bool>(&mut self, cycles_to_run: usize) -> usize {
         let start_time = self.cpu.bus.scheduler.timestamp();
-        let end_time = start_time + cycles_to_run;
+        let end_time = start_time.wrapping_add(cycles_to_run);
 
         // Register an event to mark the end of this run
         self.cpu
@@ -319,9 +319,12 @@ impl GameBoyAdvance {
             // The tricky part is to avoid unnecessary calls for Scheduler::handle_events,
             // performance-wise it would be best to run as many cycles as fast as possible while we know there are no pending events.
             // Safety: Since we pushed a RunLimitReached event, we know this check has a hard limit
-            while self.cpu.bus.scheduler.timestamp()
-                <= unsafe { self.cpu.bus.scheduler.timestamp_of_next_event_unchecked() }
-            {
+            while unsafe {
+                self.cpu
+                    .bus
+                    .scheduler
+                    .is_before_or_at_next_event_unchecked()
+            } {
                 self.single_step();
                 if CHECK_BREAKPOINTS && let Some(bp) = self.cpu.check_breakpoint() {
                     debug!("Arm7tdmi breakpoint hit 0x{:08x}", bp);
@@ -342,11 +345,7 @@ impl GameBoyAdvance {
             }
         }
 
-        self.cpu
-            .bus
-            .scheduler
-            .timestamp()
-            .saturating_sub(start_time)
+        self.cpu.bus.scheduler.timestamp().wrapping_sub(start_time)
     }
 
     /// Handle all pending scheduler events and return if run limit was reached.
@@ -389,7 +388,7 @@ impl GameBoyAdvance {
                 self.cpu
                     .bus
                     .scheduler
-                    .schedule_at(new_event, event_time + when)
+                    .schedule_at(new_event, event_time.wrapping_add(when))
             }
         }
         false

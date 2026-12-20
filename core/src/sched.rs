@@ -34,11 +34,11 @@ pub enum EventType {
 pub struct Event {
     typ: EventType,
     /// Timestamp in cycles
-    time: u64,
+    time: usize,
 }
 
 impl Event {
-    pub fn new(typ: EventType, time: u64) -> Event {
+    pub fn new(typ: EventType, time: usize) -> Event {
         Event { typ, time }
     }
 
@@ -49,14 +49,13 @@ impl Event {
 }
 
 /// Future event is an event to be scheduled in x cycles from now
-pub type FutureEvent = (EventType, u64);
+pub type FutureEvent = (EventType, usize);
 
 impl Ord for Event {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .time
-            .cmp(&self.time)
+        (other.time.wrapping_sub(self.time) as isize)
+            .cmp(&0)
             .then_with(|| other.typ.cmp(&self.typ))
     }
 }
@@ -76,7 +75,7 @@ impl PartialOrd for Event {
 /// The main emulation loop can then call `Scheduler::pop_pending_event` to handle the events.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Scheduler {
-    timestamp: u64,
+    timestamp: usize,
     events: BinaryHeap<Event>,
 }
 
@@ -107,19 +106,19 @@ impl Scheduler {
     }
 
     #[inline]
-    pub fn peek_next_with_time(&self) -> Option<(EventType, u64)> {
+    pub fn peek_next_with_time(&self) -> Option<(EventType, usize)> {
         self.events.peek().map(|e| (e.typ, e.time))
     }
 
     /// Schedule an event to be executed in `when` cycles from now
     pub fn schedule(&mut self, event: FutureEvent) {
         let (typ, when) = event;
-        let event = Event::new(typ, self.timestamp + when);
+        let event = Event::new(typ, self.timestamp.wrapping_add(when));
         self.events.push(event);
     }
 
     /// Schedule an event to be executed at an exact timestamp, can be used to schedule "past" events.
-    pub fn schedule_at(&mut self, event_typ: EventType, timestamp: u64) {
+    pub fn schedule_at(&mut self, event_typ: EventType, timestamp: usize) {
         self.events.push(Event::new(event_typ, timestamp));
     }
 
@@ -136,13 +135,13 @@ impl Scheduler {
 
     /// Updates the scheduler timestamp
     #[inline]
-    pub fn update(&mut self, cycles: u64) {
-        self.timestamp += cycles;
+    pub fn update(&mut self, cycles: usize) {
+        self.timestamp = self.timestamp.wrapping_add(cycles);
     }
 
-    pub fn pop_pending_event(&mut self) -> Option<(EventType, u64)> {
+    pub fn pop_pending_event(&mut self) -> Option<(EventType, usize)> {
         if let Some(event) = self.events.peek() {
-            if self.timestamp >= event.time {
+            if (self.timestamp.wrapping_sub(event.time) as isize) >= 0 {
                 // remove the event
                 let event = self.events.pop().unwrap_or_else(|| unreachable!());
                 Some((event.get_type(), event.time))
@@ -156,13 +155,14 @@ impl Scheduler {
 
     #[inline]
     pub fn fast_forward_to_next(&mut self) {
-        self.timestamp += self.get_cycles_to_next_event();
+        self.timestamp = self.timestamp.wrapping_add(self.get_cycles_to_next_event());
     }
 
     #[inline]
-    pub fn get_cycles_to_next_event(&self) -> u64 {
+    pub fn get_cycles_to_next_event(&self) -> usize {
         if let Some(event) = self.events.peek() {
-            event.time.saturating_sub(self.timestamp)
+            let delta = event.time.wrapping_sub(self.timestamp) as isize;
+            if delta > 0 { delta as usize } else { 0 }
         } else {
             0
         }
@@ -170,7 +170,7 @@ impl Scheduler {
 
     #[inline]
     /// Safety - Onyl safe to call when we know the event queue is not empty
-    pub unsafe fn timestamp_of_next_event_unchecked(&self) -> u64 {
+    pub unsafe fn timestamp_of_next_event_unchecked(&self) -> usize {
         self.events
             .peek()
             .unwrap_or_else(|| unsafe { std::hint::unreachable_unchecked() })
@@ -178,7 +178,16 @@ impl Scheduler {
     }
 
     #[inline]
-    pub fn timestamp(&self) -> u64 {
+    /// Returns whether `self.timestamp` is before or at the next event's timestamp using
+    /// wrap-safe modular half-range comparison.
+    /// Safety - Only safe to call when we know the event queue is not empty
+    pub unsafe fn is_before_or_at_next_event_unchecked(&self) -> bool {
+        let next_time = unsafe { self.timestamp_of_next_event_unchecked() };
+        (next_time.wrapping_sub(self.timestamp) as isize) >= 0
+    }
+
+    #[inline]
+    pub fn timestamp(&self) -> usize {
         self.timestamp
     }
 
@@ -187,10 +196,10 @@ impl Scheduler {
         self.events.is_empty()
     }
 
-    pub fn measure_cycles<F: FnMut()>(&mut self, mut f: F) -> u64 {
+    pub fn measure_cycles<F: FnMut()>(&mut self, mut f: F) -> usize {
         let start = self.timestamp;
         f();
-        self.timestamp.saturating_sub(start)
+        self.timestamp.wrapping_sub(start)
     }
 }
 
@@ -234,7 +243,7 @@ mod test {
         fn is_event_done(&self, e: EventType) -> bool {
             (self.event_bitmask & get_event_bit(e)) != 0
         }
-        fn handle_event(&mut self, e: EventType, extra_cycles: u64) {
+        fn handle_event(&mut self, e: EventType, extra_cycles: usize) {
             println!("[holder] got event {:?} extra_cycles {}", e, extra_cycles);
             self.event_bitmask |= get_event_bit(e);
         }
@@ -338,33 +347,56 @@ mod test {
     }
 
     #[test]
-    fn test_scheduler_crosses_u32_max() {
+    fn test_scheduler_wraps_across_usize_max() {
         let mut sched = Scheduler::new();
-        // Exact frame-15290 timestamp right below u32::MAX (4_294_967_295)
-        let base: u64 = 15_290 * 280_896;
-        sched.update(base + 2);
-        assert!(sched.timestamp() < u32::MAX as u64);
+        // Position 100 cycles below usize::MAX (exercises wraparound on both 32-bit and 64-bit)
+        let start = usize::MAX - 99;
+        sched.update(start);
 
-        let limit = sched.timestamp() + 280_896;
-        assert!(limit > u32::MAX as u64);
-        sched.schedule_at(EventType::RunLimitReached, limit);
-        sched.schedule((EventType::Gpu(GpuEvent::VBlankHBlank), 100));
+        let pre_wrap = start.wrapping_add(40); // usize::MAX - 59
+        let post_wrap_early = start.wrapping_add(150); // 50
+        let post_wrap_limit = start.wrapping_add(280_896); // 280_796
 
-        // GPU event must fire before RunLimitReached across the 32-bit boundary
+        // Insert wrapped events before pre-wrap event to verify BinaryHeap modular ordering
+        sched.schedule_at(EventType::RunLimitReached, post_wrap_limit);
+        sched.schedule((EventType::Apu(ApuEvent::Sample), 150));
+        sched.schedule((EventType::Gpu(GpuEvent::VBlankHBlank), 150)); // equal timestamp tie
+        sched.schedule((EventType::Gpu(GpuEvent::HBlank), 40));
+
         assert_eq!(sched.pop_pending_event(), None);
-        assert_eq!(sched.get_cycles_to_next_event(), 100);
+        assert!(unsafe { sched.is_before_or_at_next_event_unchecked() });
+        assert_eq!(sched.get_cycles_to_next_event(), 40);
+
+        // 1. Pre-wrap event pops first
         sched.fast_forward_to_next();
+        assert_eq!(sched.timestamp(), pre_wrap);
         assert_eq!(
             sched.pop_pending_event(),
-            Some((EventType::Gpu(GpuEvent::VBlankHBlank), base + 102))
+            Some((EventType::Gpu(GpuEvent::HBlank), pre_wrap))
         );
 
-        // RunLimitReached fires strictly above u32::MAX
+        // 2. Post-wrap events pop next in deterministic EventType tie-break order (Gpu < Apu)
+        assert_eq!(sched.get_cycles_to_next_event(), 110);
+        let before_wrap = sched.timestamp();
         sched.fast_forward_to_next();
-        assert_eq!(sched.timestamp(), limit);
+        assert_eq!(sched.timestamp().wrapping_sub(before_wrap), 110);
+        assert_eq!(sched.timestamp(), post_wrap_early);
         assert_eq!(
             sched.pop_pending_event(),
-            Some((EventType::RunLimitReached, limit))
+            Some((EventType::Gpu(GpuEvent::VBlankHBlank), post_wrap_early))
+        );
+        assert_eq!(
+            sched.pop_pending_event(),
+            Some((EventType::Apu(ApuEvent::Sample), post_wrap_early))
+        );
+
+        // 3. Overdue check across wrap boundary: step 2 cycles past RunLimitReached
+        sched.update(post_wrap_limit.wrapping_sub(sched.timestamp()) + 2);
+        assert!(!unsafe { sched.is_before_or_at_next_event_unchecked() });
+        assert_eq!(sched.get_cycles_to_next_event(), 0);
+        assert_eq!(
+            sched.pop_pending_event(),
+            Some((EventType::RunLimitReached, post_wrap_limit))
         );
     }
 }

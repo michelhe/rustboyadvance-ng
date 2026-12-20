@@ -66,7 +66,7 @@ pub struct CpuRegistersDump {
     pub state: &'static str,
     pub thumb: bool,
     pub flags: CpuFlagsDump,
-    pub scheduler_timestamp: u64,
+    pub scheduler_timestamp: usize,
     pub haltcnt: String,
     pub ie: String,
     #[serde(rename = "if")]
@@ -136,7 +136,7 @@ fn hex32(val: u32) -> String {
 #[derive(Clone, Debug)]
 pub struct TraceEntry {
     pub frame: usize,
-    pub cycle: u64,
+    pub cycle: usize,
     pub pc: u32,
     pub thumb: bool,
     pub opcode: u32,
@@ -306,7 +306,7 @@ impl GameBoyAdvance {
     }
 
     /// Return the current scheduler cycle timestamp.
-    pub fn scheduler_timestamp(&self) -> u64 {
+    pub fn scheduler_timestamp(&self) -> usize {
         self.cpu.bus.scheduler.timestamp()
     }
 
@@ -323,7 +323,7 @@ impl GameBoyAdvance {
     pub fn capture_trace_entry(
         &self,
         frame: usize,
-        cycle: u64,
+        cycle: usize,
         pc: u32,
         thumb: bool,
         opcode: u32,
@@ -344,13 +344,13 @@ impl GameBoyAdvance {
 
     /// Run one frame while invoking `on_cpu_step(gba, cycle, pc, thumb, opcode)` before each CPU step.
     /// If `on_cpu_step` returns `true`, execution stops immediately and this method returns `true`.
-    pub fn frame_with_trace<F>(&mut self, overshoot: &mut u64, mut on_cpu_step: F) -> bool
+    pub fn frame_with_trace<F>(&mut self, overshoot: &mut usize, mut on_cpu_step: F) -> bool
     where
-        F: FnMut(&GameBoyAdvance, u64, u32, bool, u32) -> bool,
+        F: FnMut(&GameBoyAdvance, usize, u32, bool, u32) -> bool,
     {
         let cycles_to_run = CYCLES_FULL_REFRESH.saturating_sub(*overshoot);
         let start_time = self.cpu.bus.scheduler.timestamp();
-        let end_time = start_time + cycles_to_run;
+        let end_time = start_time.wrapping_add(cycles_to_run);
 
         self.cpu
             .bus
@@ -360,9 +360,12 @@ impl GameBoyAdvance {
         let mut stopped = false;
 
         'running: loop {
-            while self.cpu.bus.scheduler.timestamp()
-                <= unsafe { self.cpu.bus.scheduler.timestamp_of_next_event_unchecked() }
-            {
+            while unsafe {
+                self.cpu
+                    .bus
+                    .scheduler
+                    .is_before_or_at_next_event_unchecked()
+            } {
                 match self.get_bus_master() {
                     Some(BusMaster::Dma) => self.dma_step(),
                     Some(BusMaster::Cpu) => {
@@ -406,12 +409,7 @@ impl GameBoyAdvance {
             }
         }
 
-        let elapsed = self
-            .cpu
-            .bus
-            .scheduler
-            .timestamp()
-            .saturating_sub(start_time);
+        let elapsed = self.cpu.bus.scheduler.timestamp().wrapping_sub(start_time);
         *overshoot = elapsed.saturating_sub(cycles_to_run);
         stopped
     }
@@ -606,7 +604,7 @@ impl GameBoyAdvance {
         let ts = sched.timestamp();
         match sched.peek_next_with_time() {
             Some((ev, ev_time)) => {
-                let delta = (ev_time as i128) - (ts as i128);
+                let delta = ev_time.wrapping_sub(ts) as isize;
                 let _ = writeln!(
                     out,
                     "timestamp={} pending={} next={:?} at={} (delta={:+})",

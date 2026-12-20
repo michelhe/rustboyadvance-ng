@@ -460,10 +460,9 @@ export function runSuiteWithEmulator(Emulator, opts) {
     }
   });
 
-  // 1b. 32-bit scheduler/timer wraparound regression test on wasm32 (crosses 2^32 cycles / frame 15,290)
+  // 1b. 32-bit scheduler/timer wraparound regression test on wasm32 (crosses u32::MAX -> 0 at frame 15,290)
   runCase('synthetic/scheduler-u32-wraparound (crosses 2^32 cycles)', () => {
     const CYCLES_FULL_REFRESH = 280896;
-    const U32_MAX = 0xffff_ffff;
     const bios = buildRegressionBios();
     const rom = buildSchedulerWrapRom();
     const { ctx, state } = makeMockCanvasCtx();
@@ -484,6 +483,7 @@ export function runSuiteWithEmulator(Emulator, opts) {
       let prevVblanks = 5;
       let prevTm0 = 0;
       let prevPixel0 = -1;
+      let wrapped = false;
 
       for (let step = 1; step <= 8; step++) {
         emu.run_frame(ctx);
@@ -494,17 +494,22 @@ export function runSuiteWithEmulator(Emulator, opts) {
         const vblanks = dv.getUint32(0x200, true);
         const tm0 = dv.getUint32(0x204, true);
         const pixel0 = state.lastImg.data[0];
+        const elapsed = (cpu.scheduler_timestamp - prevTs) >>> 0;
+
+        if (cpu.scheduler_timestamp < prevTs) {
+          wrapped = true;
+        }
 
         assert(
-          cpu.scheduler_timestamp >= prevTs + CYCLES_FULL_REFRESH - 64,
-          `step ${step}: scheduler stalled/wrapped (prev=${prevTs}, cur=${cpu.scheduler_timestamp})`
+          elapsed >= CYCLES_FULL_REFRESH - 64 && elapsed <= CYCLES_FULL_REFRESH + 64,
+          `step ${step}: scheduler stalled/miscalculated across wrap (prev=${prevTs}, cur=${cpu.scheduler_timestamp}, elapsed=${elapsed})`
         );
         assert(
           vblanks === prevVblanks + 1,
           `step ${step}: VBlank IRQ stopped firing (prev=${prevVblanks}, cur=${vblanks})`
         );
-        assert(samples > 0, `step ${step}: audio stopped generating samples across u32::MAX`);
-        assert(pixel0 !== prevPixel0, `step ${step}: framebuffer froze across u32::MAX`);
+        assert(samples > 0, `step ${step}: audio stopped generating samples across u32::MAX wrap`);
+        assert(pixel0 !== prevPixel0, `step ${step}: framebuffer froze across u32::MAX wrap`);
         if (step >= 2) {
           assert(
             tm0 >= prevTm0 + 4,
@@ -518,21 +523,23 @@ export function runSuiteWithEmulator(Emulator, opts) {
         prevPixel0 = pixel0;
       }
 
-      assert(prevTs > U32_MAX, `expected scheduler_timestamp > u32::MAX, got ${prevTs}`);
+      assert(wrapped, `expected 32-bit scheduler_timestamp to wrap across u32::MAX -> 0 (final=${prevTs})`);
 
-      // Verify save/restore strictly above u32::MAX continues running on wasm32
+      // Verify save/restore after wrapping past 0 continues running cleanly on wasm32
       const postWrapState = new Uint8Array(emu.save_state());
       emu.restore_snapshot(postWrapState);
       emu.run_frame(ctx);
       const afterRestoreTs = JSON.parse(emu.dump_cpu_registers_json()).scheduler_timestamp;
+      const afterRestoreElapsed = (afterRestoreTs - prevTs) >>> 0;
       const afterRestoreSamples = emu.collect_audio_samples().length;
       assert(
-        afterRestoreTs >= prevTs + CYCLES_FULL_REFRESH - 64,
-        `post-wrap restore stalled (prev=${prevTs}, cur=${afterRestoreTs})`
+        afterRestoreElapsed >= CYCLES_FULL_REFRESH - 64 &&
+          afterRestoreElapsed <= CYCLES_FULL_REFRESH + 64,
+        `post-wrap restore stalled (prev=${prevTs}, cur=${afterRestoreTs}, elapsed=${afterRestoreElapsed})`
       );
       assert(afterRestoreSamples > 0, 'post-wrap restore produced 0 audio samples');
 
-      return `final_ts=${afterRestoreTs} vblanks=${prevVblanks + 1} tm0_irqs=${prevTm0}`;
+      return `wrapped_ts=${afterRestoreTs} vblanks=${prevVblanks + 1} tm0_irqs=${prevTm0}`;
     } finally {
       emu.free();
     }

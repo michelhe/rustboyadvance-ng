@@ -597,8 +597,8 @@ fn main() {
     let mut rgb_buf = vec![0u8; DISPLAY_WIDTH * DISPLAY_HEIGHT * 3];
     let mut last_dumped_hash: Option<u32> = None;
     let mut change_dumps = 0usize;
-    let mut overshoot = 0u64;
-    let mut hit_stop_pc: Option<(usize, u64, u32)> = None;
+    let mut overshoot = 0usize;
+    let mut hit_stop_pc: Option<(usize, usize, u32)> = None;
     let mut current_frame = 0usize;
 
     // Install a panic hook that captures panic location so we can emit a compact report.

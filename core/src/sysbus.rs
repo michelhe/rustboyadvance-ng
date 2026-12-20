@@ -245,7 +245,7 @@ impl SysBus {
             }
         };
 
-        self.scheduler.update(*cycles as u64);
+        self.scheduler.update(*cycles);
     }
 
     /// Helper for "open-bus" accesses

@@ -17,7 +17,7 @@ fn build_vblank_and_timer_rom() -> Vec<u8> {
     write_u32(&mut rom, 0x0000, 0xEA00_003E);
 
     // Valid GBA header title + complement checksum
-    let title = b"SCHED64TEST";
+    let title = b"SCHEDWRAP";
     rom[0xA0..0xA0 + title.len()].copy_from_slice(title);
     let mut chk: u8 = 0;
     for &b in &rom[0xA0..=0xBC] {
@@ -84,19 +84,19 @@ fn build_vblank_and_timer_rom() -> Vec<u8> {
 }
 
 /// Shift the serialized `Scheduler` timestamp and pending event times in a bincode `SaveState`
-/// forward by `delta` cycles (safe while no timers are scheduled yet).
-fn shift_savestate_scheduler_cycles(state: &mut [u8], delta: u64) {
-    let read_u64 = |buf: &[u8], off: usize| -> u64 {
-        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+/// forward by `delta` cycles using wrapping `usize` arithmetic (safe while no timers are scheduled).
+fn shift_savestate_scheduler_cycles(state: &mut [u8], delta: usize) {
+    let read_usize = |buf: &[u8], off: usize| -> usize {
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as usize
     };
-    let write_u64 = |buf: &mut [u8], off: usize, val: u64| {
-        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    let write_usize = |buf: &mut [u8], off: usize, val: usize| {
+        buf[off..off + 8].copy_from_slice(&(val as u64).to_le_bytes());
     };
 
-    let old_ts = read_u64(state, 0);
-    write_u64(state, 0, old_ts + delta);
+    let old_ts = read_usize(state, 0);
+    write_usize(state, 0, old_ts.wrapping_add(delta));
 
-    let event_count = read_u64(state, 8) as usize;
+    let event_count = read_usize(state, 8);
     let mut off = 16;
     for _ in 0..event_count {
         let variant = u32::from_le_bytes(state[off..off + 4].try_into().unwrap());
@@ -107,18 +107,18 @@ fn shift_savestate_scheduler_cycles(state: &mut [u8], delta: u64) {
             3 | 4 => off += 8, // DmaActivateChannel(usize) | TimerOverflow(usize)
             other => panic!("unexpected EventType discriminant {other}"),
         }
-        let old_time = read_u64(state, off);
-        write_u64(state, off, old_time + delta);
+        let old_time = read_usize(state, off);
+        write_usize(state, off, old_time.wrapping_add(delta));
         off += 8;
     }
 }
 
 #[test]
-fn test_scheduler_and_timers_advance_past_u32_max() {
+fn test_scheduler_and_timers_wrap_cleanly_across_usize_max() {
     let rom = build_vblank_and_timer_rom();
     let mut gba = common::make_gba(&rom);
 
-    // Run 5 frames before shifting near the u32::MAX (frame 15,290) boundary
+    // Run 5 frames before shifting 2 frames below usize::MAX (exercises real wrap on 32-bit & 64-bit)
     for _ in 0..5 {
         gba.frame();
     }
@@ -126,33 +126,41 @@ fn test_scheduler_and_timers_advance_past_u32_max() {
     assert_eq!(common::read_u32_debug(&mut gba, 0x0300_0204), 0);
 
     let mut state = gba.save_state().expect("save_state failed");
-    shift_savestate_scheduler_cycles(&mut state, 15_283 * CYCLES_FULL_REFRESH);
+    let target_start = usize::MAX - (2 * CYCLES_FULL_REFRESH + 67_000);
+    let delta = target_start.wrapping_sub(gba.scheduler_timestamp());
+    shift_savestate_scheduler_cycles(&mut state, delta);
     gba.restore_state(&state).expect("restore_state failed");
 
     let mut prev_ts = gba.scheduler_timestamp();
     let mut prev_vblanks = common::read_u32_debug(&mut gba, 0x0300_0200);
     let mut prev_tm0_irqs = common::read_u32_debug(&mut gba, 0x0300_0204);
+    let mut wrapped = false;
 
-    // Step 8 frames (15,289..=15,296), crossing u32::MAX (4_294_967_295) on frame 15,291
+    // Step 8 frames across usize::MAX -> 0
     for step in 1..=8u32 {
         gba.frame();
         let ts = gba.scheduler_timestamp();
+        let elapsed = ts.wrapping_sub(prev_ts);
         let vblanks = common::read_u32_debug(&mut gba, 0x0300_0200);
         let tm0_irqs = common::read_u32_debug(&mut gba, 0x0300_0204);
 
+        if ts < prev_ts {
+            wrapped = true;
+        }
+
         assert!(
-            ts >= prev_ts + CYCLES_FULL_REFRESH - 64,
-            "step {step}: scheduler timestamp stalled or wrapped (prev={prev_ts}, cur={ts})"
+            (CYCLES_FULL_REFRESH - 64..=CYCLES_FULL_REFRESH + 64).contains(&elapsed),
+            "step {step}: unexpected cycle delta across wrap (prev={prev_ts}, cur={ts}, elapsed={elapsed})"
         );
         assert_eq!(
             vblanks,
             prev_vblanks + 1,
-            "step {step}: VBlank IRQ stopped firing across u32::MAX"
+            "step {step}: VBlank IRQ stopped firing across usize::MAX wrap"
         );
         if step >= 2 {
             assert!(
                 tm0_irqs >= prev_tm0_irqs + 4,
-                "step {step}: Timer 0 IRQs stopped firing across u32::MAX (prev={prev_tm0_irqs}, cur={tm0_irqs})"
+                "step {step}: Timer 0 IRQs stopped firing across usize::MAX wrap (prev={prev_tm0_irqs}, cur={tm0_irqs})"
             );
         }
 
@@ -162,20 +170,24 @@ fn test_scheduler_and_timers_advance_past_u32_max() {
     }
 
     assert!(
-        prev_ts > u32::MAX as u64,
-        "expected final timestamp > u32::MAX, got {prev_ts}"
+        wrapped,
+        "test must genuinely cross the usize::MAX -> 0 wrap"
     );
 
-    // Verify savestate round-trip strictly above u32::MAX preserves execution and determinism
+    // Verify savestate round-trip after wrapping past 0 preserves execution and determinism
     let post_wrap_state = gba.save_state().expect("post-wrap save_state failed");
     gba.restore_state(&post_wrap_state)
         .expect("post-wrap restore_state failed");
     assert_eq!(gba.scheduler_timestamp(), prev_ts);
 
-    let mut overshoot = 0u64;
+    let mut overshoot = 0usize;
     let stopped = gba.frame_with_trace(&mut overshoot, |_, _, _, _, _| false);
     assert!(!stopped);
-    assert!(gba.scheduler_timestamp() >= prev_ts + CYCLES_FULL_REFRESH - 64);
+    let trace_elapsed = gba.scheduler_timestamp().wrapping_sub(prev_ts);
+    assert!(
+        (CYCLES_FULL_REFRESH - 64..=CYCLES_FULL_REFRESH + 64).contains(&trace_elapsed),
+        "frame_with_trace stalled after wrap (elapsed={trace_elapsed})"
+    );
     assert_eq!(
         common::read_u32_debug(&mut gba, 0x0300_0200),
         prev_vblanks + 1
