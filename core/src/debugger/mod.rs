@@ -144,7 +144,7 @@ impl Debugger {
         match arg {
             Value::Num(n) => Ok(*n),
             Value::Identifier(ident) => {
-                let symbol = if let Some(symbols) = gba.sysbus.cartridge.get_symbols() {
+                let symbol = if let Some(symbols) = gba.cpu.bus.cartridge.get_symbols() {
                     symbols.get(ident)
                 } else {
                     None
@@ -176,9 +176,9 @@ impl Debugger {
             Value::Deref(addr_value, deref_type) => {
                 let addr = self.val_address(gba, &addr_value)?;
                 match deref_type {
-                    DerefType::Word => gba.sysbus.read_32(addr),
-                    DerefType::HalfWord => gba.sysbus.read_16(addr) as u32,
-                    DerefType::Byte => gba.sysbus.read_8(addr) as u32,
+                    DerefType::Word => gba.cpu.bus.read_32(addr),
+                    DerefType::HalfWord => gba.cpu.bus.read_16(addr) as u32,
+                    DerefType::Byte => gba.cpu.bus.read_8(addr) as u32,
                 }
             }
             _ => self.val_address(gba, &rvalue)?,

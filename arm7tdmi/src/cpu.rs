@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "debugger")]
 use ansi_term::Colour;
 
-use rustboyadvance_utils::Shared;
-
 pub use super::exception::Exception;
 use super::reg_string;
 
@@ -93,18 +91,15 @@ pub struct DebuggerState {
     pub trace_exceptions: bool,
 }
 
+#[repr(C)]
 #[derive(Clone)]
 pub struct Arm7tdmiCore<I: MemoryInterface> {
     pub pc: u32,
-    pub bus: Shared<I>,
-
-    next_fetch_access: MemoryAccess,
+    pub cpsr: RegPSR,
     pipeline: [u32; 2],
     pub gpr: [u32; 15],
-
-    pub cpsr: RegPSR,
     pub spsr: RegPSR,
-
+    next_fetch_access: MemoryAccess,
     pub banks: BankedRegisters,
 
     /// Hardware breakpoints for use by gdb
@@ -113,10 +108,12 @@ pub struct Arm7tdmiCore<I: MemoryInterface> {
     /// Deprecated in-house debugger state
     #[cfg(feature = "debugger")]
     pub dbg: DebuggerState,
+
+    pub bus: I,
 }
 
 impl<I: MemoryInterface> Arm7tdmiCore<I> {
-    pub fn new(bus: Shared<I>) -> Arm7tdmiCore<I> {
+    pub fn new(bus: I) -> Arm7tdmiCore<I> {
         let cpsr = RegPSR::new(0x0000_00D3);
         Arm7tdmiCore {
             bus,
@@ -145,7 +142,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         }
     }
 
-    pub fn from_saved_state(bus: Shared<I>, state: SavedCpuState) -> Arm7tdmiCore<I> {
+    pub fn from_saved_state(bus: I, state: SavedCpuState) -> Arm7tdmiCore<I> {
         Arm7tdmiCore {
             bus,
 
@@ -188,7 +185,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         self.next_fetch_access = state.next_fetch_access;
     }
 
-    pub fn set_memory_interface(&mut self, i: Shared<I>) {
+    pub fn set_memory_interface(&mut self, i: I) {
         self.bus = i;
     }
 

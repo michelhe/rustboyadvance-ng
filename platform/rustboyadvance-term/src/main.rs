@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use clap::Parser;
 use crossterm::ExecutableCommand;
 use crossterm::event::EventStream;

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod utils;
 
 use js_sys::Uint8Array;

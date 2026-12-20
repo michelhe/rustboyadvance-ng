@@ -12,7 +12,7 @@ use super::dma::DmaController;
 use super::gpu::*;
 use super::interrupt::*;
 use super::iodev::*;
-use super::sched::{EventType, Scheduler, SchedulerConnect, SharedScheduler};
+use super::sched::{EventType, Scheduler};
 use super::sound::SoundController;
 use super::sysbus::SysBus;
 use super::timer::Timers;
@@ -20,7 +20,6 @@ use super::timer::Timers;
 use super::sound::interface::DynAudioInterface;
 
 use arm7tdmi::{self, Arm7tdmiCore};
-use rustboyadvance_utils::Shared;
 
 pub const CONFIG: bincode::config::Configuration<
     bincode::config::LittleEndian,
@@ -29,9 +28,6 @@ pub const CONFIG: bincode::config::Configuration<
 
 pub struct GameBoyAdvance {
     pub cpu: Box<Arm7tdmiCore<SysBus>>,
-    pub(crate) sysbus: Shared<SysBus>,
-    pub(crate) io_devs: Shared<IoDevices>,
-    pub(crate) scheduler: SharedScheduler,
     interrupt_flags: SharedInterruptFlags,
     audio_interface: DynAudioInterface,
     overshoot: usize,
@@ -83,7 +79,7 @@ impl GameBoyAdvance {
         };
 
         let interrupt_flags = Rc::new(Cell::new(IrqBitmask(0)));
-        let mut scheduler = Scheduler::new_shared();
+        let mut scheduler = Scheduler::new();
 
         let intc = InterruptController::new(interrupt_flags.clone());
         let gpu = Box::new(Gpu::new(&mut scheduler, interrupt_flags.clone()));
@@ -93,29 +89,14 @@ impl GameBoyAdvance {
             &mut scheduler,
             audio_interface.get_sample_rate() as f32,
         ));
-        let io_devs = Shared::new(IoDevices::new(
-            intc,
-            gpu,
-            dmac,
-            timers,
-            sound_controller,
-            scheduler.clone(),
-        ));
-        let sysbus = Shared::new(SysBus::new(
-            scheduler.clone(),
-            io_devs.clone(),
-            bios_rom,
-            gamepak,
-        ));
+        let io_devs = IoDevices::new(intc, gpu, dmac, timers, sound_controller);
+        let sysbus = SysBus::new(scheduler, io_devs, bios_rom, gamepak);
 
-        let cpu = Box::new(Arm7tdmiCore::new(sysbus.clone()));
+        let cpu = Box::new(Arm7tdmiCore::new(sysbus));
 
         GameBoyAdvance {
             cpu,
-            sysbus,
-            io_devs,
             audio_interface,
-            scheduler,
             interrupt_flags,
             overshoot: 0,
             debugger: None,
@@ -132,50 +113,44 @@ impl GameBoyAdvance {
             bincode::serde::borrow_decode_from_slice(savestate, CONFIG)?;
 
         let interrupts = Rc::new(Cell::new(IrqBitmask(decoded.interrupt_flags)));
-        let scheduler = decoded.scheduler.make_shared();
-        let mut io_devs = Shared::new(decoded.io_devs);
+        let scheduler = decoded.scheduler;
+        let mut io_devs = decoded.io_devs;
         io_devs.gpu.sync_front_buffer();
         let mut cartridge = decoded.cartridge;
         cartridge.set_rom_bytes(rom);
         io_devs.connect_irq(interrupts.clone());
-        io_devs.connect_scheduler(scheduler.clone());
-        let mut sysbus = Shared::new(SysBus::new_with_memories(
-            scheduler.clone(),
-            io_devs.clone(),
+        let mut sysbus = SysBus::new_with_memories(
+            scheduler,
+            io_devs,
             cartridge,
             bios,
             decoded.ewram,
             decoded.iwram,
-        ));
+        );
         sysbus.bios.set_last_opcode(decoded.bios_last_opcode);
-        let arm7tdmi = Box::new(Arm7tdmiCore::from_saved_state(
-            sysbus.clone(),
-            decoded.cpu_state,
-        ));
+        let arm7tdmi = Box::new(Arm7tdmiCore::from_saved_state(sysbus, decoded.cpu_state));
 
         Ok(GameBoyAdvance {
             cpu: arm7tdmi,
-            sysbus,
-            io_devs,
             interrupt_flags: interrupts,
             audio_interface,
-            scheduler,
             overshoot: decoded.overshoot as usize,
             debugger: None,
         })
     }
 
     pub fn save_state(&self) -> Result<Vec<u8>, bincode::error::EncodeError> {
+        let bus = &self.cpu.bus;
         let s = SaveState {
             cpu_state: self.cpu.save_state(),
-            io_devs: self.io_devs.clone_inner(),
-            cartridge: self.sysbus.cartridge.thin_copy(),
-            iwram: Box::from(self.sysbus.get_iwram()),
-            ewram: Box::from(self.sysbus.get_ewram()),
+            io_devs: bus.io.clone(),
+            cartridge: bus.cartridge.thin_copy(),
+            iwram: Box::from(bus.get_iwram()),
+            ewram: Box::from(bus.get_ewram()),
             interrupt_flags: self.interrupt_flags.get().value(),
-            scheduler: self.scheduler.clone_inner(),
+            scheduler: bus.scheduler.clone(),
             overshoot: self.overshoot as u64,
-            bios_last_opcode: self.sysbus.bios.last_opcode(),
+            bios_last_opcode: bus.bios.last_opcode(),
         };
 
         bincode::serde::encode_to_vec(&s, CONFIG)
@@ -186,42 +161,39 @@ impl GameBoyAdvance {
             bincode::serde::borrow_decode_from_slice(bytes, CONFIG)?;
 
         self.cpu.restore_state(decoded.cpu_state);
-        self.scheduler = Scheduler::make_shared(decoded.scheduler);
         self.interrupt_flags = Rc::new(Cell::new(IrqBitmask(decoded.interrupt_flags)));
-        self.io_devs = Shared::new(decoded.io_devs);
-        self.io_devs.gpu.sync_front_buffer();
-        // Restore memory state
-        self.cpu.set_memory_interface(self.sysbus.clone());
-        self.sysbus.set_iwram(decoded.iwram);
-        self.sysbus.set_ewram(decoded.ewram);
-        self.sysbus.bios.set_last_opcode(decoded.bios_last_opcode);
-        // Redistribute shared pointers (attach new io_devs before connecting scheduler)
-        self.io_devs.connect_irq(self.interrupt_flags.clone());
-        self.sysbus.set_io_devices(self.io_devs.clone());
-        self.sysbus.connect_scheduler(self.scheduler.clone());
-        self.sysbus.on_waitcnt_written(self.io_devs.waitcnt);
-        self.sysbus.cartridge.update_from(decoded.cartridge);
+
+        let bus = &mut self.cpu.bus;
+        bus.scheduler = decoded.scheduler;
+        bus.io = decoded.io_devs;
+        bus.io.gpu.sync_front_buffer();
+        bus.io.connect_irq(self.interrupt_flags.clone());
+        bus.set_iwram(decoded.iwram);
+        bus.set_ewram(decoded.ewram);
+        bus.bios.set_last_opcode(decoded.bios_last_opcode);
+        bus.on_waitcnt_written(bus.io.waitcnt);
+        bus.cartridge.update_from(decoded.cartridge);
         self.overshoot = decoded.overshoot as usize;
 
         Ok(())
     }
 
     pub fn get_game_title(&self) -> String {
-        self.sysbus.cartridge.header.game_title.clone()
+        self.cpu.bus.cartridge.header.game_title.clone()
     }
 
     pub fn get_game_code(&self) -> String {
-        self.sysbus.cartridge.header.game_code.clone()
+        self.cpu.bus.cartridge.header.game_code.clone()
     }
 
     #[inline]
     pub fn get_key_state(&mut self) -> &u16 {
-        &self.sysbus.io.keyinput
+        &self.cpu.bus.io.keyinput
     }
 
     #[inline]
     pub fn get_key_state_mut(&mut self) -> &mut u16 {
-        &mut self.sysbus.io.keyinput
+        &mut self.cpu.bus.io.keyinput
     }
 
     /// Advance the emulation for one frame worth of time
@@ -279,19 +251,20 @@ impl GameBoyAdvance {
 
     #[inline]
     pub(crate) fn dma_step(&mut self) {
-        self.sysbus.set_dma_cpu_state(self.cpu.bus_state());
-        DmaController::perform_work(&mut self.sysbus);
+        let bus_state = self.cpu.bus_state();
+        self.cpu.bus.set_dma_cpu_state(bus_state);
+        DmaController::perform_work(&mut self.cpu.bus);
     }
 
     #[inline]
     pub(crate) fn cpu_interrupt(&mut self) {
         self.cpu.irq();
-        self.io_devs.haltcnt = HaltState::Running; // Clear out from low power mode
+        self.cpu.bus.io.haltcnt = HaltState::Running; // Clear out from low power mode
     }
 
     #[inline]
     fn cpu_step(&mut self) {
-        if self.io_devs.intc.irq_pending() {
+        if self.cpu.bus.io.intc.irq_pending() {
             self.cpu_interrupt();
         }
         self.cpu.step();
@@ -299,7 +272,8 @@ impl GameBoyAdvance {
 
     #[inline]
     pub(crate) fn get_bus_master(&mut self) -> Option<BusMaster> {
-        match (self.io_devs.dmac.is_active(), self.io_devs.haltcnt) {
+        let io = &self.cpu.bus.io;
+        match (io.dmac.is_active(), io.haltcnt) {
             (true, _) => Some(BusMaster::Dma),
             (false, HaltState::Running) => Some(BusMaster::Cpu),
             (false, HaltState::Halt) => None,
@@ -317,12 +291,12 @@ impl GameBoyAdvance {
             Some(BusMaster::Cpu) => self.cpu_step(),
             None => {
                 // Halt mode - system is in a low-power mode, only (IE and IF) can release CPU from this state.
-                if self.io_devs.intc.irq_pending() {
+                if self.cpu.bus.io.intc.irq_pending() {
                     self.cpu_interrupt();
                 } else {
                     // Fast-forward to next pending HW event so we don't waste time idle-looping when we know the only way
                     // To get out of Halt mode is through an interrupt.
-                    self.scheduler.fast_forward_to_next();
+                    self.cpu.bus.scheduler.fast_forward_to_next();
                 }
             }
         }
@@ -332,24 +306,29 @@ impl GameBoyAdvance {
     /// @return number of cycle actually ran
     #[inline]
     pub(super) fn run<const CHECK_BREAKPOINTS: bool>(&mut self, cycles_to_run: usize) -> usize {
-        let start_time = self.scheduler.timestamp();
+        let start_time = self.cpu.bus.scheduler.timestamp();
         let end_time = start_time + cycles_to_run;
 
         // Register an event to mark the end of this run
-        self.scheduler
+        self.cpu
+            .bus
+            .scheduler
             .schedule_at(EventType::RunLimitReached, end_time);
 
         'running: loop {
             // The tricky part is to avoid unnecessary calls for Scheduler::handle_events,
             // performance-wise it would be best to run as many cycles as fast as possible while we know there are no pending events.
             // Safety: Since we pushed a RunLimitReached event, we know this check has a hard limit
-            while self.scheduler.timestamp()
-                <= unsafe { self.scheduler.timestamp_of_next_event_unchecked() }
+            while self.cpu.bus.scheduler.timestamp()
+                <= unsafe { self.cpu.bus.scheduler.timestamp_of_next_event_unchecked() }
             {
                 self.single_step();
                 if CHECK_BREAKPOINTS && let Some(bp) = self.cpu.check_breakpoint() {
                     debug!("Arm7tdmi breakpoint hit 0x{:08x}", bp);
-                    self.scheduler.cancel_pending(EventType::RunLimitReached);
+                    self.cpu
+                        .bus
+                        .scheduler
+                        .cancel_pending(EventType::RunLimitReached);
                     let _ = self.handle_events();
                     if let Some(debugger) = &mut self.debugger {
                         debugger.notify_breakpoint(bp);
@@ -363,13 +342,13 @@ impl GameBoyAdvance {
             }
         }
 
-        self.scheduler.timestamp() - start_time
+        self.cpu.bus.scheduler.timestamp() - start_time
     }
 
     /// Handle all pending scheduler events and return if run limit was reached.
     #[inline]
     pub(super) fn handle_events(&mut self) -> bool {
-        while let Some((event, event_time)) = self.scheduler.pop_pending_event() {
+        while let Some((event, event_time)) = self.cpu.bus.scheduler.pop_pending_event() {
             // Since we only examine the scheduler queue every so often, most events will be handled late by a few cycles.
             // We sacrifice accuricy in favor of performance, otherwise we would have to check the event queue
             // every cpu cycle, where in 99% of cases it will always be empty.
@@ -379,29 +358,34 @@ impl GameBoyAdvance {
                     return true;
                 }
                 EventType::DmaActivateChannel(channel_id) => {
-                    self.io_devs.dmac.activate_channel(channel_id);
+                    self.cpu.bus.io.dmac.activate_channel(channel_id);
                     None
                 }
                 EventType::TimerOverflow(channel_id) => {
-                    let io = &mut (*self.io_devs);
+                    let io = &mut self.cpu.bus.io;
                     let timers = &mut io.timers;
                     let dmac = &mut io.dmac;
                     let apu = &mut io.sound;
                     Some(timers.handle_overflow_event(channel_id, event_time, apu, dmac))
                 }
                 EventType::Gpu(gpu_event) => {
-                    let io = &mut (*self.io_devs);
+                    let io = &mut self.cpu.bus.io;
                     Some(io.gpu.on_event(gpu_event, &mut io.dmac))
                 }
                 EventType::Apu(event) => Some(
-                    self.io_devs
+                    self.cpu
+                        .bus
+                        .io
                         .sound
                         .on_event(event, &mut self.audio_interface),
                 ),
             };
             if let Some((new_event, when)) = new_event {
                 // We schedule events added by event handlers relative to the handled event time
-                self.scheduler.schedule_at(new_event, event_time + when)
+                self.cpu
+                    .bus
+                    .scheduler
+                    .schedule_at(new_event, event_time + when)
             }
         }
         false
@@ -417,7 +401,7 @@ impl GameBoyAdvance {
         self.cpu.gpr[13] = 0x0300_7f00;
         self.cpu.pc = 0x0800_0000;
         self.cpu.cpsr.set(0x5f);
-        self.sysbus.io.gpu.skip_bios();
+        self.cpu.bus.io.gpu.skip_bios();
     }
 
     #[cfg(feature = "debugger")]
@@ -445,27 +429,27 @@ impl GameBoyAdvance {
     }
 
     pub fn get_frame_buffer(&self) -> &[u32] {
-        self.sysbus.io.gpu.get_frame_buffer()
+        self.cpu.bus.io.gpu.get_frame_buffer()
     }
 
     pub fn get_iwram(&self) -> &[u8] {
-        self.sysbus.get_iwram()
+        self.cpu.bus.get_iwram()
     }
 
     pub fn get_ewram(&self) -> &[u8] {
-        self.sysbus.get_ewram()
+        self.cpu.bus.get_ewram()
     }
 
     pub fn get_vram(&self) -> &[u8] {
-        &self.io_devs.gpu.vram
+        &self.cpu.bus.io.gpu.vram
     }
 
     pub fn get_oam(&self) -> &[u8] {
-        &self.io_devs.gpu.oam
+        &self.cpu.bus.io.gpu.oam
     }
 
     pub fn get_palette_ram(&self) -> &[u8] {
-        &self.io_devs.gpu.palette_ram
+        &self.cpu.bus.io.gpu.palette_ram
     }
 
     /// Reset the emulator
@@ -474,22 +458,22 @@ impl GameBoyAdvance {
     }
 
     pub fn has_backup(&self) -> bool {
-        self.sysbus.cartridge.has_backup()
+        self.cpu.bus.cartridge.has_backup()
     }
 
     pub fn export_backup(&self) -> Option<Vec<u8>> {
-        self.sysbus.cartridge.export_backup()
+        self.cpu.bus.cartridge.export_backup()
     }
 
     pub fn import_backup(&mut self, data: &[u8]) -> crate::GBAResult<()> {
-        self.sysbus.cartridge.import_backup(data)
+        self.cpu.bus.cartridge.import_backup(data)
     }
 
     pub fn is_backup_dirty(&self) -> bool {
-        self.sysbus.cartridge.is_backup_dirty()
+        self.cpu.bus.cartridge.is_backup_dirty()
     }
 
     pub fn clear_backup_dirty(&mut self) {
-        self.sysbus.cartridge.clear_backup_dirty();
+        self.cpu.bus.cartridge.clear_backup_dirty();
     }
 }

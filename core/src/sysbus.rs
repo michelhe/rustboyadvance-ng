@@ -6,8 +6,7 @@ use super::arm7tdmi::memory::{
 use super::bios::Bios;
 use super::cartridge::Cartridge;
 use super::iodev::{IoDevices, WaitControl};
-use super::sched::*;
-use rustboyadvance_utils::Shared;
+use super::sched::Scheduler;
 
 pub mod consts {
     pub const WORK_RAM_SIZE: usize = 256 * 1024;
@@ -143,8 +142,8 @@ impl CycleLookupTables {
 
 #[derive(Clone)]
 pub struct SysBus {
-    pub io: Shared<IoDevices>,
-    scheduler: Shared<Scheduler>,
+    pub io: IoDevices,
+    pub scheduler: Scheduler,
     dma_cpu_state: CpuBusState,
 
     pub(crate) bios: Bios,
@@ -157,17 +156,10 @@ pub struct SysBus {
     pub trace_access: bool,
 }
 
-impl SchedulerConnect for SysBus {
-    fn connect_scheduler(&mut self, scheduler: SharedScheduler) {
-        self.scheduler = scheduler.clone();
-        self.io.connect_scheduler(scheduler.clone());
-    }
-}
-
 impl SysBus {
     pub fn new_with_memories(
-        scheduler: Shared<Scheduler>,
-        io: Shared<IoDevices>,
+        scheduler: Scheduler,
+        io: IoDevices,
         cartridge: Cartridge,
         bios_rom: Box<[u8]>,
         ewram: Box<[u8]>,
@@ -192,8 +184,8 @@ impl SysBus {
     }
 
     pub fn new(
-        scheduler: Shared<Scheduler>,
-        io: Shared<IoDevices>,
+        scheduler: Scheduler,
+        io: IoDevices,
         bios_rom: Box<[u8]>,
         cartridge: Cartridge,
     ) -> SysBus {
@@ -218,7 +210,7 @@ impl SysBus {
         &self.iwram
     }
 
-    pub fn set_io_devices(&mut self, io_devs: Shared<IoDevices>) {
+    pub fn set_io_devices(&mut self, io_devs: IoDevices) {
         self.io = io_devs;
     }
 
@@ -314,7 +306,7 @@ impl SysBus {
                 } else {
                     addr & 0x00fffffc
                 };
-                self.io.read_32(addr)
+                self.io.read_32(addr, &self.scheduler)
             }
             PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.read_32(addr),
             GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO => {
@@ -344,7 +336,7 @@ impl SysBus {
                 } else {
                     addr & 0x00fffffe
                 };
-                self.io.read_16(addr)
+                self.io.read_16(addr, &self.scheduler)
             }
             PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.read_16(addr),
             GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO => {
@@ -374,7 +366,7 @@ impl SysBus {
                 } else {
                     addr & 0x00ffffff
                 };
-                self.io.read_8(addr)
+                self.io.read_8(addr, &self.scheduler)
             }
             PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.read_8(addr),
             GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO => {
@@ -417,7 +409,7 @@ impl BusIO for SysBus {
                     addr & 0x00fffffc
                 };
                 let old_waitcnt = self.io.waitcnt.0;
-                self.io.write_32(addr, value);
+                self.io.write_32(addr, value, &mut self.scheduler);
                 if self.io.waitcnt.0 != old_waitcnt {
                     self.on_waitcnt_written(self.io.waitcnt);
                 }
@@ -446,7 +438,7 @@ impl BusIO for SysBus {
                     addr & 0x00fffffe
                 };
                 let old_waitcnt = self.io.waitcnt.0;
-                self.io.write_16(addr, value);
+                self.io.write_16(addr, value, &mut self.scheduler);
                 if self.io.waitcnt.0 != old_waitcnt {
                     self.on_waitcnt_written(self.io.waitcnt);
                 }
@@ -475,7 +467,7 @@ impl BusIO for SysBus {
                     addr & 0x00ffffff
                 };
                 let old_waitcnt = self.io.waitcnt.0;
-                self.io.write_8(addr, value);
+                self.io.write_8(addr, value, &mut self.scheduler);
                 if self.io.waitcnt.0 != old_waitcnt {
                     self.on_waitcnt_written(self.io.waitcnt);
                 }
@@ -504,7 +496,7 @@ impl DebugRead for SysBus {
                 } else {
                     addr & 0x00ffffff
                 };
-                self.io.debug_read_8(addr)
+                self.io.debug_read_8(addr, &self.scheduler)
             }
             PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.debug_read_8(addr),
             GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO => {
