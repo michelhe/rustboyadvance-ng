@@ -53,6 +53,8 @@ impl Gpu {
         sorted_backgrounds.sort_by_key(|bg| (self.bgcnt[*bg].priority, *bg));
 
         let y = self.vcount;
+        self.win0.update_vcount(y);
+        self.win1.update_vcount(y);
 
         let output = unsafe {
             let ptr = self.frame_buffer[y * DISPLAY_WIDTH..].as_mut_ptr();
@@ -69,41 +71,34 @@ impl Gpu {
         } else {
             let mut occupied = [false; DISPLAY_WIDTH];
             let mut occupied_count = 0;
-            if self.dispcnt.enable_window0 && self.win0.contains_y(y) {
+            if self.dispcnt.enable_window0 && self.win0.in_window_y {
                 let win = WindowInfo::new(WindowType::Win0, self.win0.flags);
                 let backgrounds = filter_window_backgrounds(&sorted_backgrounds, win.flags);
-                for (x, is_occupid) in occupied
-                    .iter_mut()
-                    .enumerate()
-                    .take(self.win0.right())
-                    .skip(self.win0.left())
-                {
+                for (x, is_occupied) in occupied.iter_mut().enumerate() {
+                    if !self.win0.contains_x(x) {
+                        continue;
+                    }
                     output[x] = self
                         .finalize_pixel(x, y, &win, &backgrounds, backdrop_color)
                         .to_rgb24();
-                    *is_occupid = true;
+                    *is_occupied = true;
                     occupied_count += 1;
                 }
             }
             if occupied_count == DISPLAY_WIDTH {
                 return;
             }
-            if self.dispcnt.enable_window1 && self.win1.contains_y(y) {
+            if self.dispcnt.enable_window1 && self.win1.in_window_y {
                 let win = WindowInfo::new(WindowType::Win1, self.win1.flags);
                 let backgrounds = filter_window_backgrounds(&sorted_backgrounds, win.flags);
-                for (x, is_occupid) in occupied
-                    .iter_mut()
-                    .enumerate()
-                    .take(self.win0.right())
-                    .skip(self.win0.left())
-                {
-                    if *is_occupid {
+                for (x, is_occupied) in occupied.iter_mut().enumerate() {
+                    if *is_occupied || !self.win0.contains_x(x) {
                         continue;
                     }
                     output[x] = self
                         .finalize_pixel(x, y, &win, &backgrounds, backdrop_color)
                         .to_rgb24();
-                    *is_occupid = true;
+                    *is_occupied = true;
                     occupied_count += 1;
                 }
             }
