@@ -25,10 +25,11 @@ export function dpadMaskFromOffset(dx: number, dy: number, radius: number): numb
 export interface TouchControlsCallbacks {
   onUserGesture?: () => void;
   onRewindChange?: (held: boolean) => void;
+  onFastForwardChange?: (held: boolean) => void;
   globalTarget?: EventTarget;
 }
 
-type PointerSource = 'dpad' | 'ab' | 'button' | 'rewind';
+type PointerSource = 'dpad' | 'ab' | 'button' | 'rewind' | 'fastForward';
 
 interface TrackedPointer {
   source: PointerSource;
@@ -70,9 +71,11 @@ export class TouchControls {
   private readonly dpadEl: HTMLElement | null;
   private readonly abPad: HTMLElement | null;
   private readonly rewindEl: HTMLElement | null;
+  private readonly fastForwardEl: HTMLElement | null;
   private readonly dpadArrows: Record<'Up' | 'Down' | 'Left' | 'Right', HTMLElement | null>;
   private readonly keyButtons = new Map<GbaKeyName, HTMLElement>();
   private rewindHeld = false;
+  private fastForwardHeld = false;
 
   // Unified pointerId -> ownership + current GBA key bitmask
   private readonly activePointers = new Map<number, TrackedPointer>();
@@ -89,6 +92,7 @@ export class TouchControls {
     this.dpadEl = root.querySelector<HTMLElement>('[data-dpad]');
     this.abPad = root.querySelector<HTMLElement>('[data-ab-pad]');
     this.rewindEl = root.querySelector<HTMLElement>('[data-rewind-hold]');
+    this.fastForwardEl = root.querySelector<HTMLElement>('[data-ff-hold]');
     this.dpadArrows = {
       Up: root.querySelector<HTMLElement>('[data-dpad-dir="Up"]'),
       Down: root.querySelector<HTMLElement>('[data-dpad-dir="Down"]'),
@@ -122,7 +126,7 @@ export class TouchControls {
       (e) => {
         if (
           (e.target as HTMLElement | null)?.closest?.(
-            '[data-dpad], [data-gba-key], [data-ab-pad], [data-rewind-hold]',
+            '[data-dpad], [data-gba-key], [data-ab-pad], [data-rewind-hold], [data-ff-hold]',
           )
         ) {
           e.preventDefault();
@@ -186,6 +190,30 @@ export class TouchControls {
       });
 
       rewindBtn.addEventListener('lostpointercapture', (e) => {
+        this.releasePointer(e.pointerId);
+      });
+    }
+
+    if (this.fastForwardEl) {
+      const ffBtn = this.fastForwardEl;
+      ffBtn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        this.callbacks.onUserGesture?.();
+        try {
+          ffBtn.setPointerCapture?.(e.pointerId);
+        } catch {
+          // Ignore
+        }
+        this.activePointers.set(e.pointerId, {
+          source: 'fastForward',
+          pointerType: e.pointerType || 'touch',
+          mask: 0,
+          buttonEl: ffBtn,
+        });
+        this.syncVisuals();
+      });
+
+      ffBtn.addEventListener('lostpointercapture', (e) => {
         this.releasePointer(e.pointerId);
       });
     }
@@ -284,7 +312,9 @@ export class TouchControls {
           this.activePointers.delete(id);
           changed = true;
         } else if (
-          (tracked.source === 'button' || tracked.source === 'rewind') &&
+          (tracked.source === 'button' ||
+            tracked.source === 'rewind' ||
+            tracked.source === 'fastForward') &&
           !activeTouches.some((t) => isTargetInside(tracked.buttonEl ?? null, t.target))
         ) {
           this.activePointers.delete(id);
@@ -378,6 +408,13 @@ export class TouchControls {
     return false;
   }
 
+  isFastForwardHeld(): boolean {
+    for (const tracked of this.activePointers.values()) {
+      if (tracked.source === 'fastForward') return true;
+    }
+    return false;
+  }
+
   getMask(): number {
     let mask = 0;
     for (const tracked of this.activePointers.values()) {
@@ -408,6 +445,16 @@ export class TouchControls {
     if (nowRewindHeld !== this.rewindHeld) {
       this.rewindHeld = nowRewindHeld;
       this.callbacks.onRewindChange?.(nowRewindHeld);
+    }
+
+    const nowFastForwardHeld = this.isFastForwardHeld();
+    if (this.fastForwardEl) {
+      this.fastForwardEl.classList.toggle('is-active', nowFastForwardHeld);
+      this.fastForwardEl.setAttribute('aria-pressed', String(nowFastForwardHeld));
+    }
+    if (nowFastForwardHeld !== this.fastForwardHeld) {
+      this.fastForwardHeld = nowFastForwardHeld;
+      this.callbacks.onFastForwardChange?.(nowFastForwardHeld);
     }
   }
 }

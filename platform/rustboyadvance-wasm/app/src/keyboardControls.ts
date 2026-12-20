@@ -42,6 +42,7 @@ export interface KeyboardControlsCallbacks {
   onUserGesture?: () => void;
   onTogglePause?: () => void;
   onToggleFastForward?: () => void;
+  onFastForwardHoldChange?: (held: boolean) => void;
   onRewindChange?: (held: boolean) => void;
   onReleaseAll?: () => void;
 }
@@ -51,8 +52,25 @@ function isRewindKeyEvent(e: KeyboardEventLike): boolean {
   return (e.key || '').toLowerCase() === 'r';
 }
 
+function isFastForwardHoldKeyEvent(e: KeyboardEventLike): boolean {
+  if (e.code) return e.code === 'KeyF';
+  return (e.key || '').toLowerCase() === 'f';
+}
+
 function isMetaKeyEvent(e: KeyboardEventLike): boolean {
   return e.key === 'Meta' || e.code === 'MetaLeft' || e.code === 'MetaRight';
+}
+
+function isCtrlOrAltKeyEvent(e: KeyboardEventLike): boolean {
+  return (
+    Boolean(e.ctrlKey || e.altKey) ||
+    e.key === 'Control' ||
+    e.key === 'Alt' ||
+    e.code === 'ControlLeft' ||
+    e.code === 'ControlRight' ||
+    e.code === 'AltLeft' ||
+    e.code === 'AltRight'
+  );
 }
 
 function resolveKeyMapping(e: KeyboardEventLike): { id: string; gbaKey: GbaKeyName } | null {
@@ -85,6 +103,7 @@ function resolveKeyMapping(e: KeyboardEventLike): { id: string; gbaKey: GbaKeyNa
 export class KeyboardControls {
   private readonly activeKeys = new Map<string, GbaKeyName>();
   private rewindHeld = false;
+  private fastForwardHeld = false;
   private readonly target: EventTarget;
   private readonly callbacks: KeyboardControlsCallbacks;
 
@@ -105,18 +124,24 @@ export class KeyboardControls {
   private handleKeyDown(e: KeyboardEventLike): void {
     // macOS/iPadOS Safari suppresses `keyup` for non-modifier keys held across Cmd (`Meta`).
     if (isMetaKeyEvent(e) || e.metaKey) {
-      if (this.activeKeys.size > 0 || this.rewindHeld) {
+      if (this.activeKeys.size > 0 || this.rewindHeld || this.fastForwardHeld) {
         this.clearAll();
       }
       return;
     }
 
-    if (!this.callbacks.isActive()) return;
-
-    // Never latch GBA inputs during OS/browser shortcuts (Ctrl/Alt/Meta + Arrow, Cmd+R, etc.).
-    if (e.ctrlKey || e.altKey) {
+    // Never latch GBA or fast-forward inputs during OS/browser modifier chords (Ctrl/Alt),
+    // and release any active hold-to-fast-forward if Ctrl/Alt is pressed mid-hold so shortcuts
+    // like Ctrl+Tab / Alt+Tab cannot leave fast-forward stuck.
+    if (isCtrlOrAltKeyEvent(e)) {
+      if (this.fastForwardHeld) {
+        this.fastForwardHeld = false;
+        this.callbacks.onFastForwardHoldChange?.(false);
+      }
       return;
     }
+
+    if (!this.callbacks.isActive()) return;
 
     if (isRewindKeyEvent(e)) {
       e.preventDefault();
@@ -124,6 +149,16 @@ export class KeyboardControls {
         this.rewindHeld = true;
         this.callbacks.onUserGesture?.();
         this.callbacks.onRewindChange?.(true);
+      }
+      return;
+    }
+
+    if (isFastForwardHoldKeyEvent(e)) {
+      e.preventDefault();
+      if (!this.fastForwardHeld && !e.repeat) {
+        this.fastForwardHeld = true;
+        this.callbacks.onUserGesture?.();
+        this.callbacks.onFastForwardHoldChange?.(true);
       }
       return;
     }
@@ -153,7 +188,7 @@ export class KeyboardControls {
 
   private handleKeyUp(e: KeyboardEventLike): void {
     if (isMetaKeyEvent(e)) {
-      if (this.activeKeys.size > 0 || this.rewindHeld) {
+      if (this.activeKeys.size > 0 || this.rewindHeld || this.fastForwardHeld) {
         this.clearAll();
       }
       return;
@@ -163,6 +198,14 @@ export class KeyboardControls {
       if (this.rewindHeld) {
         this.rewindHeld = false;
         this.callbacks.onRewindChange?.(false);
+      }
+      return;
+    }
+
+    if (isFastForwardHoldKeyEvent(e)) {
+      if (this.fastForwardHeld) {
+        this.fastForwardHeld = false;
+        this.callbacks.onFastForwardHoldChange?.(false);
       }
       return;
     }
@@ -187,10 +230,15 @@ export class KeyboardControls {
   clearAll(): void {
     const hadKeys = this.activeKeys.size > 0;
     const hadRewind = this.rewindHeld;
+    const hadFastForward = this.fastForwardHeld;
     this.activeKeys.clear();
     this.rewindHeld = false;
+    this.fastForwardHeld = false;
     if (hadRewind) {
       this.callbacks.onRewindChange?.(false);
+    }
+    if (hadFastForward) {
+      this.callbacks.onFastForwardHoldChange?.(false);
     }
     if (hadKeys) {
       this.callbacks.onReleaseAll?.();
@@ -199,6 +247,10 @@ export class KeyboardControls {
 
   isRewindHeld(): boolean {
     return this.rewindHeld;
+  }
+
+  isFastForwardHeld(): boolean {
+    return this.fastForwardHeld;
   }
 
   getMask(): number {

@@ -205,6 +205,49 @@ describe('storage & legacy migration helpers', () => {
     expect(loaded.rewindSpeed).toBe(4);
   });
 
+  it('defaults fastForwardSpeed to 3, preserves saved 2/4/unlimited, normalizes invalid values, and migrates legacy gamepad Select [8, 6]', async () => {
+    const defaults = createDefaultSettings();
+    expect(defaults.fastForwardSpeed).toBe(3);
+    expect(defaults.gamepad.fastForwardButtons).toEqual([6]);
+    expect(defaults.gamepad.bindings.Select).toEqual([8, 3]);
+
+    // Preserves previously saved 2, 3, 4, and 'unlimited'
+    expect(normalizeSettings({ fastForwardSpeed: 2 }).fastForwardSpeed).toBe(2);
+    expect(normalizeSettings({ fastForwardSpeed: 3 }).fastForwardSpeed).toBe(3);
+    expect(normalizeSettings({ fastForwardSpeed: 4 }).fastForwardSpeed).toBe(4);
+    expect(normalizeSettings({ fastForwardSpeed: 'unlimited' }).fastForwardSpeed).toBe('unlimited');
+
+    // Invalid / out-of-range values fall back safely to default 3
+    expect(normalizeSettings({ fastForwardSpeed: 1 as unknown as 2 }).fastForwardSpeed).toBe(3);
+    expect(normalizeSettings({ fastForwardSpeed: 10 as unknown as 2 }).fastForwardSpeed).toBe(3);
+    expect(normalizeSettings({ fastForwardSpeed: 'turbo' as unknown as 2 }).fastForwardSpeed).toBe(3);
+
+    // Persisting and loading 'unlimited' round-trips cleanly
+    const storage = new MemoryStorage();
+    await storage.saveSettings({
+      ...defaults,
+      fastForwardSpeed: 'unlimited',
+    });
+    const loaded = await storage.getSettings();
+    expect(loaded.fastForwardSpeed).toBe('unlimited');
+
+    // Legacy settings object with Select [8, 6] and no fastForwardButtons migrates on normalize
+    const legacyNormalized = normalizeSettings({
+      fastForwardSpeed: 2,
+      gamepad: {
+        deadzone: 0.3,
+        rewindButtons: [7],
+        bindings: {
+          ...defaults.gamepad.bindings,
+          Select: [8, 6],
+        },
+      } as unknown as typeof defaults.gamepad,
+    });
+    expect(legacyNormalized.fastForwardSpeed).toBe(2);
+    expect(legacyNormalized.gamepad.bindings.Select).toEqual([8, 3]);
+    expect(legacyNormalized.gamepad.fastForwardButtons).toEqual([6]);
+  });
+
   it('non-destructively upgrades IndexedDB v1 -> v2 and supports saveMetadata & saveBackups CRUD', async () => {
     const mockIdb = createMockIdbFactory(1);
     // Pre-populate v1 stores as if an existing user already had ROMs and raw .sav bytes stored

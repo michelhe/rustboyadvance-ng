@@ -31,6 +31,7 @@ export class AudioEngine {
   private silentUnlocked = false;
   private muted = false;
   private rewindMuted = false;
+  private fastForwardMuted = false;
   private volume = 1.0;
   private fallbackSources = new Set<AudioBufferSourceNode>();
   private readonly listeners = new Set<AudioStateListener>();
@@ -68,10 +69,33 @@ export class AudioEngine {
     return this.rewindMuted;
   }
 
+  isFastForwardMuted(): boolean {
+    return this.fastForwardMuted;
+  }
+
+  private isTransientMuted(): boolean {
+    return this.rewindMuted || this.fastForwardMuted;
+  }
+
   setMuted(muted: boolean): void {
     this.muted = muted;
     this.applyGain();
     this.emitState();
+  }
+
+  private applyTransientMuteTransition(wasMuted: boolean, nowMuted: boolean): void {
+    if (!wasMuted && nowMuted) {
+      this.rampGain(0, 0.008);
+      this.clearBuffer();
+    } else if (wasMuted && !nowMuted) {
+      this.clearBuffer();
+      const target = this.muted ? 0 : this.volume;
+      this.rampGain(target, 0.012);
+    } else if (nowMuted) {
+      // Already transiently muted (e.g. direct handoff between Fast-Forward and Rewind):
+      // keep gain at 0 and flush buffer without an audible unmute/remute blip.
+      this.clearBuffer();
+    }
   }
 
   /**
@@ -86,15 +110,29 @@ export class AudioEngine {
       }
       return;
     }
+    const wasMuted = this.isTransientMuted();
     this.rewindMuted = rewindMuted;
-    if (rewindMuted) {
-      this.rampGain(0, 0.008);
-      this.clearBuffer();
-    } else {
-      this.clearBuffer();
-      const target = this.muted ? 0 : this.volume;
-      this.rampGain(target, 0.012);
+    const nowMuted = this.isTransientMuted();
+    this.applyTransientMuteTransition(wasMuted, nowMuted);
+  }
+
+  /**
+   * Smoothly mutes and flushes audio during fast-forward without altering the user's
+   * persisted mute preference. Reuses the 8ms fade-out / 12ms fade-in ramp + ring-buffer
+   * clear pattern so fast-forward press, hold (2x/3x/4x/unlimited), Rewind preemption,
+   * and release are completely pop-free on desktop and iOS Safari AudioWorklet.
+   */
+  setFastForwardMuted(fastForwardMuted: boolean): void {
+    if (this.fastForwardMuted === fastForwardMuted) {
+      if (fastForwardMuted) {
+        this.clearBuffer();
+      }
+      return;
     }
+    const wasMuted = this.isTransientMuted();
+    this.fastForwardMuted = fastForwardMuted;
+    const nowMuted = this.isTransientMuted();
+    this.applyTransientMuteTransition(wasMuted, nowMuted);
   }
 
   setVolume(volume: number): void {
@@ -108,7 +146,7 @@ export class AudioEngine {
 
   private applyGain(): void {
     if (!this.gainNode || !this.ctx) return;
-    const target = this.muted || this.rewindMuted ? 0 : this.volume;
+    const target = this.muted || this.isTransientMuted() ? 0 : this.volume;
     this.gainNode.gain.setTargetAtTime(target, this.ctx.currentTime, 0.01);
   }
 
@@ -146,7 +184,7 @@ export class AudioEngine {
       }
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
       this.gainNode = this.ctx.createGain();
-      this.gainNode.gain.value = this.muted || this.rewindMuted ? 0 : this.volume;
+      this.gainNode.gain.value = this.muted || this.isTransientMuted() ? 0 : this.volume;
       this.gainNode.connect(this.ctx.destination);
       this.ctx.onstatechange = () => this.emitState();
     }
@@ -240,7 +278,7 @@ export class AudioEngine {
   }
 
   pushSamples(samples: Float32Array): void {
-    if (this.rewindMuted) return;
+    if (this.isTransientMuted()) return;
     if (samples.length < 2 || !this.ctx || !this.gainNode) return;
     if (this.ctx.state !== 'running') return;
 
