@@ -48,15 +48,9 @@ impl Renderer {
 
     #[inline]
     fn render_frame(&self, env: &mut JNIEnv, buffer: &[u32]) {
-        unsafe {
-            let fbo: &JIntArray = self.frame_buffer_ref.as_obj().into();
-            env.set_int_array_region(
-                fbo,
-                0,
-                std::mem::transmute::<&[u32], &[i32]>(buffer),
-            )
+        let fbo: &JIntArray = self.frame_buffer_ref.as_obj().into();
+        env.set_int_array_region(fbo, 0, bytemuck::cast_slice::<u32, i32>(buffer))
             .unwrap();
-        }
 
         unsafe { env.call_method_unchecked(
             self.renderer_ref.as_obj(),
@@ -287,8 +281,9 @@ impl EmulatorContext {
             let emustate = *self.emustate.lock().unwrap();
 
             let vsync = match emustate {
-                EmulationState::Initial => unsafe { std::hint::unreachable_unchecked() },
-                EmulationState::Stopped => unsafe { std::hint::unreachable_unchecked() },
+                EmulationState::Initial | EmulationState::Stopped => {
+                    unreachable!("emulation loop entered unexpected state: {:?}", emustate)
+                }
                 EmulationState::Pausing => {
                     info!("emulation pause requested");
                     *self.emustate.lock().unwrap() = EmulationState::Paused;
@@ -348,14 +343,12 @@ impl EmulatorContext {
     pub fn native_get_framebuffer(&mut self, env: &JNIEnv) -> jintArray {
         let fb = env.new_int_array(240 * 160).unwrap();
         self.pause();
-        unsafe {
-            env.set_int_array_region(
-                &fb,
-                0,
-                std::mem::transmute::<&[u32], &[i32]>(self.gba.get_frame_buffer()),
-            )
-            .unwrap();
-        }
+        env.set_int_array_region(
+            &fb,
+            0,
+            bytemuck::cast_slice::<u32, i32>(self.gba.get_frame_buffer()),
+        )
+        .unwrap();
         self.resume();
 
         **fb

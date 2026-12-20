@@ -11,18 +11,19 @@ use rustboyadvance_core::gpu::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 pub const SCREEN_WIDTH: u32 = DISPLAY_WIDTH as u32;
 pub const SCREEN_HEIGHT: u32 = DISPLAY_HEIGHT as u32;
 
-pub struct Renderer<'a> {
-    texture: Texture<'a>, // TODO - what happens if _tc is destroyed first ?
+pub struct VideoContext {
     canvas: WindowCanvas,
-    #[allow(unused)]
-    tc: TextureCreator<WindowContext>, // only kept alive because of the texture
-    #[allow(unused)]
-    video_subsystem: VideoSubsystem, // holds a reference to the video subsystem
-    #[allow(unused)]
-    image_context: Sdl2ImageContext,
+    texture_creator: TextureCreator<WindowContext>,
+    _video_subsystem: VideoSubsystem,
+    _image_context: Sdl2ImageContext,
 }
 
-pub fn init(sdl_context: &Sdl) -> Result<Renderer<'_>, Box<dyn std::error::Error>> {
+pub struct Renderer<'a> {
+    texture: Texture<'a>,
+    canvas: &'a mut WindowCanvas,
+}
+
+pub fn init(sdl_context: &Sdl) -> Result<VideoContext, Box<dyn std::error::Error>> {
     let video_subsystem = sdl_context.video()?;
     let image_context = sdl2::image::init(InitFlag::PNG | InitFlag::JPG)?;
     let mut window = video_subsystem
@@ -38,21 +39,28 @@ pub fn init(sdl_context: &Sdl) -> Result<Renderer<'_>, Box<dyn std::error::Error
     let mut canvas = window.into_canvas().accelerated().build()?;
     canvas.set_logical_size(SCREEN_WIDTH, SCREEN_HEIGHT)?;
 
-    let mut tc = canvas.texture_creator();
-    let texture = unsafe {
-        let tc_ptr = &mut tc as *mut TextureCreator<WindowContext>;
-        (*tc_ptr)
-            .create_texture_streaming(PixelFormatEnum::BGRA32, SCREEN_WIDTH, SCREEN_HEIGHT)
-            .unwrap()
-    };
+    let texture_creator = canvas.texture_creator();
 
-    Ok(Renderer {
-        tc,
-        texture,
+    Ok(VideoContext {
         canvas,
-        video_subsystem,
-        image_context,
+        texture_creator,
+        _video_subsystem: video_subsystem,
+        _image_context: image_context,
     })
+}
+
+impl VideoContext {
+    pub fn renderer(&mut self) -> Result<Renderer<'_>, Box<dyn std::error::Error>> {
+        let texture = self.texture_creator.create_texture_streaming(
+            PixelFormatEnum::BGRA32,
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+        )?;
+        Ok(Renderer {
+            texture,
+            canvas: &mut self.canvas,
+        })
+    }
 }
 
 impl Renderer<'_> {
@@ -64,7 +72,7 @@ impl Renderer<'_> {
         self.texture
             .update(
                 None,
-                unsafe { std::mem::transmute::<&[u32], &[u8]>(buffer) },
+                bytemuck::cast_slice::<u32, u8>(buffer),
                 (SCREEN_WIDTH as usize) * 4,
             )
             .unwrap();

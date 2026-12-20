@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use libretro_backend::*;
 use log::{debug, error, info};
 
@@ -7,7 +9,6 @@ use libretro_backend::{
 
 use bit::BitIndex;
 use rustboyadvance_utils::Consumer;
-use unsafe_unwrap::UnsafeUnwrap;
 
 use rustboyadvance_core::keypad::Keys as _GbaButton;
 use rustboyadvance_core::prelude::*;
@@ -118,8 +119,9 @@ impl libretro_backend::Core for RustBoyAdvanceCore {
     fn on_run(&mut self, handle: &mut RuntimeHandle) {
         let joypad_port = 0;
 
-        // gba and audio are `Some` after the game is loaded, so avoiding overhead of unwrap
-        let gba = unsafe { self.gba.as_mut().unsafe_unwrap() };
+        let Some(gba) = self.gba.as_mut() else {
+            return;
+        };
 
         {
             let key_state = gba.get_key_state_mut();
@@ -137,14 +139,7 @@ impl libretro_backend::Core for RustBoyAdvanceCore {
         gba.frame();
 
         let framebuffer = gba.get_frame_buffer();
-        let bytes_per_pixel = 4;
-        let framebuffer_size = 240 * 160;
-        let uploaded_frame = unsafe {
-            std::slice::from_raw_parts(
-                framebuffer.as_ptr() as *const u8,
-                framebuffer_size * bytes_per_pixel,
-            )
-        };
+        let uploaded_frame: &[u8] = bytemuck::cast_slice(framebuffer);
         handle.upload_video_frame(uploaded_frame);
 
         // upload sound samples
