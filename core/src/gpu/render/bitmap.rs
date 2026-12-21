@@ -25,7 +25,7 @@ impl Gpu {
             }
             let pixel_index = index2d!(u32, t.0, t.1, DISPLAY_WIDTH);
             let pixel_ofs = 2 * pixel_index;
-            let color = Rgb15(self.vram.read_16(pixel_ofs));
+            let color = Rgb15(self.vram.read_16(pixel_ofs) & 0x7FFF);
             self.bg_line[bg][x] = color;
         }
     }
@@ -77,7 +77,7 @@ impl Gpu {
                 continue;
             }
             let pixel_ofs = page_ofs + 2 * index2d!(u32, t.0, t.1, MODE5_VIEWPORT.w);
-            let color = Rgb15(self.vram.read_16(pixel_ofs));
+            let color = Rgb15(self.vram.read_16(pixel_ofs) & 0x7FFF);
             self.bg_line[bg][x] = color;
         }
     }
