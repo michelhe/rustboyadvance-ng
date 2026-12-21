@@ -91,22 +91,23 @@ impl Flash {
     }
 
     fn command(&mut self, addr: u32, value: u8) {
-        const COMMAND_ADDR: u32 = 0x0E00_5555;
+        const COMMAND_OFFSET: u32 = 0x5555;
+        let offset = addr & 0xFFFF;
         if let Some(command) = FlashCommand::from_u8(value) {
-            match (addr, command) {
-                (COMMAND_ADDR, FlashCommand::EnterIdMode) => {
+            match (offset, command) {
+                (COMMAND_OFFSET, FlashCommand::EnterIdMode) => {
                     self.mode = FlashMode::ChipId;
                     self.reset_sequence();
                 }
-                (COMMAND_ADDR, FlashCommand::TerminateIdMode) => {
+                (COMMAND_OFFSET, FlashCommand::TerminateIdMode) => {
                     self.mode = FlashMode::Initial;
                     self.reset_sequence();
                 }
-                (COMMAND_ADDR, FlashCommand::Erase) => {
+                (COMMAND_OFFSET, FlashCommand::Erase) => {
                     self.mode = FlashMode::Erase;
                     self.reset_sequence();
                 }
-                (COMMAND_ADDR, FlashCommand::EraseEntireChip) => {
+                (COMMAND_OFFSET, FlashCommand::EraseEntireChip) => {
                     if self.mode == FlashMode::Erase {
                         for i in 0..self.size {
                             self.memory.write(i, 0xff);
@@ -116,28 +117,32 @@ impl Flash {
                     self.mode = FlashMode::Initial;
                 }
                 (sector_n, FlashCommand::EraseSector) => {
-                    let sector_offset = self.flash_offset((sector_n & 0xf000) as usize);
+                    if self.mode == FlashMode::Erase {
+                        let sector_offset = self.flash_offset((sector_n & 0xf000) as usize);
 
-                    for i in 0..SECTOR_SIZE {
-                        self.memory.write(sector_offset + i, 0xff);
+                        for i in 0..SECTOR_SIZE {
+                            self.memory.write(sector_offset + i, 0xff);
+                        }
                     }
                     self.reset_sequence();
                     self.mode = FlashMode::Initial;
                 }
-                (COMMAND_ADDR, FlashCommand::WriteByte) => {
+                (COMMAND_OFFSET, FlashCommand::WriteByte) => {
                     self.mode = FlashMode::Write;
                     self.wrseq = FlashWriteSequence::Argument;
                 }
-                (COMMAND_ADDR, FlashCommand::SelectBank) => {
+                (COMMAND_OFFSET, FlashCommand::SelectBank) => {
                     self.mode = FlashMode::Select;
                     self.wrseq = FlashWriteSequence::Argument;
                 }
-                (addr, command) => {
-                    panic!("[FLASH] Invalid command {:?} addr {:#x}", command, addr);
+                (off, command) => {
+                    warn!("[FLASH] Invalid command {:?} offset {:#x}", command, off);
+                    self.reset_sequence();
                 }
             };
         } else {
-            panic!("[FLASH] unknown command {:x}", value);
+            warn!("[FLASH] unknown command {:x}", value);
+            self.reset_sequence();
         }
     }
 
@@ -155,7 +160,7 @@ impl Flash {
             match offset {
                 0 => (self.chip_id & 0xff) as u8,
                 1 => (self.chip_id >> 8) as u8,
-                _ => panic!("Tried to read invalid flash offset while reading chip ID"),
+                _ => self.memory.read(self.flash_offset(offset)),
             }
         } else {
             self.memory.read(self.flash_offset(offset))
@@ -164,15 +169,18 @@ impl Flash {
 
     pub fn write(&mut self, addr: u32, value: u8) {
         trace!("[FLASH] write {:#x}={:#x}", addr, value);
+        let offset = addr & 0xFFFF;
         match self.wrseq {
             FlashWriteSequence::Initial => {
-                if addr == 0x0E00_5555 && value == 0xAA {
+                if offset == 0x5555 && value == 0xAA {
                     self.wrseq = FlashWriteSequence::Magic;
                 }
             }
             FlashWriteSequence::Magic => {
-                if addr == 0xE00_2AAA && value == 0x55 {
+                if offset == 0x2AAA && value == 0x55 {
                     self.wrseq = FlashWriteSequence::Command;
+                } else {
+                    self.reset_sequence();
                 }
             }
             FlashWriteSequence::Command => {
@@ -181,15 +189,18 @@ impl Flash {
             FlashWriteSequence::Argument => {
                 match self.mode {
                     FlashMode::Write => {
-                        self.memory
-                            .write(self.flash_offset((addr & 0xffff) as usize), value);
+                        self.memory.write(self.flash_offset(offset as usize), value);
                     }
                     FlashMode::Select => {
-                        if addr == 0x0E00_0000 {
-                            self.bank = value as usize;
+                        if offset == 0x0000 {
+                            self.bank = if self.size > BANK_SIZE {
+                                (value & 1) as usize
+                            } else {
+                                0
+                            };
                         }
                     }
-                    _ => panic!("Flash sequence is invalid"),
+                    _ => warn!("Flash sequence is invalid"),
                 };
                 self.mode = FlashMode::Initial;
                 self.reset_sequence();
@@ -225,8 +236,7 @@ impl Flash {
         {
             &data[..expected]
         } else if expected == 64 * 1024
-            && (data.len() == 128 * 1024
-                || data.len() == 128 * 1024 + super::RTC_FOOTER_SIZE)
+            && (data.len() == 128 * 1024 || data.len() == 128 * 1024 + super::RTC_FOOTER_SIZE)
         {
             let upper_bank = &data[expected..128 * 1024];
             if super::is_uniform_padding(upper_bank) {

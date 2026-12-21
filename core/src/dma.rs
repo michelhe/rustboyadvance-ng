@@ -22,6 +22,7 @@ pub struct DmaChannel {
 
     running: bool,
     fifo_mode: bool,
+    needs_reload: bool,
     irq: Interrupt,
     interrupt_flags: SharedInterruptFlags,
 }
@@ -48,6 +49,7 @@ impl DmaChannel {
             ctrl: DmaChannelCtrl(0),
 
             fifo_mode: false,
+            needs_reload: false,
             internal: Default::default(),
             interrupt_flags,
         }
@@ -64,7 +66,8 @@ impl DmaChannel {
 
     pub fn write_src_high(&mut self, high: u16) {
         let src = self.src;
-        let high = (high & 0xfff) as u32;
+        let mask = if self.id == 0 { 0x07ff } else { 0x0fff };
+        let high = (high & mask) as u32;
         self.src = (src & 0xffff) | (high << 16);
     }
 
@@ -75,16 +78,23 @@ impl DmaChannel {
 
     pub fn write_dst_high(&mut self, high: u16) {
         let dst = self.dst;
-        let high = (high & 0xfff) as u32;
+        let mask = if self.id == 3 { 0x0fff } else { 0x07ff };
+        let high = (high & mask) as u32;
         self.dst = (dst & 0xffff) | (high << 16);
     }
 
     pub fn write_word_count(&mut self, value: u16) {
-        self.wc = value as u32;
+        let mask = if self.id == 3 { 0xffff } else { 0x3fff };
+        self.wc = (value & mask) as u32;
+    }
+
+    #[inline]
+    fn ctrl_mask(&self) -> u16 {
+        if self.id == 3 { 0xffe0 } else { 0xf7e0 }
     }
 
     pub fn write_dma_ctrl(&mut self, value: u16, #[cfg(feature = "debugger")] trace: bool) -> bool {
-        let ctrl = DmaChannelCtrl(value);
+        let ctrl = DmaChannelCtrl(value & self.ctrl_mask());
         let timing = ctrl.timing();
         let mut start_immediately = false;
         if ctrl.is_enabled() && !self.ctrl.is_enabled() {
@@ -98,6 +108,7 @@ impl DmaChannel {
                 }
             }
             self.running = true;
+            self.needs_reload = false;
             start_immediately = timing == 0;
             self.internal.src_addr = self.src;
             self.internal.dst_addr = self.dst;
@@ -119,6 +130,8 @@ impl DmaChannel {
 pub struct DmaController {
     pub channels: [DmaChannel; 4],
     pending_set: u8,
+    /// Shared 32-bit internal DMA data bus latch (returned when reading open bus / BIOS).
+    latch: u32,
     #[cfg(feature = "debugger")]
     pub trace: bool,
 }
@@ -141,6 +154,7 @@ impl DmaController {
                 DmaChannel::new(3, interrupt_flags.clone()),
             ],
             pending_set: 0,
+            latch: 0,
             #[cfg(feature = "debugger")]
             trace: false,
         }
@@ -157,8 +171,19 @@ impl DmaController {
             }
 
             let (word_size, count, mut src_addr, mut dst_addr, fifo_mode, src_adj, dst_adj) = {
-                let ch = &sb.io.dmac.channels[id];
-                let word_size = if ch.ctrl.is_32bit() { 4u32 } else { 2u32 };
+                let ch = &mut sb.io.dmac.channels[id];
+                if ch.needs_reload {
+                    ch.internal.count = ch.wc;
+                    if ch.ctrl.dst_adj() == 3 {
+                        ch.internal.dst_addr = ch.dst;
+                    }
+                    ch.needs_reload = false;
+                }
+                let word_size = if ch.ctrl.is_32bit() || ch.fifo_mode {
+                    4u32
+                } else {
+                    2u32
+                };
                 let count = match ch.internal.count {
                     0 => match ch.id {
                         3 => 0x1_0000,
@@ -166,23 +191,31 @@ impl DmaController {
                     },
                     c => c,
                 };
-                let src_adj = match ch.ctrl.src_adj() {
-                    /* Increment */ 0 => word_size,
-                    /* Decrement */ 1 => 0u32.wrapping_sub(word_size),
-                    /* Fixed */ 2 => 0,
-                    _ => panic!("forbidden DMA source address adjustment"),
+                let src_addr = ch.internal.src_addr & !(word_size - 1);
+                let dst_addr = ch.internal.dst_addr & !(word_size - 1);
+                // Game Pak ROM transfers always increment source address regardless of src_adj.
+                let src_in_rom = (0x0800_0000..0x0E00_0000).contains(&src_addr);
+                let src_adj = if src_in_rom {
+                    word_size
+                } else {
+                    match ch.ctrl.src_adj() {
+                        /* Increment */ 0 => word_size,
+                        /* Decrement */ 1 => 0u32.wrapping_sub(word_size),
+                        /* Fixed */ 2 => 0,
+                        /* Prohibited */ _ => 0,
+                    }
                 };
                 let dst_adj = match ch.ctrl.dst_adj() {
                     /* Increment[+Reload] */ 0 | 3 => word_size,
                     /* Decrement */ 1 => 0u32.wrapping_sub(word_size),
                     /* Fixed */ 2 => 0,
-                    _ => panic!("forbidden DMA dest address adjustment"),
+                    _ => unreachable!(),
                 };
                 (
                     word_size,
                     count,
-                    ch.internal.src_addr,
-                    ch.internal.dst_addr,
+                    src_addr,
+                    dst_addr,
                     ch.fifo_mode,
                     src_adj,
                     dst_adj,
@@ -196,26 +229,48 @@ impl DmaController {
                 eeprom.on_dma3_transfer(src_addr, dst_addr, count as usize);
             }
 
+            // 2 internal idle cycles for DMA bus acquisition / teardown.
+            sb.idle_cycle();
+            sb.idle_cycle();
+
             let mut access = MemoryAccess::NonSeq;
             if fifo_mode {
                 for _ in 0..4 {
-                    let v = sb.load_32(src_addr & !3, access);
-                    sb.store_32(dst_addr & !3, v, access);
+                    let v = match sb.dma_load_32(src_addr, access) {
+                        Some(val) => {
+                            sb.io.dmac.latch = val;
+                            val
+                        }
+                        None => sb.io.dmac.latch,
+                    };
+                    sb.store_32(dst_addr, v, access);
                     access = MemoryAccess::Seq;
                     src_addr = src_addr.wrapping_add(4);
                 }
             } else if word_size == 4 {
                 for _ in 0..count {
-                    let w = sb.load_32(src_addr & !3, access);
-                    sb.store_32(dst_addr & !3, w, access);
+                    let w = match sb.dma_load_32(src_addr, access) {
+                        Some(val) => {
+                            sb.io.dmac.latch = val;
+                            val
+                        }
+                        None => sb.io.dmac.latch,
+                    };
+                    sb.store_32(dst_addr, w, access);
                     access = MemoryAccess::Seq;
                     src_addr = src_addr.wrapping_add(src_adj);
                     dst_addr = dst_addr.wrapping_add(dst_adj);
                 }
             } else {
                 for _ in 0..count {
-                    let hw = sb.load_16(src_addr & !1, access);
-                    sb.store_16(dst_addr & !1, hw, access);
+                    let hw = match sb.dma_load_16(src_addr, access) {
+                        Some(val) => {
+                            sb.io.dmac.latch = (val as u32) | ((val as u32) << 16);
+                            val
+                        }
+                        None => (sb.io.dmac.latch >> ((dst_addr & 2) << 3)) as u16,
+                    };
+                    sb.store_16(dst_addr, hw, access);
                     access = MemoryAccess::Seq;
                     src_addr = src_addr.wrapping_add(src_adj);
                     dst_addr = dst_addr.wrapping_add(dst_adj);
@@ -228,20 +283,31 @@ impl DmaController {
             if ch.ctrl.is_triggering_irq() {
                 interrupt::signal_irq(&ch.interrupt_flags, ch.irq);
             }
-            if ch.ctrl.repeat() {
-                /* reload */
-                if 3 == ch.ctrl.dst_adj() {
-                    ch.internal.dst_addr = ch.dst;
-                }
+            if ch.ctrl.repeat() && ch.ctrl.timing() != 0 {
+                /* reload word count and (if Increment+Reload) dest address on next trigger */
+                ch.needs_reload = true;
             } else {
                 ch.running = false;
+                ch.needs_reload = false;
                 ch.ctrl.set_enabled(false);
             }
         }
         sb.io.dmac.pending_set = 0;
     }
 
-    pub fn read_16(&self, channel_id: usize, ofs: u32) -> u16 {
+    pub fn read_16(&self, channel_id: usize, ofs: u32) -> Option<u16> {
+        let ch = &self.channels[channel_id];
+        match ofs {
+            // SAD / DAD are write-only and return open bus.
+            0 | 2 | 4 | 6 => None,
+            // CNT_L is write-only, but shares a 32-bit word with readable CNT_H -> reads 0.
+            8 => Some(0),
+            10 => Some(ch.ctrl.0 & ch.ctrl_mask()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn read_16_internal(&self, channel_id: usize, ofs: u32) -> u16 {
         let ch = &self.channels[channel_id];
         match ofs {
             0 => ch.src as u16,
@@ -249,7 +315,7 @@ impl DmaController {
             4 => ch.dst as u16,
             6 => (ch.dst >> 16) as u16,
             8 => ch.wc as u16,
-            10 => ch.ctrl.0,
+            10 => ch.ctrl.0 & ch.ctrl_mask(),
             _ => 0,
         }
     }
@@ -267,10 +333,10 @@ impl DmaController {
                 #[cfg(not(feature = "debugger"))]
                 let start_immediately = self.channels[channel_id].write_dma_ctrl(value);
                 if start_immediately {
-                    // DMA actually starts after 3 cycles
-                    sched.schedule((EventType::DmaActivateChannel(channel_id), 3));
-                } else {
+                    self.activate_channel(channel_id);
+                } else if !self.channels[channel_id].ctrl.is_enabled() {
                     self.deactivate_channel(channel_id);
+                    sched.cancel_pending(EventType::DmaActivateChannel(channel_id));
                 }
             }
             _ => panic!("Invalid dma offset {:x}", ofs),

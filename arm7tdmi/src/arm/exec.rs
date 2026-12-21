@@ -343,7 +343,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
             if BYTE {
                 self.store_8(addr, value as u8, NonSeq);
             } else {
-                self.store_aligned_32(addr & !0x3, value, NonSeq);
+                self.store_aligned_32(addr, value, NonSeq);
             };
         }
 
