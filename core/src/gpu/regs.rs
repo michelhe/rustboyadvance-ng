@@ -127,6 +127,8 @@ impl GpuMemoryMappedIO for DisplayStatus {
 pub struct BgControl {
     pub priority: u16,
     pub character_base_block: u16,
+    #[serde(default)]
+    pub unused_bits_4_5: u16,
     pub screen_base_block: u16,
     pub mosaic: bool,
     pub palette256: bool,
@@ -139,6 +141,7 @@ impl GpuMemoryMappedIO for BgControl {
     fn write(&mut self, value: u16) {
         self.priority = value & 0b11;
         self.character_base_block = (value >> 2) & 0b11;
+        self.unused_bits_4_5 = (value >> 4) & 0b11;
         self.mosaic = (value >> 6) & 1 != 0;
         self.palette256 = (value >> 7) & 1 != 0;
         self.screen_base_block = (value >> 8) & 0b11111;
@@ -150,6 +153,7 @@ impl GpuMemoryMappedIO for BgControl {
     fn read(&self) -> u16 {
         self.priority
             | self.character_base_block << 2
+            | self.unused_bits_4_5 << 4
             | u16::from(self.mosaic) << 6
             | u16::from(self.palette256) << 7
             | self.screen_base_block << 8
@@ -328,3 +332,25 @@ const BG_WIN_FLAG: [WindowFlags; 4] = [
     WindowFlags::BG2,
     WindowFlags::BG3,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bgcnt_preserves_bits_4_5() {
+        let mut bgcnt = BgControl::default();
+        bgcnt.write(0xFFFF);
+        assert_eq!(bgcnt.read(), 0xFFFF);
+
+        // With bit 13 masked (as BG0CNT/BG1CNT do on write), readback must be 0xDFFF
+        bgcnt.write(!(1 << 13));
+        assert_eq!(bgcnt.read(), 0xDFFF);
+
+        bgcnt.write(0x0030);
+        assert_eq!(bgcnt.read(), 0x0030);
+
+        bgcnt.write(0x0000);
+        assert_eq!(bgcnt.read(), 0x0000);
+    }
+}
