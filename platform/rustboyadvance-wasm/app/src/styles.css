@@ -1666,3 +1666,221 @@ body.fullscreen-scroll-lock {
 .import-summary-item--ok {
   border-color: rgba(52, 211, 153, 0.35);
 }
+
+/* ==================== GAME METADATA & COVER ART ==================== */
+.rom-media {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.rom-thumb--cover {
+  background: linear-gradient(155deg, #25213d 0%, #161425 100%);
+  padding: 2px;
+  cursor: pointer;
+}
+
+.rom-thumb-img--cover {
+  object-fit: contain;
+  image-rendering: auto;
+}
+
+.rom-cover-mini {
+  width: 48px;
+  height: 64px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #141222;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: pointer;
+  flex-shrink: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.rom-cover-mini img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.rom-gamedb-line {
+  font-size: 0.76rem;
+  color: #c4b5fd;
+  line-height: 1.3;
+}
+
+.game-meta-sheet {
+  max-width: 540px;
+}
+
+.game-meta-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.game-meta-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.game-meta-body {
+  gap: 14px;
+}
+
+.game-meta-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.game-meta-cover {
+  width: 148px;
+  height: 148px;
+  flex-shrink: 0;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: linear-gradient(155deg, #262240 0%, #151324 100%);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.game-meta-cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  padding: 4px;
+}
+
+.game-meta-skeleton,
+.game-meta-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+  text-align: center;
+}
+
+.game-meta-spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(196, 181, 253, 0.25);
+  border-top-color: var(--accent-bright);
+  animation: game-meta-spin 0.8s linear infinite;
+}
+
+@keyframes game-meta-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .game-meta-spinner {
+    animation: none;
+    border-color: var(--accent-bright);
+  }
+}
+
+.game-meta-facts {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.game-meta-dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.game-meta-dl-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 0.86rem;
+}
+
+.game-meta-dl-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.game-meta-dl-row dt {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  flex-shrink: 0;
+}
+
+.game-meta-dl-row dd {
+  margin: 0;
+  font-weight: 600;
+  text-align: right;
+  word-break: break-word;
+}
+
+.game-meta-description {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.game-meta-status {
+  padding: 9px 12px;
+  border-radius: 10px;
+  line-height: 1.4;
+  background: rgba(124, 107, 240, 0.14);
+  border: 1px solid rgba(124, 107, 240, 0.35);
+  color: #e0dcff;
+}
+
+.game-meta-status--warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #fde68a;
+}
+
+.game-meta-status--error {
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fecaca;
+}
+
+.game-meta-privacy-note {
+  margin: 0;
+  line-height: 1.4;
+}
+
+@media (max-width: 460px) {
+  .game-meta-hero {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .game-meta-cover {
+    width: 100%;
+    height: 176px;
+  }
+}

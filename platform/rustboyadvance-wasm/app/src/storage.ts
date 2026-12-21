@@ -15,7 +15,7 @@ import {
 import { OFFICIAL_BIOS_SHA256, sha256Hex } from './romUtils';
 
 const DB_NAME = 'rustboyadvance-pwa';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const STORE_BIOS = 'bios';
 const STORE_ROMS = 'roms';
@@ -24,6 +24,7 @@ const STORE_SAVE_METADATA = 'saveMetadata';
 const STORE_SAVE_BACKUPS = 'saveBackups';
 const STORE_SAVESTATES = 'savestates';
 const STORE_SETTINGS = 'settings';
+const STORE_GAME_METADATA = 'gameMetadata';
 
 export type TouchControlsMode = 'auto' | 'always' | 'hidden';
 
@@ -65,6 +66,24 @@ export interface RomMetadata {
   saveScreenshotUpdatedAt: number | null;
   hasPreOverwriteBackup: boolean;
   preOverwriteBackupAt: number | null;
+  coverArtBytes: Uint8Array | null;
+  coverArtMimeType: string | null;
+  gameMetadataFetchedAt: number | null;
+}
+
+export interface GameMetadataRecord {
+  romId: string;
+  gameCode: string;
+  title: string;
+  year: number | null;
+  genre: string | null;
+  players: string | null;
+  description: string | null;
+  source: 'bundled' | 'header';
+  coverArtBytes: Uint8Array | null;
+  coverArtMimeType: string | null;
+  coverArtUrl: string | null;
+  fetchedAt: number;
 }
 
 export interface SaveRecord {
@@ -226,6 +245,10 @@ export interface StorageBackend {
   ): Promise<SaveBackupRecord>;
   deleteSaveBackup(romId: string): Promise<void>;
 
+  getGameMetadata(romId: string): Promise<GameMetadataRecord | null>;
+  putGameMetadata(record: GameMetadataRecord): Promise<GameMetadataRecord>;
+  deleteGameMetadata(romId: string): Promise<void>;
+
   listSaveStates(romId: string): Promise<Array<{ slot: number; updatedAt: number }>>;
   getSaveState(romId: string, slot: number): Promise<SaveStateRecord | null>;
   putSaveState(
@@ -280,6 +303,47 @@ function normalizeSaveMetadataRecord(
   };
 }
 
+interface StoredGameMetadataRecord {
+  romId: string;
+  gameCode: string;
+  title: string;
+  year: number | null;
+  genre: string | null;
+  players: string | null;
+  description: string | null;
+  source: 'bundled' | 'header';
+  coverArtBytes: Uint8Array | ArrayBuffer | null;
+  coverArtMimeType: string | null;
+  coverArtUrl: string | null;
+  fetchedAt: number;
+}
+
+function normalizeGameMetadataRecord(
+  raw: StoredGameMetadataRecord | undefined | null,
+): GameMetadataRecord | null {
+  if (!raw) return null;
+  const coverBytes =
+    raw.coverArtBytes === null || raw.coverArtBytes === undefined
+      ? null
+      : raw.coverArtBytes instanceof Uint8Array
+        ? new Uint8Array(raw.coverArtBytes)
+        : new Uint8Array(raw.coverArtBytes);
+  return {
+    romId: raw.romId,
+    gameCode: raw.gameCode,
+    title: raw.title,
+    year: typeof raw.year === 'number' && Number.isFinite(raw.year) ? raw.year : null,
+    genre: raw.genre ?? null,
+    players: raw.players ?? null,
+    description: raw.description ?? null,
+    source: raw.source === 'bundled' ? 'bundled' : 'header',
+    coverArtBytes: coverBytes,
+    coverArtMimeType: raw.coverArtMimeType ?? null,
+    coverArtUrl: raw.coverArtUrl ?? null,
+    fetchedAt: raw.fetchedAt,
+  };
+}
+
 export class IndexedDbStorage implements StorageBackend {
   private dbPromise: Promise<IDBDatabase> | null = null;
   private readonly factory: IDBFactory;
@@ -316,6 +380,9 @@ export class IndexedDbStorage implements StorageBackend {
         }
         if (!db.objectStoreNames.contains(STORE_SETTINGS)) {
           db.createObjectStore(STORE_SETTINGS, { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains(STORE_GAME_METADATA)) {
+          db.createObjectStore(STORE_GAME_METADATA, { keyPath: 'romId' });
         }
       };
       request.onsuccess = () => resolve(request.result);
@@ -360,7 +427,7 @@ export class IndexedDbStorage implements StorageBackend {
   async listRoms(): Promise<RomMetadata[]> {
     const db = await this.open();
     const tx = db.transaction(
-      [STORE_ROMS, STORE_SAVES, STORE_SAVE_METADATA, STORE_SAVE_BACKUPS],
+      [STORE_ROMS, STORE_SAVES, STORE_SAVE_METADATA, STORE_SAVE_BACKUPS, STORE_GAME_METADATA],
       'readonly',
     );
     const roms = await idbRequest<RomRecord[]>(tx.objectStore(STORE_ROMS).getAll());
@@ -370,6 +437,9 @@ export class IndexedDbStorage implements StorageBackend {
     );
     const backups = await idbRequest<SaveBackupRecord[]>(
       tx.objectStore(STORE_SAVE_BACKUPS).getAll(),
+    );
+    const gameMetas = await idbRequest<StoredGameMetadataRecord[]>(
+      tx.objectStore(STORE_GAME_METADATA).getAll(),
     );
 
     const saveMap = new Map<string, number>();
@@ -385,10 +455,16 @@ export class IndexedDbStorage implements StorageBackend {
     for (const backup of backups) {
       backupMap.set(backup.romId, backup.backedUpAt);
     }
+    const gameMetaMap = new Map<string, GameMetadataRecord>();
+    for (const rawGameMeta of gameMetas) {
+      const normalized = normalizeGameMetadataRecord(rawGameMeta);
+      if (normalized) gameMetaMap.set(normalized.romId, normalized);
+    }
 
     return roms
       .map((rom) => {
         const meta = metaMap.get(rom.id);
+        const gameMeta = gameMetaMap.get(rom.id);
         return {
           id: rom.id,
           title: rom.title,
@@ -406,6 +482,9 @@ export class IndexedDbStorage implements StorageBackend {
           saveScreenshotUpdatedAt: meta?.updatedAt ?? null,
           hasPreOverwriteBackup: backupMap.has(rom.id),
           preOverwriteBackupAt: backupMap.get(rom.id) ?? null,
+          coverArtBytes: gameMeta?.coverArtBytes ?? null,
+          coverArtMimeType: gameMeta?.coverArtMimeType ?? null,
+          gameMetadataFetchedAt: gameMeta?.fetchedAt ?? null,
         };
       })
       .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt || b.addedAt - a.addedAt);
@@ -444,13 +523,21 @@ export class IndexedDbStorage implements StorageBackend {
   async deleteRom(id: string): Promise<void> {
     const db = await this.open();
     const tx = db.transaction(
-      [STORE_ROMS, STORE_SAVES, STORE_SAVE_METADATA, STORE_SAVE_BACKUPS, STORE_SAVESTATES],
+      [
+        STORE_ROMS,
+        STORE_SAVES,
+        STORE_SAVE_METADATA,
+        STORE_SAVE_BACKUPS,
+        STORE_SAVESTATES,
+        STORE_GAME_METADATA,
+      ],
       'readwrite',
     );
     tx.objectStore(STORE_ROMS).delete(id);
     tx.objectStore(STORE_SAVES).delete(id);
     tx.objectStore(STORE_SAVE_METADATA).delete(id);
     tx.objectStore(STORE_SAVE_BACKUPS).delete(id);
+    tx.objectStore(STORE_GAME_METADATA).delete(id);
     const stateStore = tx.objectStore(STORE_SAVESTATES);
     for (const slot of [1, 2, 3]) {
       stateStore.delete(`${id}:slot${slot}`);
@@ -560,6 +647,39 @@ export class IndexedDbStorage implements StorageBackend {
     await idbTransactionDone(tx);
   }
 
+  async getGameMetadata(romId: string): Promise<GameMetadataRecord | null> {
+    const db = await this.open();
+    const tx = db.transaction(STORE_GAME_METADATA, 'readonly');
+    const record = await idbRequest<StoredGameMetadataRecord | undefined>(
+      tx.objectStore(STORE_GAME_METADATA).get(romId),
+    );
+    return normalizeGameMetadataRecord(record);
+  }
+
+  async putGameMetadata(record: GameMetadataRecord): Promise<GameMetadataRecord> {
+    const coverCopy =
+      record.coverArtBytes !== null ? new Uint8Array(record.coverArtBytes) : null;
+    const stored: GameMetadataRecord = {
+      ...record,
+      coverArtBytes: coverCopy,
+    };
+    const db = await this.open();
+    const tx = db.transaction(STORE_GAME_METADATA, 'readwrite');
+    tx.objectStore(STORE_GAME_METADATA).put(stored);
+    await idbTransactionDone(tx);
+    return {
+      ...stored,
+      coverArtBytes: coverCopy !== null ? new Uint8Array(coverCopy) : null,
+    };
+  }
+
+  async deleteGameMetadata(romId: string): Promise<void> {
+    const db = await this.open();
+    const tx = db.transaction(STORE_GAME_METADATA, 'readwrite');
+    tx.objectStore(STORE_GAME_METADATA).delete(romId);
+    await idbTransactionDone(tx);
+  }
+
   async listSaveStates(romId: string): Promise<Array<{ slot: number; updatedAt: number }>> {
     const db = await this.open();
     const tx = db.transaction(STORE_SAVESTATES, 'readonly');
@@ -662,6 +782,7 @@ export class MemoryStorage implements StorageBackend {
   private saves = new Map<string, SaveRecord>();
   private saveMetadata = new Map<string, SaveMetadataRecord>();
   private saveBackups = new Map<string, SaveBackupRecord>();
+  private gameMetadata = new Map<string, GameMetadataRecord>();
   private saveStates = new Map<string, SaveStateRecord>();
   private settings: AppSettings = createDefaultSettings();
 
@@ -691,6 +812,7 @@ export class MemoryStorage implements StorageBackend {
       .map((rom) => {
         const meta = this.saveMetadata.get(rom.id);
         const backup = this.saveBackups.get(rom.id);
+        const gameMeta = this.gameMetadata.get(rom.id);
         return {
           id: rom.id,
           title: rom.title,
@@ -708,6 +830,9 @@ export class MemoryStorage implements StorageBackend {
           saveScreenshotUpdatedAt: meta?.updatedAt ?? null,
           hasPreOverwriteBackup: backup !== undefined,
           preOverwriteBackupAt: backup?.backedUpAt ?? null,
+          coverArtBytes: gameMeta?.coverArtBytes ? new Uint8Array(gameMeta.coverArtBytes) : null,
+          coverArtMimeType: gameMeta?.coverArtMimeType ?? null,
+          gameMetadataFetchedAt: gameMeta?.fetchedAt ?? null,
         };
       })
       .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt || b.addedAt - a.addedAt);
@@ -731,6 +856,7 @@ export class MemoryStorage implements StorageBackend {
     this.saves.delete(id);
     this.saveMetadata.delete(id);
     this.saveBackups.delete(id);
+    this.gameMetadata.delete(id);
     for (const slot of [1, 2, 3]) {
       this.saveStates.delete(`${id}:slot${slot}`);
     }
@@ -810,6 +936,31 @@ export class MemoryStorage implements StorageBackend {
 
   async deleteSaveBackup(romId: string): Promise<void> {
     this.saveBackups.delete(romId);
+  }
+
+  async getGameMetadata(romId: string): Promise<GameMetadataRecord | null> {
+    const rec = this.gameMetadata.get(romId);
+    if (!rec) return null;
+    return {
+      ...rec,
+      coverArtBytes: rec.coverArtBytes ? new Uint8Array(rec.coverArtBytes) : null,
+    };
+  }
+
+  async putGameMetadata(record: GameMetadataRecord): Promise<GameMetadataRecord> {
+    const copy: GameMetadataRecord = {
+      ...record,
+      coverArtBytes: record.coverArtBytes ? new Uint8Array(record.coverArtBytes) : null,
+    };
+    this.gameMetadata.set(record.romId, copy);
+    return {
+      ...copy,
+      coverArtBytes: copy.coverArtBytes ? new Uint8Array(copy.coverArtBytes) : null,
+    };
+  }
+
+  async deleteGameMetadata(romId: string): Promise<void> {
+    this.gameMetadata.delete(romId);
   }
 
   async listSaveStates(romId: string): Promise<Array<{ slot: number; updatedAt: number }>> {

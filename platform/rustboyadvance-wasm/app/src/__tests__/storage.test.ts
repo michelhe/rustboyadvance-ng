@@ -312,11 +312,12 @@ describe('storage & legacy migration helpers', () => {
 
     const idbStorage = new IndexedDbStorage(mockIdb.factory, 'test-upgrade-db');
 
-    // Opening triggers v1 -> v2 upgrade without touching existing saves
+    // Opening triggers v1 -> v3 upgrade without touching existing saves
     const saveBefore = await idbStorage.getSave('BPEE-0001');
-    expect(mockIdb.getVersion()).toBe(2);
+    expect(mockIdb.getVersion()).toBe(3);
     expect(mockIdb.stores.has('saveMetadata')).toBe(true);
     expect(mockIdb.stores.has('saveBackups')).toBe(true);
+    expect(mockIdb.stores.has('gameMetadata')).toBe(true);
     expect(new Uint8Array(saveBefore!.bytes)).toEqual(existingRawSav);
 
     // Sidecar save screenshot metadata CRUD
@@ -353,5 +354,151 @@ describe('storage & legacy migration helpers', () => {
     // Deleting ROM cleans up remaining backup record too
     await idbStorage.deleteRom('BPEE-0001');
     expect(await idbStorage.getSaveBackup('BPEE-0001')).toBeNull();
+  });
+
+  it('non-destructively upgrades IndexedDB v2 -> v3, round-trips offline gameMetadata cache, and cleans up on deleteRom', async () => {
+    const mockIdb = createMockIdbFactory(2);
+    const existingRawSav = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
+    const existingScreenshot = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+    mockIdb.stores.set('bios', { keyPath: 'key', data: new Map() });
+    mockIdb.stores.set('roms', {
+      keyPath: 'id',
+      data: new Map([
+        [
+          'AMTE-9999',
+          {
+            id: 'AMTE-9999',
+            title: 'METROID4USA',
+            gameCode: 'AMTE',
+            fileName: 'fusion.gba',
+            bytes: new Uint8Array([4, 3, 2, 1]).buffer,
+            size: 4,
+            addedAt: 1000,
+            lastPlayedAt: 2000,
+          },
+        ],
+      ]),
+    });
+    mockIdb.stores.set('saves', {
+      keyPath: 'romId',
+      data: new Map([
+        [
+          'AMTE-9999',
+          {
+            romId: 'AMTE-9999',
+            bytes: existingRawSav.slice().buffer,
+            updatedAt: 3000,
+          },
+        ],
+      ]),
+    });
+    mockIdb.stores.set('saveMetadata', {
+      keyPath: 'romId',
+      data: new Map([
+        [
+          'AMTE-9999',
+          {
+            romId: 'AMTE-9999',
+            screenshotPng: existingScreenshot.slice(),
+            width: 240,
+            height: 160,
+            updatedAt: 3500,
+          },
+        ],
+      ]),
+    });
+    mockIdb.stores.set('saveBackups', { keyPath: 'romId', data: new Map() });
+    mockIdb.stores.set('savestates', { keyPath: 'key', data: new Map() });
+    mockIdb.stores.set('settings', { keyPath: 'key', data: new Map() });
+
+    const idbStorage = new IndexedDbStorage(mockIdb.factory, 'test-upgrade-v2-v3');
+
+    // First open upgrades v2 -> v3 while preserving all v2 stores untouched
+    const romsBefore = await idbStorage.listRoms();
+    expect(mockIdb.getVersion()).toBe(3);
+    expect(mockIdb.stores.has('gameMetadata')).toBe(true);
+    expect(romsBefore).toHaveLength(1);
+    expect(romsBefore[0].hasSave).toBe(true);
+    expect(romsBefore[0].saveScreenshotPng).toEqual(existingScreenshot);
+    expect(romsBefore[0].coverArtBytes).toBeNull();
+    expect(romsBefore[0].coverArtMimeType).toBeNull();
+
+    // Cache cover art & metadata snapshot offline
+    const coverPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 42, 43, 44, 45]);
+    await idbStorage.putGameMetadata({
+      romId: 'AMTE-9999',
+      gameCode: 'AMTE',
+      title: 'Metroid Fusion',
+      year: 2002,
+      genre: 'Action-Adventure',
+      players: '1',
+      description: 'Side-scrolling sci-fi adventure.',
+      source: 'bundled',
+      coverArtBytes: coverPng,
+      coverArtMimeType: 'image/png',
+      coverArtUrl: 'https://example.invalid/Metroid%20Fusion%20(USA).png',
+      fetchedAt: 9000,
+    });
+
+    const cached = await idbStorage.getGameMetadata('AMTE-9999');
+    expect(cached).not.toBeNull();
+    expect(cached?.title).toBe('Metroid Fusion');
+    expect(cached?.year).toBe(2002);
+    expect(cached?.coverArtMimeType).toBe('image/png');
+    expect(cached?.coverArtBytes).toEqual(coverPng);
+    expect(cached?.fetchedAt).toBe(9000);
+
+    // listRoms surfaces both PR #254 save screenshot AND cached cover art cleanly
+    const romsAfter = await idbStorage.listRoms();
+    expect(romsAfter[0].saveScreenshotPng).toEqual(existingScreenshot);
+    expect(romsAfter[0].coverArtBytes).toEqual(coverPng);
+    expect(romsAfter[0].coverArtMimeType).toBe('image/png');
+    expect(romsAfter[0].gameMetadataFetchedAt).toBe(9000);
+
+    // Existing raw .sav bytes remain 100% untouched
+    const saveAfter = await idbStorage.getSave('AMTE-9999');
+    expect(new Uint8Array(saveAfter!.bytes)).toEqual(existingRawSav);
+
+    // Deleting the ROM removes the sidecar gameMetadata cache entry too
+    await idbStorage.deleteRom('AMTE-9999');
+    expect(await idbStorage.getGameMetadata('AMTE-9999')).toBeNull();
+    expect(await idbStorage.listRoms()).toHaveLength(0);
+  });
+
+  it('MemoryStorage persists gameMetadata and removes it on deleteRom', async () => {
+    const storage = new MemoryStorage();
+    await storage.saveRom({
+      id: 'BZME-0001',
+      title: 'ZELDA MINISH',
+      gameCode: 'BZME',
+      fileName: 'minish.gba',
+      bytes: new Uint8Array([1, 2, 3, 4]),
+      size: 4,
+      addedAt: 100,
+      lastPlayedAt: 200,
+    });
+
+    const coverBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 5, 6]);
+    await storage.putGameMetadata({
+      romId: 'BZME-0001',
+      gameCode: 'BZME',
+      title: 'The Legend of Zelda: The Minish Cap',
+      year: 2005,
+      genre: 'Action-Adventure',
+      players: '1',
+      description: 'Top-down adventure.',
+      source: 'bundled',
+      coverArtBytes: coverBytes,
+      coverArtMimeType: 'image/png',
+      coverArtUrl: null,
+      fetchedAt: 12345,
+    });
+
+    const roms = await storage.listRoms();
+    expect(roms[0].coverArtBytes).toEqual(coverBytes);
+    expect(roms[0].coverArtMimeType).toBe('image/png');
+
+    await storage.deleteRom('BZME-0001');
+    expect(await storage.getGameMetadata('BZME-0001')).toBeNull();
   });
 });
