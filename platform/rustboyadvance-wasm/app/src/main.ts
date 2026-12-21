@@ -52,6 +52,12 @@ import {
   type GbaKeyName,
   sanitizeDpadMask,
 } from './gbaKeys';
+import { CoverArtFetcher } from './gameCoverFetcher';
+import { lookupGameByCode } from './gameDb';
+import {
+  GameMetadataController,
+  type GameMetadataViewState,
+} from './gameMetadataController';
 import { KeyboardControls } from './keyboardControls';
 import { type LocalImportMode, processLocalFilesBatch } from './localFileImport';
 import { encodeRgb24ToPng } from './pngEncoder';
@@ -207,6 +213,8 @@ class RustBoyAdvanceApp {
   private swUpdater: ServiceWorkerUpdater | null = null;
   private checkingUpdate = false;
   private libraryThumbUrls: string[] = [];
+  private coverArtFetcher = new CoverArtFetcher();
+  private gameMetadataController: GameMetadataController;
 
   // Batch save import modal state (multi-file .sav / save-bundle .zip matching & overwrite confirmation)
   private pendingBatchSaves: PendingBatchSave[] = [];
@@ -255,6 +263,7 @@ class RustBoyAdvanceApp {
   constructor() {
     this.storage = typeof indexedDB !== 'undefined' ? new IndexedDbStorage() : new MemoryStorage();
     this.saveSync = new SaveRollbackCoordinator(this.storage);
+    this.gameMetadataController = this.createGameMetadataController(this.storage);
     this.canvas = byId<HTMLCanvasElement>('gba-screen');
     const ctx = this.canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Could not acquire 2D canvas context');
@@ -346,7 +355,8 @@ class RustBoyAdvanceApp {
         this.emulator !== null &&
         byId('settings-modal').hidden &&
         byId('batch-save-modal').hidden &&
-        byId('save-overwrite-modal').hidden,
+        byId('save-overwrite-modal').hidden &&
+        byId('game-metadata-modal').hidden,
       onUserGesture: () => {
         void this.audio.unlockFromUserGesture();
       },
@@ -399,6 +409,8 @@ class RustBoyAdvanceApp {
     } catch {
       this.storage = new MemoryStorage();
       this.saveSync = new SaveRollbackCoordinator(this.storage);
+      this.gameMetadataController.dispose();
+      this.gameMetadataController = this.createGameMetadataController(this.storage);
       this.settings = createDefaultSettings();
       this.showToast('IndexedDB unavailable; using temporary session storage.', 'error');
     }
@@ -556,7 +568,8 @@ class RustBoyAdvanceApp {
     const modalHidden =
       byId('settings-modal').hidden &&
       byId('batch-save-modal').hidden &&
-      byId('save-overwrite-modal').hidden;
+      byId('save-overwrite-modal').hidden &&
+      byId('game-metadata-modal').hidden;
     if (!modalHidden) return;
 
     if (this.gamepadCombo.poll(this.gamepad.getConnectedPads(), this.settings.gamepad)) {
@@ -1329,9 +1342,37 @@ class RustBoyAdvanceApp {
       const li = document.createElement('li');
       li.className = 'rom-item';
 
-      // Save screenshot thumbnail or tasteful GBA cartridge fallback artwork
-      const thumb = document.createElement('div');
-      if (rom.saveScreenshotPng && rom.saveScreenshotPng.byteLength > 0) {
+      // Save screenshot thumbnail (PR #254) + optional offline-cached cover art (zero network fetches here)
+      const hasSaveScreenshot = Boolean(rom.saveScreenshotPng && rom.saveScreenshotPng.byteLength > 0);
+      const hasCachedCover = Boolean(rom.coverArtBytes && rom.coverArtBytes.byteLength > 0);
+
+      const media = document.createElement('div');
+      media.className = 'rom-media';
+
+      if (hasSaveScreenshot && rom.saveScreenshotPng) {
+        if (hasCachedCover && rom.coverArtBytes) {
+          const coverCopy = new Uint8Array(rom.coverArtBytes.byteLength);
+          coverCopy.set(rom.coverArtBytes);
+          const coverUrl = URL.createObjectURL(
+            new Blob([coverCopy], { type: rom.coverArtMimeType || 'image/png' }),
+          );
+          this.libraryThumbUrls.push(coverUrl);
+          const miniCoverBtn = document.createElement('button');
+          miniCoverBtn.type = 'button';
+          miniCoverBtn.className = 'rom-cover-mini';
+          miniCoverBtn.title = `View game info for ${rom.title}`;
+          miniCoverBtn.setAttribute('aria-label', `View game info for ${rom.title}`);
+          miniCoverBtn.addEventListener('click', () => {
+            void this.openGameMetadataModal(rom);
+          });
+          const miniImg = document.createElement('img');
+          miniImg.src = coverUrl;
+          miniImg.alt = `Box art for ${rom.title}`;
+          miniCoverBtn.appendChild(miniImg);
+          media.appendChild(miniCoverBtn);
+        }
+
+        const thumb = document.createElement('div');
         thumb.className = 'rom-thumb';
         const copy = new Uint8Array(rom.saveScreenshotPng.byteLength);
         copy.set(rom.saveScreenshotPng);
@@ -1344,7 +1385,30 @@ class RustBoyAdvanceApp {
         img.width = 96;
         img.height = 64;
         thumb.appendChild(img);
+        media.appendChild(thumb);
+      } else if (hasCachedCover && rom.coverArtBytes) {
+        const thumbBtn = document.createElement('button');
+        thumbBtn.type = 'button';
+        thumbBtn.className = 'rom-thumb rom-thumb--cover';
+        thumbBtn.title = `View game info for ${rom.title}`;
+        thumbBtn.setAttribute('aria-label', `View game info for ${rom.title}`);
+        thumbBtn.addEventListener('click', () => {
+          void this.openGameMetadataModal(rom);
+        });
+        const coverCopy = new Uint8Array(rom.coverArtBytes.byteLength);
+        coverCopy.set(rom.coverArtBytes);
+        const coverUrl = URL.createObjectURL(
+          new Blob([coverCopy], { type: rom.coverArtMimeType || 'image/png' }),
+        );
+        this.libraryThumbUrls.push(coverUrl);
+        const img = document.createElement('img');
+        img.className = 'rom-thumb-img rom-thumb-img--cover';
+        img.src = coverUrl;
+        img.alt = `Cached cover art for ${rom.title}`;
+        thumbBtn.appendChild(img);
+        media.appendChild(thumbBtn);
       } else {
+        const thumb = document.createElement('div');
         thumb.className = 'rom-thumb rom-thumb--placeholder';
         thumb.setAttribute('aria-hidden', 'true');
         const label = document.createElement('span');
@@ -1355,8 +1419,9 @@ class RustBoyAdvanceApp {
         subLabel.textContent = rom.hasSave ? 'Saved' : 'No Save';
         thumb.appendChild(label);
         thumb.appendChild(subLabel);
+        media.appendChild(thumb);
       }
-      li.appendChild(thumb);
+      li.appendChild(media);
 
       const info = document.createElement('div');
       info.className = 'rom-info';
@@ -1388,6 +1453,21 @@ class RustBoyAdvanceApp {
       sub.textContent = `${formatBytes(rom.size)} · ${playedLabel}`;
 
       info.appendChild(titleRow);
+
+      // Bundled offline GameDB hint (strictly local synchronous lookup, zero network calls)
+      const bundledMatch = lookupGameByCode(rom.gameCode);
+      if (bundledMatch) {
+        const dbLine = document.createElement('div');
+        dbLine.className = 'rom-gamedb-line';
+        const parts: string[] = [];
+        if (bundledMatch.entry.title.toLowerCase() !== rom.title.trim().toLowerCase()) {
+          parts.push(bundledMatch.entry.title);
+        }
+        parts.push(bundledMatch.entry.genre, String(bundledMatch.entry.year));
+        dbLine.textContent = parts.join(' · ');
+        info.appendChild(dbLine);
+      }
+
       info.appendChild(sub);
 
       if (rom.hasSave && rom.saveUpdatedAt) {
@@ -1408,6 +1488,17 @@ class RustBoyAdvanceApp {
         void this.launchRom(rom.id);
       });
       actions.appendChild(playBtn);
+
+      const infoBtn = document.createElement('button');
+      infoBtn.type = 'button';
+      infoBtn.className = 'btn btn--secondary btn--sm';
+      infoBtn.textContent = 'Info';
+      infoBtn.title = 'Game details & offline-cached cover art';
+      infoBtn.setAttribute('aria-label', `Game info and cover art for ${rom.title}`);
+      infoBtn.addEventListener('click', () => {
+        void this.openGameMetadataModal(rom);
+      });
+      actions.appendChild(infoBtn);
 
       if (rom.hasSave) {
         const exportBtn = document.createElement('button');
@@ -1824,7 +1915,8 @@ class RustBoyAdvanceApp {
     const modalHidden =
       byId('settings-modal').hidden &&
       byId('batch-save-modal').hidden &&
-      byId('save-overwrite-modal').hidden;
+      byId('save-overwrite-modal').hidden &&
+      byId('game-metadata-modal').hidden;
     if (
       modalHidden &&
       this.gamepadCombo.poll(this.gamepad.getConnectedPads(), this.settings.gamepad)
@@ -2219,7 +2311,153 @@ class RustBoyAdvanceApp {
     this.showToast(`Imported save for ${result.romTitle}${suffix}.`, 'success');
   }
 
+  private createGameMetadataController(storage: StorageBackend): GameMetadataController {
+    return new GameMetadataController({
+      storage,
+      fetcher: this.coverArtFetcher,
+      onStateChange: (state) => {
+        this.renderGameMetadataModal(state);
+      },
+      onCacheUpdated: () => {
+        void this.refreshLibraryUi();
+      },
+    });
+  }
+
+  private async openGameMetadataModal(rom: RomMetadata): Promise<void> {
+    if (this.emulator) {
+      this.releaseAllInputs();
+      this.fastForward.setContext({ modalOpen: true });
+      this.lifecycle.setModalOpen(true);
+    }
+    byId('game-metadata-modal').hidden = false;
+    await this.gameMetadataController.openForRom({
+      id: rom.id,
+      title: rom.title,
+      gameCode: rom.gameCode,
+    });
+  }
+
+  private closeGameMetadataModal(): void {
+    this.gameMetadataController.close();
+    byId('game-metadata-modal').hidden = true;
+    if (this.emulator && byId('settings-modal').hidden) {
+      this.fastForward.setContext({ modalOpen: false });
+      this.lifecycle.setModalOpen(false);
+    }
+  }
+
+  private renderGameMetadataModal(state: GameMetadataViewState): void {
+    const modal = byId('game-metadata-modal');
+    if (!state.open) {
+      modal.hidden = true;
+      return;
+    }
+    modal.hidden = false;
+
+    byId('game-meta-title').textContent = state.title || state.headerTitle || 'Game Info';
+    byId('game-meta-code').textContent = state.gameCode;
+
+    const regionEl = byId('game-meta-region');
+    if (state.region) {
+      regionEl.textContent =
+        state.matchType === 'regional-fallback'
+          ? `${state.region} (regional match)`
+          : state.region;
+      regionEl.hidden = false;
+    } else {
+      regionEl.textContent = '';
+      regionEl.hidden = true;
+    }
+
+    byId('game-meta-offline-badge').hidden = !state.coverCachedOffline;
+
+    byId('game-meta-year').textContent = state.year !== null ? String(state.year) : 'Unknown';
+    byId('game-meta-genre').textContent = state.genre ?? 'Unknown';
+    byId('game-meta-players').textContent = state.players ?? 'Unknown';
+    byId('game-meta-header-title').textContent = state.headerTitle || '—';
+
+    const descEl = byId('game-meta-description');
+    if (state.description) {
+      descEl.textContent = state.description;
+      descEl.classList.remove('muted');
+    } else {
+      descEl.textContent =
+        'This title is not in the bundled GBA GameDB catalog. Showing local cartridge header details.';
+      descEl.classList.add('muted');
+    }
+
+    const skeletonEl = byId('game-meta-cover-skeleton');
+    const coverImg = byId<HTMLImageElement>('game-meta-cover-img');
+    const placeholderEl = byId('game-meta-cover-placeholder');
+    const placeholderCode = byId('game-meta-placeholder-code');
+    const placeholderLabel = byId('game-meta-placeholder-label');
+
+    const hasImage = Boolean(state.coverObjectUrl);
+    if (hasImage && state.coverObjectUrl) {
+      skeletonEl.hidden = true;
+      placeholderEl.hidden = true;
+      coverImg.src = state.coverObjectUrl;
+      coverImg.alt = `Box art for ${state.title}`;
+      coverImg.hidden = false;
+    } else if (state.coverState === 'loading') {
+      coverImg.hidden = true;
+      coverImg.removeAttribute('src');
+      placeholderEl.hidden = true;
+      skeletonEl.hidden = false;
+    } else {
+      coverImg.hidden = true;
+      coverImg.removeAttribute('src');
+      skeletonEl.hidden = true;
+      placeholderCode.textContent = state.gameCode || 'GBA';
+      placeholderLabel.textContent =
+        state.coverState === 'offline' ? 'Offline' : 'Cover unavailable';
+      placeholderEl.hidden = false;
+    }
+
+    const statusEl = byId('game-meta-status');
+    statusEl.className = 'game-meta-status small';
+    if (state.statusMessage && state.coverState !== 'cached') {
+      statusEl.textContent = state.statusMessage;
+      if (state.coverState === 'offline' || state.coverState === 'not-found') {
+        statusEl.classList.add('game-meta-status--warn');
+      } else if (state.coverState === 'error') {
+        statusEl.classList.add('game-meta-status--error');
+      }
+      statusEl.hidden = false;
+    } else if (
+      state.statusMessage &&
+      state.coverState === 'cached' &&
+      state.statusMessage !== 'Saved offline on this device.'
+    ) {
+      statusEl.textContent = state.statusMessage;
+      statusEl.classList.add('game-meta-status--warn');
+      statusEl.hidden = false;
+    } else {
+      statusEl.textContent = '';
+      statusEl.hidden = true;
+    }
+
+    const cachedTimeEl = byId('game-meta-cached-time');
+    cachedTimeEl.textContent =
+      state.coverCachedOffline && state.fetchedAt
+        ? `Cached ${formatShortTimestamp(state.fetchedAt)}`
+        : '';
+
+    const retryBtn = byId<HTMLButtonElement>('btn-retry-game-meta');
+    retryBtn.hidden = !state.canRetry && !state.busy;
+    retryBtn.disabled = state.busy;
+    retryBtn.textContent = state.busy
+      ? 'Loading…'
+      : state.coverCachedOffline
+        ? 'Refresh Cover'
+        : 'Retry';
+  }
+
   private async deleteRom(romId: string): Promise<void> {
+    if (this.gameMetadataController.getState().romId === romId) {
+      this.closeGameMetadataModal();
+    }
     await this.storage.deleteRom(romId);
     await this.refreshLibraryUi();
     this.showToast('ROM deleted from library.');
@@ -2902,6 +3140,20 @@ class RustBoyAdvanceApp {
       }
     });
 
+    // GameDB metadata & cover art modal
+    byId('btn-close-game-meta').addEventListener('click', () => this.closeGameMetadataModal());
+    byId('btn-close-game-meta-footer').addEventListener('click', () =>
+      this.closeGameMetadataModal(),
+    );
+    byId('btn-retry-game-meta').addEventListener('click', () => {
+      void this.gameMetadataController.retryOrRefresh();
+    });
+    byId('game-metadata-modal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) {
+        this.closeGameMetadataModal();
+      }
+    });
+
     // ROM input (multi-select; works with iOS Files picker across iCloud Drive, Google Drive & SMB shares)
     // Reset input.value in finally AFTER async read completes so iOS Safari keeps FileProvider handles valid.
     const romInput = byId<HTMLInputElement>('rom-file-input');
@@ -3143,6 +3395,11 @@ class RustBoyAdvanceApp {
     // Escape closes active modals or exits fullscreen (and native fullscreenchange syncs state)
     window.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
+      if (!byId('game-metadata-modal').hidden) {
+        e.preventDefault();
+        this.closeGameMetadataModal();
+        return;
+      }
       if (!byId('save-overwrite-modal').hidden) {
         e.preventDefault();
         this.finishLocalSaveOverwriteModal(false);

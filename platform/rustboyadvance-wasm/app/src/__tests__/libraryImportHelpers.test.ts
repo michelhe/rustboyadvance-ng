@@ -34,6 +34,9 @@ function makeRomMeta(overrides: Partial<RomMetadata>): RomMetadata {
     saveScreenshotUpdatedAt: null,
     hasPreOverwriteBackup: false,
     preOverwriteBackupAt: null,
+    coverArtBytes: null,
+    coverArtMimeType: null,
+    gameMetadataFetchedAt: null,
     ...overrides,
   };
 }

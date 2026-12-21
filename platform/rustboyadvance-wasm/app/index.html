@@ -595,6 +595,80 @@
       </div>
     </div>
 
+    <!-- GAME METADATA & COVER ART MODAL SHEET (on-demand lookup + offline IndexedDB cache) -->
+    <div id="game-metadata-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet game-meta-sheet" role="dialog" aria-modal="true" aria-labelledby="game-meta-title">
+        <header class="modal-header">
+          <div class="game-meta-header-text">
+            <h2 id="game-meta-title">Game Info</h2>
+            <div class="game-meta-sub-row">
+              <span id="game-meta-code" class="rom-code mono">----</span>
+              <span id="game-meta-region" class="muted small" hidden></span>
+              <span id="game-meta-offline-badge" class="badge badge--ok" hidden>Cached Offline</span>
+            </div>
+          </div>
+          <button id="btn-close-game-meta" class="btn btn--ghost btn--sm" type="button">Done</button>
+        </header>
+
+        <div class="modal-body game-meta-body">
+          <div class="game-meta-hero">
+            <div id="game-meta-cover-box" class="game-meta-cover">
+              <div id="game-meta-cover-skeleton" class="game-meta-skeleton" hidden aria-label="Loading cover art">
+                <span class="game-meta-spinner" aria-hidden="true"></span>
+                <span class="small muted">Loading cover…</span>
+              </div>
+              <img id="game-meta-cover-img" class="game-meta-cover-img" alt="" hidden />
+              <div id="game-meta-cover-placeholder" class="game-meta-placeholder" hidden>
+                <span id="game-meta-placeholder-code" class="rom-thumb-cart-label mono">GBA</span>
+                <span id="game-meta-placeholder-label" class="small muted">No cover art</span>
+              </div>
+            </div>
+
+            <div class="game-meta-facts">
+              <dl id="game-meta-facts-list" class="game-meta-dl">
+                <div class="game-meta-dl-row">
+                  <dt>Year</dt>
+                  <dd id="game-meta-year">—</dd>
+                </div>
+                <div class="game-meta-dl-row">
+                  <dt>Genre</dt>
+                  <dd id="game-meta-genre">—</dd>
+                </div>
+                <div class="game-meta-dl-row">
+                  <dt>Players</dt>
+                  <dd id="game-meta-players">—</dd>
+                </div>
+                <div class="game-meta-dl-row">
+                  <dt>ROM Header</dt>
+                  <dd id="game-meta-header-title" class="mono">—</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+
+          <p id="game-meta-description" class="game-meta-description"></p>
+
+          <div id="game-meta-status" class="game-meta-status small" role="status" aria-live="polite" hidden></div>
+
+          <p class="muted small game-meta-privacy-note">
+            Privacy: Cover art is fetched on demand from public <code>libretro-thumbnails</code> using only the game code or title. Your ROM and save data never leave this device.
+          </p>
+        </div>
+
+        <footer class="modal-footer">
+          <span id="game-meta-cached-time" class="small muted"></span>
+          <div class="row-actions">
+            <button id="btn-retry-game-meta" class="btn btn--secondary btn--sm" type="button" hidden>
+              Retry
+            </button>
+            <button id="btn-close-game-meta-footer" class="btn btn--primary btn--sm" type="button">
+              Close
+            </button>
+          </div>
+        </footer>
+      </div>
+    </div>
+
     <!-- Visually hidden file input used for importing .sav / .zip save bundles from Library rows (avoid display:none for iOS Safari) -->
     <input id="library-import-sav-input" type="file" class="sr-only" />
   </div>
