@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "description": "Honest CI baseline for pinned deterministic test suites on master. Newly passing tests are highlighted and never fail CI; regressions from expected_pass, worse failure codes, or panics/timeouts fail --fail-on-regression.",
+  "fuzzarm": {
+    "repo": "DenSinH/FuzzARM",
+    "commit": "a675329cd57da48e3e406216ba2d79dd7e09ee20",
+    "license": "GPL-3.0",
+    "expected_pass": [
+      "ARM_DataProcessing",
+      "THUMB_DataProcessing",
+      "THUMB_Any"
+    ],
+    "known_failures": {
+      "ARM_Any": {
+        "failed_mode": "ARM",
+        "failed_opcode": "umull",
+        "reason": "ARM long multiply with S-bit (UMULLS/UMLALS/SMULLS/SMLALS) clears CPSR.V instead of preserving it (arm7tdmi/src/arm/exec.rs)"
+      },
+      "FuzzARM": {
+        "failed_mode": "ARM",
+        "failed_opcode": "umull",
+        "reason": "ARM long multiply with S-bit (UMULLS/UMLALS/SMULLS/SMLALS) clears CPSR.V instead of preserving it (arm7tdmi/src/arm/exec.rs)"
+      }
+    }
+  },
+  "gba_tests": {
+    "repo": "jsmolka/gba-tests",
+    "license": "MIT",
+    "expected_pass": [
+      "arm",
+      "thumb",
+      "memory",
+      "nes",
+      "unsafe"
+    ],
+    "known_failures": {
+      "bios": {
+        "failed_test": 2,
+        "reason": "BIOS read protection / open-source BIOS behavior difference"
+      },
+      "save/sram": {
+        "failed_test": 4,
+        "reason": "8-bit SRAM bus access behavior"
+      },
+      "save/flash64": {
+        "failed_test": 4,
+        "reason": "Flash64 8-bit bus access behavior"
+      },
+      "save/flash128": {
+        "failed_test": 4,
+        "reason": "Flash128 8-bit bus access behavior"
+      },
+      "save/none": {
+        "failed_test": 1,
+        "reason": "Open-bus read behavior when no backup chip is present"
+      }
+    }
+  }
+}

@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   test-suite:
-    name: Cargo, gba-tests & mGBA Test Suite
+    name: Cargo, gba-tests, FuzzARM & mGBA Test Suite
     runs-on: ubuntu-latest
 
     steps:
@@ -55,13 +55,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/rba-test-assets
-          key: rba-test-assets-v1-61158c3ca3
+          key: rba-test-assets-v2-61158c3ca3-a675329cd5
 
-      - name: Download open-source test assets (mGBA suite & Cult-of-GBA BIOS)
+      - name: Download open-source test assets (Cult-of-GBA BIOS, mGBA suite & FuzzARM)
         run: |
           python3 scripts/ci_test_suite.py \
             --download-assets \
             --assets-dir "$HOME/.cache/rba-test-assets"
+
+      - name: Run CI harness unit tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
       - name: Run Cargo tests (head)
         id: cargo-head
@@ -104,7 +107,7 @@ jobs:
           cargo build --release -p gba-inspect
           cp target/release/gba-inspect "${{ runner.temp }}/gba-inspect-head"
 
-      - name: Run headless mGBA & gba-tests suites (head)
+      - name: Run headless mGBA, gba-tests & FuzzARM suites (head)
         run: |
           HEAD_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           python3 scripts/ci_test_suite.py \
@@ -113,6 +116,7 @@ jobs:
             --suite "$HOME/.cache/rba-test-assets/suite.gba" \
             --bios "$HOME/.cache/rba-test-assets/bios.bin" \
             --gba-tests-dir external/gba-tests \
+            --fuzzarm-dir "$HOME/.cache/rba-test-assets/fuzzarm" \
             --label "head" \
             --sha "$HEAD_SHA" \
             --cargo-arm7-log "${{ runner.temp }}/cargo-head-arm7.log" \
@@ -191,6 +195,7 @@ jobs:
             --suite "$HOME/.cache/rba-test-assets/suite.gba" \
             --bios "$HOME/.cache/rba-test-assets/bios.bin" \
             --gba-tests-dir external/gba-tests \
+            --fuzzarm-dir "$HOME/.cache/rba-test-assets/fuzzarm" \
             --label "base" \
             --sha "$BASE_SHA" \
             --cargo-arm7-log "${{ runner.temp }}/cargo-base-arm7.log" \
@@ -255,14 +260,17 @@ jobs:
           if [ "${{ steps.base.outputs.has_base }}" = "true" ] && [ -f "${{ runner.temp }}/base.json" ]; then
             python3 scripts/ci_test_suite.py \
               --compare "${{ runner.temp }}/base.json" "${{ runner.temp }}/head.json" \
+              --baseline tests/ci_baseline.json \
               --criterion-dir target/criterion \
               --markdown-out "${{ runner.temp }}/report.md" \
               --fail-on-regression
           else
             python3 scripts/ci_test_suite.py \
               --report "${{ runner.temp }}/head.json" \
+              --baseline tests/ci_baseline.json \
               --criterion-dir target/criterion \
-              --markdown-out "${{ runner.temp }}/report.md"
+              --markdown-out "${{ runner.temp }}/report.md" \
+              --fail-on-regression
           fi
 
       - name: Append report to job summary
@@ -373,9 +381,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/rba-test-assets
-          key: rba-test-assets-v1-61158c3ca3
+          key: rba-test-assets-v2-61158c3ca3-a675329cd5
 
-      - name: Download open-source test assets (mGBA suite & Cult-of-GBA BIOS)
+      - name: Download open-source test assets (Cult-of-GBA BIOS, mGBA suite & FuzzARM)
         run: |
           python3 scripts/ci_test_suite.py \
             --download-assets \
