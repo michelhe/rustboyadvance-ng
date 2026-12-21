@@ -211,7 +211,7 @@ impl IoDevices {
 
         match io_addr {
             REG_DISPCNT => io.gpu.write_dispcnt(value),
-            REG_DISPSTAT => io.gpu.dispstat.write(value),
+            REG_DISPSTAT => io.gpu.write_dispstat(value),
             REG_BG0CNT => io.gpu.bgcnt[0].write(value),
             REG_BG1CNT => io.gpu.bgcnt[1].write(value),
             REG_BG2CNT => io.gpu.bgcnt[2].write(value),

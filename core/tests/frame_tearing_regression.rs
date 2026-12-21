@@ -133,10 +133,10 @@ fn test_no_frame_drift_or_tearing_over_10500_frames() {
                 "frame {} drifted out of VBlank end (VCOUNT={}, DISPSTAT={})",
                 frame, ppu.vcount, ppu.dispstat
             );
-            assert_ne!(
+            assert_eq!(
                 dispstat & 1,
                 0,
-                "frame {} DISPSTAT VBlank flag should be set (DISPSTAT={})",
+                "frame {} DISPSTAT VBlank flag should be cleared on line 227 (DISPSTAT={})",
                 frame,
                 ppu.dispstat
             );
