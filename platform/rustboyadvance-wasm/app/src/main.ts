@@ -24,6 +24,21 @@ import {
   type SaveMatchResult,
 } from './libraryImportHelpers';
 import {
+  buildLibrarySearchFields,
+  filterAndRankLibraryItems,
+} from './librarySearch';
+import {
+  BiosCardController,
+  type BiosUiState,
+  buildLibraryOverflowItems,
+  computeOverflowMenuPosition,
+  formatGamepadPillLabel,
+  type LibraryCardDisplay,
+  type LibraryOverflowActionId,
+  LibraryOverflowMenuController,
+  resolveLibraryCardDisplay,
+} from './libraryUi';
+import {
   type EmulationStepTarget,
   FastForwardController,
   type FastForwardStatus,
@@ -213,6 +228,11 @@ class RustBoyAdvanceApp {
   private swUpdater: ServiceWorkerUpdater | null = null;
   private checkingUpdate = false;
   private libraryThumbUrls: string[] = [];
+  private allLibraryRoms: RomMetadata[] = [];
+  private librarySearchQuery = '';
+  private biosCard = new BiosCardController();
+  private overflowMenu = new LibraryOverflowMenuController();
+  private overflowMenuAnchorBtn: HTMLButtonElement | null = null;
   private coverArtFetcher = new CoverArtFetcher();
   private gameMetadataController: GameMetadataController;
 
@@ -1242,14 +1262,14 @@ class RustBoyAdvanceApp {
   }
 
   private updateGamepadPills(connected: boolean, name: string | null): void {
-    const shortName = name ? name.split('(')[0].trim().slice(0, 18) || 'Gamepad' : 'No Pad';
     for (const pillId of ['lib-gamepad-pill', 'hud-gamepad-pill']) {
       const pill = byId(pillId);
+      const variant = pillId.startsWith('lib') ? 'library' : 'hud';
       pill.classList.toggle('status-pill--connected', connected);
       pill.classList.toggle('status-pill--muted', !connected);
       const textEl = pill.querySelector('.pill-text');
       if (textEl) {
-        textEl.textContent = connected ? shortName : pillId.startsWith('lib') ? 'No Pad' : 'Pad';
+        textEl.textContent = formatGamepadPillLabel(connected, name, variant);
       }
       pill.title = connected && name ? `Connected: ${name}` : 'No Bluetooth gamepad connected';
     }
@@ -1289,29 +1309,170 @@ class RustBoyAdvanceApp {
 
   private async refreshBiosUi(): Promise<void> {
     const bios = await this.storage.getBios();
-    const badge = byId('bios-badge');
-    const missingBody = byId('bios-missing-body');
-    const readyBody = byId('bios-ready-body');
-    const subtitle = byId('bios-subtitle');
+    const state = this.biosCard.setBios(bios);
+    this.renderBiosUi(state);
+  }
 
-    if (!bios) {
-      badge.textContent = 'Required';
+  private renderBiosUi(state: BiosUiState): void {
+    const card = byId('bios-card');
+    const missingPanel = byId('bios-missing-panel');
+    const readyPanel = byId('bios-ready-panel');
+    const toggleBtn = byId<HTMLButtonElement>('bios-collapse-toggle');
+    const readyDrawer = byId('bios-ready-body');
+
+    byId('settings-bios-status').textContent = state.settingsSummary;
+    byId('settings-bios-btn-label').textContent = state.settingsActionLabel;
+
+    if (state.mode === 'missing') {
+      card.classList.remove('bios-card--ready');
+      missingPanel.hidden = false;
+      readyPanel.hidden = true;
+      const badge = byId('bios-badge');
+      badge.textContent = state.badgeText;
       badge.className = 'badge badge--warn';
-      missingBody.hidden = false;
-      readyBody.hidden = true;
-      subtitle.textContent = 'Required once. Stored privately on this device.';
+      byId('bios-subtitle').textContent = 'Required once. Stored privately on this device.';
       return;
     }
 
-    badge.textContent = 'Ready';
-    badge.className = 'badge badge--ok';
-    missingBody.hidden = true;
-    readyBody.hidden = false;
-    subtitle.textContent = 'BIOS saved in IndexedDB.';
-    byId('bios-name').textContent = `${bios.name} (${formatBytes(bios.size)})`;
-    byId('bios-hash-note').textContent = bios.isOfficialHash
-      ? 'Verified official GBA BIOS SHA-256'
-      : 'Custom / open-source BIOS loaded';
+    card.classList.add('bios-card--ready');
+    missingPanel.hidden = true;
+    readyPanel.hidden = false;
+    toggleBtn.setAttribute('aria-expanded', String(state.expanded));
+    readyDrawer.hidden = !state.expanded;
+
+    byId('bios-compact-size').textContent = state.sizeLabel;
+    const verifiedBadge = byId('bios-compact-verified');
+    verifiedBadge.textContent = state.verifiedLabel;
+    verifiedBadge.className =
+      state.verifiedLabel === 'Verified'
+        ? 'badge badge--ok badge--xs'
+        : 'badge badge--warn badge--xs';
+    byId('bios-name').textContent = state.fileNameLabel;
+    byId('bios-hash-note').textContent = state.hashNote;
+  }
+
+  private closeCardOverflowMenu(restoreFocus = false): void {
+    const anchor = this.overflowMenuAnchorBtn;
+    const wasOpen = this.overflowMenu.close();
+    const menuEl = byId('rom-overflow-menu');
+    menuEl.hidden = true;
+    menuEl.innerHTML = '';
+    if (anchor) {
+      anchor.setAttribute('aria-expanded', 'false');
+      this.overflowMenuAnchorBtn = null;
+      if (restoreFocus && wasOpen) {
+        anchor.focus();
+      }
+    }
+  }
+
+  private executeCardOverflowAction(
+    rom: RomMetadata,
+    display: LibraryCardDisplay,
+    actionId: LibraryOverflowActionId,
+  ): void {
+    switch (actionId) {
+      case 'export-sav':
+        void this.exportRomSaveFromLibrary(rom);
+        break;
+      case 'export-bundle':
+        void this.exportRomSaveBundleFromLibrary(rom);
+        break;
+      case 'import-sav':
+        this.pendingImportSaveRomId = rom.id;
+        byId<HTMLInputElement>('library-import-sav-input').click();
+        break;
+      case 'restore-backup':
+        void this.restoreBackupForRom(rom.id, display.primaryTitle);
+        break;
+      case 'delete':
+        if (window.confirm(`Delete "${display.primaryTitle}" and its saved data from this device?`)) {
+          void this.deleteRom(rom.id);
+        }
+        break;
+    }
+  }
+
+  private toggleCardOverflowMenu(
+    rom: RomMetadata,
+    display: LibraryCardDisplay,
+    anchorBtn: HTMLButtonElement,
+  ): void {
+    const alreadyOpenForRom = this.overflowMenu.isOpen(rom.id);
+    this.closeCardOverflowMenu(false);
+    if (alreadyOpenForRom) {
+      return;
+    }
+
+    this.overflowMenu.open(rom.id);
+    this.overflowMenuAnchorBtn = anchorBtn;
+    anchorBtn.setAttribute('aria-expanded', 'true');
+
+    const menuEl = byId('rom-overflow-menu');
+    menuEl.innerHTML = '';
+
+    const header = document.createElement('div');
+    header.className = 'rom-overflow-menu-header';
+    header.textContent = display.primaryTitle;
+    menuEl.appendChild(header);
+
+    const restoreTitle = rom.preOverwriteBackupAt
+      ? `Restore backup saved ${formatShortTimestamp(rom.preOverwriteBackupAt)}`
+      : 'Restore previous .sav backup';
+    const items = buildLibraryOverflowItems(rom, restoreTitle);
+
+    for (const item of items) {
+      if (item.danger) {
+        const divider = document.createElement('div');
+        divider.className = 'rom-overflow-divider';
+        divider.setAttribute('role', 'separator');
+        menuEl.appendChild(divider);
+      }
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = item.danger
+        ? 'rom-overflow-item rom-overflow-item--danger'
+        : 'rom-overflow-item';
+      btn.setAttribute('role', 'menuitem');
+      btn.textContent = item.label;
+      if (item.title) btn.title = item.title;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.overflowMenu.selectAction(rom.id, item.id, (_id, actionId) => {
+          this.closeCardOverflowMenu(false);
+          this.executeCardOverflowAction(rom, display, actionId);
+        });
+      });
+      menuEl.appendChild(btn);
+    }
+
+    menuEl.style.visibility = 'hidden';
+    menuEl.hidden = false;
+    const menuWidth = menuEl.offsetWidth || 210;
+    const menuHeight = menuEl.offsetHeight || 200;
+
+    const pos = computeOverflowMenuPosition(
+      anchorBtn.getBoundingClientRect(),
+      { width: menuWidth, height: menuHeight },
+      {
+        width: window.visualViewport?.width ?? window.innerWidth,
+        height: window.visualViewport?.height ?? window.innerHeight,
+      },
+    );
+    menuEl.style.top = `${pos.top}px`;
+    menuEl.style.left = `${pos.left}px`;
+    menuEl.style.visibility = '';
+  }
+
+  private clearLibrarySearch(focusInput = false): void {
+    this.librarySearchQuery = '';
+    const input = byId<HTMLInputElement>('rom-search-input');
+    input.value = '';
+    this.renderLibraryList();
+    if (focusInput) {
+      input.focus();
+    }
   }
 
   private revokeLibraryThumbUrls(): void {
@@ -1322,76 +1483,110 @@ class RustBoyAdvanceApp {
   }
 
   private async refreshLibraryUi(): Promise<void> {
+    this.allLibraryRoms = await this.storage.listRoms();
+    this.renderLibraryList();
+  }
+
+  private renderLibraryList(): void {
+    this.closeCardOverflowMenu(false);
     this.revokeLibraryThumbUrls();
-    const roms = await this.storage.listRoms();
+
+    const roms = this.allLibraryRoms;
     const listEl = byId<HTMLUListElement>('rom-list');
     const emptyEl = byId('rom-empty-state');
+    const searchEmptyEl = byId('rom-search-empty');
+    const searchBarEl = byId('rom-search-bar');
+    const hintEl = byId('rom-library-hint');
+    const countBadge = byId('rom-count-badge');
+    const searchCountEl = byId('rom-search-count');
+    const searchClearBtn = byId('rom-search-clear');
+
+    const query = this.librarySearchQuery.trim();
+    searchClearBtn.hidden = this.librarySearchQuery.length === 0;
 
     if (roms.length === 0) {
       listEl.hidden = true;
+      searchBarEl.hidden = true;
+      searchEmptyEl.hidden = true;
+      hintEl.hidden = true;
+      countBadge.hidden = true;
+      searchCountEl.hidden = true;
       emptyEl.hidden = false;
       listEl.innerHTML = '';
       return;
     }
 
     emptyEl.hidden = true;
+    searchBarEl.hidden = false;
+    hintEl.hidden = false;
+    countBadge.hidden = false;
+
+    const lookupCache = new Map<string, ReturnType<typeof lookupGameByCode>>();
+    const getLookup = (gameCode: string) => {
+      if (!lookupCache.has(gameCode)) {
+        lookupCache.set(gameCode, lookupGameByCode(gameCode));
+      }
+      return lookupCache.get(gameCode) ?? null;
+    };
+
+    const matches = filterAndRankLibraryItems(roms, query, (rom) =>
+      buildLibrarySearchFields(rom, getLookup(rom.gameCode)),
+    );
+
+    if (query.length > 0) {
+      countBadge.textContent = `${matches.length} / ${roms.length}`;
+      searchCountEl.textContent = `${matches.length} of ${roms.length}`;
+      searchCountEl.hidden = false;
+    } else {
+      countBadge.textContent = String(roms.length);
+      countBadge.title = `${roms.length} ${roms.length === 1 ? 'game' : 'games'}`;
+      searchCountEl.hidden = true;
+    }
+
+    if (matches.length === 0) {
+      listEl.hidden = true;
+      listEl.innerHTML = '';
+      byId('rom-search-empty-title').textContent = `No games match "${query}"`;
+      searchEmptyEl.hidden = false;
+      return;
+    }
+
+    searchEmptyEl.hidden = true;
     listEl.hidden = false;
     listEl.innerHTML = '';
 
-    for (const rom of roms) {
+    for (const { item: rom } of matches) {
+      const lookup = getLookup(rom.gameCode);
+      const display = resolveLibraryCardDisplay(rom, lookup);
+
       const li = document.createElement('li');
       li.className = 'rom-item';
+      li.dataset.romId = rom.id;
 
-      // Save screenshot thumbnail (PR #254) + optional offline-cached cover art (zero network fetches here)
+      const cardMain = document.createElement('div');
+      cardMain.className = 'rom-card-main';
+
+      // Cover art (PR #263, 1:1 square frame — zero letterboxing) + save screenshot (PR #254, 3:2 exact aspect)
       const hasSaveScreenshot = Boolean(rom.saveScreenshotPng && rom.saveScreenshotPng.byteLength > 0);
       const hasCachedCover = Boolean(rom.coverArtBytes && rom.coverArtBytes.byteLength > 0);
+
+      let saveScreenshotUrl: string | null = null;
+      if (hasSaveScreenshot && rom.saveScreenshotPng) {
+        const copy = new Uint8Array(rom.saveScreenshotPng.byteLength);
+        copy.set(rom.saveScreenshotPng);
+        saveScreenshotUrl = URL.createObjectURL(new Blob([copy], { type: 'image/png' }));
+        this.libraryThumbUrls.push(saveScreenshotUrl);
+      }
 
       const media = document.createElement('div');
       media.className = 'rom-media';
 
-      if (hasSaveScreenshot && rom.saveScreenshotPng) {
-        if (hasCachedCover && rom.coverArtBytes) {
-          const coverCopy = new Uint8Array(rom.coverArtBytes.byteLength);
-          coverCopy.set(rom.coverArtBytes);
-          const coverUrl = URL.createObjectURL(
-            new Blob([coverCopy], { type: rom.coverArtMimeType || 'image/png' }),
-          );
-          this.libraryThumbUrls.push(coverUrl);
-          const miniCoverBtn = document.createElement('button');
-          miniCoverBtn.type = 'button';
-          miniCoverBtn.className = 'rom-cover-mini';
-          miniCoverBtn.title = `View game info for ${rom.title}`;
-          miniCoverBtn.setAttribute('aria-label', `View game info for ${rom.title}`);
-          miniCoverBtn.addEventListener('click', () => {
-            void this.openGameMetadataModal(rom);
-          });
-          const miniImg = document.createElement('img');
-          miniImg.src = coverUrl;
-          miniImg.alt = `Box art for ${rom.title}`;
-          miniCoverBtn.appendChild(miniImg);
-          media.appendChild(miniCoverBtn);
-        }
-
-        const thumb = document.createElement('div');
-        thumb.className = 'rom-thumb';
-        const copy = new Uint8Array(rom.saveScreenshotPng.byteLength);
-        copy.set(rom.saveScreenshotPng);
-        const blobUrl = URL.createObjectURL(new Blob([copy], { type: 'image/png' }));
-        this.libraryThumbUrls.push(blobUrl);
-        const img = document.createElement('img');
-        img.className = 'rom-thumb-img';
-        img.src = blobUrl;
-        img.alt = `Latest save preview for ${rom.title}`;
-        img.width = 96;
-        img.height = 64;
-        thumb.appendChild(img);
-        media.appendChild(thumb);
-      } else if (hasCachedCover && rom.coverArtBytes) {
+      if (hasCachedCover && rom.coverArtBytes) {
         const thumbBtn = document.createElement('button');
         thumbBtn.type = 'button';
         thumbBtn.className = 'rom-thumb rom-thumb--cover';
-        thumbBtn.title = `View game info for ${rom.title}`;
-        thumbBtn.setAttribute('aria-label', `View game info for ${rom.title}`);
+        thumbBtn.title = `View game info for ${display.primaryTitle}`;
+        thumbBtn.setAttribute('aria-label', `View game info for ${display.primaryTitle}`);
         thumbBtn.addEventListener('click', () => {
           void this.openGameMetadataModal(rom);
         });
@@ -1404,24 +1599,37 @@ class RustBoyAdvanceApp {
         const img = document.createElement('img');
         img.className = 'rom-thumb-img rom-thumb-img--cover';
         img.src = coverUrl;
-        img.alt = `Cached cover art for ${rom.title}`;
+        img.alt = `Cover art for ${display.primaryTitle}`;
+        img.width = 72;
+        img.height = 72;
         thumbBtn.appendChild(img);
         media.appendChild(thumbBtn);
+      } else if (saveScreenshotUrl) {
+        const thumb = document.createElement('div');
+        thumb.className = 'rom-thumb';
+        const img = document.createElement('img');
+        img.className = 'rom-thumb-img';
+        img.src = saveScreenshotUrl;
+        img.alt = `Latest save preview for ${display.primaryTitle}`;
+        img.width = 90;
+        img.height = 60;
+        thumb.appendChild(img);
+        media.appendChild(thumb);
       } else {
         const thumb = document.createElement('div');
         thumb.className = 'rom-thumb rom-thumb--placeholder';
         thumb.setAttribute('aria-hidden', 'true');
         const label = document.createElement('span');
         label.className = 'rom-thumb-cart-label mono';
-        label.textContent = rom.gameCode || 'GBA';
+        label.textContent = display.gameCode;
         const subLabel = document.createElement('span');
         subLabel.className = 'rom-thumb-cart-sub';
-        subLabel.textContent = rom.hasSave ? 'Saved' : 'No Save';
+        subLabel.textContent = rom.hasSave ? 'Saved' : 'GBA';
         thumb.appendChild(label);
         thumb.appendChild(subLabel);
         media.appendChild(thumb);
       }
-      li.appendChild(media);
+      cardMain.appendChild(media);
 
       const info = document.createElement('div');
       info.className = 'rom-info';
@@ -1429,135 +1637,125 @@ class RustBoyAdvanceApp {
       const titleRow = document.createElement('div');
       titleRow.className = 'rom-title-row';
 
-      const titleSpan = document.createElement('span');
-      titleSpan.className = 'rom-title';
-      titleSpan.textContent = rom.title;
-      titleRow.appendChild(titleSpan);
+      const titleHeading = document.createElement('h3');
+      titleHeading.className = 'rom-title';
+      titleHeading.textContent = display.primaryTitle;
+      titleRow.appendChild(titleHeading);
+      info.appendChild(titleRow);
+
+      // Secondary row: gameCode + raw ROM header title (when catalog title is primary) + genre · year
+      const metaRow = document.createElement('div');
+      metaRow.className = 'rom-meta-row';
 
       const codeSpan = document.createElement('span');
       codeSpan.className = 'rom-code mono';
-      codeSpan.textContent = rom.gameCode;
-      titleRow.appendChild(codeSpan);
+      codeSpan.textContent = display.gameCode;
+      metaRow.appendChild(codeSpan);
 
-      if (rom.hasSave) {
-        const saveBadge = document.createElement('span');
-        saveBadge.className = 'badge badge--ok';
-        saveBadge.textContent = 'Saved';
-        titleRow.appendChild(saveBadge);
+      if (display.secondaryRomTitle) {
+        const headerSub = document.createElement('span');
+        headerSub.className = 'rom-header-sub mono';
+        headerSub.textContent = display.secondaryRomTitle;
+        metaRow.appendChild(headerSub);
       }
 
-      const sub = document.createElement('div');
+      if (display.genre || display.year) {
+        const dbMeta = document.createElement('span');
+        dbMeta.className = 'rom-gamedb-meta';
+        dbMeta.textContent = [display.genre, display.year ? String(display.year) : null]
+          .filter(Boolean)
+          .join(' · ');
+        metaRow.appendChild(dbMeta);
+      }
+      info.appendChild(metaRow);
+
+      // Tertiary info: file size · last played + saved pill
+      const subRow = document.createElement('div');
+      subRow.className = 'rom-sub-row';
+
+      const sub = document.createElement('span');
       sub.className = 'rom-sub';
       const playedLabel =
         rom.lastPlayedAt > 0 ? `Played ${formatRelativeTime(rom.lastPlayedAt)}` : 'Not played yet';
       sub.textContent = `${formatBytes(rom.size)} · ${playedLabel}`;
+      subRow.appendChild(sub);
 
-      info.appendChild(titleRow);
+      if (rom.hasSave) {
+        const saveBadge = document.createElement('span');
+        saveBadge.className = 'badge badge--ok badge--xs';
+        saveBadge.textContent = 'Saved';
+        subRow.appendChild(saveBadge);
+      }
+      info.appendChild(subRow);
 
-      // Bundled offline GameDB hint (strictly local synchronous lookup, zero network calls)
-      const bundledMatch = lookupGameByCode(rom.gameCode);
-      if (bundledMatch) {
-        const dbLine = document.createElement('div');
-        dbLine.className = 'rom-gamedb-line';
-        const parts: string[] = [];
-        if (bundledMatch.entry.title.toLowerCase() !== rom.title.trim().toLowerCase()) {
-          parts.push(bundledMatch.entry.title);
+      // Save strip: when cover art is primary AND a save screenshot exists, show the crisp 3:2 live save preview alongside save time
+      if ((hasCachedCover && saveScreenshotUrl) || (rom.hasSave && rom.saveUpdatedAt)) {
+        const saveStrip = document.createElement('div');
+        saveStrip.className = 'rom-save-strip';
+
+        if (hasCachedCover && saveScreenshotUrl) {
+          const pip = document.createElement('img');
+          pip.className = 'rom-save-pip';
+          pip.src = saveScreenshotUrl;
+          pip.alt = `Latest save frame for ${display.primaryTitle}`;
+          pip.width = 45;
+          pip.height = 30;
+          saveStrip.appendChild(pip);
         }
-        parts.push(bundledMatch.entry.genre, String(bundledMatch.entry.year));
-        dbLine.textContent = parts.join(' · ');
-        info.appendChild(dbLine);
+
+        if (rom.hasSave && rom.saveUpdatedAt) {
+          const saveMeta = document.createElement('span');
+          saveMeta.className = 'rom-save-meta';
+          saveMeta.textContent = `Save ${formatRelativeTime(rom.saveUpdatedAt)} · ${formatShortTimestamp(rom.saveUpdatedAt)}`;
+          saveStrip.appendChild(saveMeta);
+        }
+
+        info.appendChild(saveStrip);
       }
 
-      info.appendChild(sub);
+      cardMain.appendChild(info);
+      li.appendChild(cardMain);
 
-      if (rom.hasSave && rom.saveUpdatedAt) {
-        const saveMeta = document.createElement('div');
-        saveMeta.className = 'rom-save-meta';
-        saveMeta.textContent = `Save updated ${formatRelativeTime(rom.saveUpdatedAt)} (${formatShortTimestamp(rom.saveUpdatedAt)})`;
-        info.appendChild(saveMeta);
-      }
-
+      // Compact, thumb-friendly primary action row (Play + Info + ⋯ overflow menu)
       const actions = document.createElement('div');
       actions.className = 'rom-actions';
 
       const playBtn = document.createElement('button');
       playBtn.type = 'button';
-      playBtn.className = 'btn btn--primary btn--sm';
+      playBtn.className = 'btn btn--primary rom-action-play';
       playBtn.textContent = 'Play';
       playBtn.addEventListener('click', () => {
+        this.closeCardOverflowMenu(false);
         void this.launchRom(rom.id);
       });
       actions.appendChild(playBtn);
 
       const infoBtn = document.createElement('button');
       infoBtn.type = 'button';
-      infoBtn.className = 'btn btn--secondary btn--sm';
+      infoBtn.className = 'btn btn--secondary rom-action-info';
       infoBtn.textContent = 'Info';
       infoBtn.title = 'Game details & offline-cached cover art';
-      infoBtn.setAttribute('aria-label', `Game info and cover art for ${rom.title}`);
+      infoBtn.setAttribute('aria-label', `Game info and cover art for ${display.primaryTitle}`);
       infoBtn.addEventListener('click', () => {
+        this.closeCardOverflowMenu(false);
         void this.openGameMetadataModal(rom);
       });
       actions.appendChild(infoBtn);
 
-      if (rom.hasSave) {
-        const exportBtn = document.createElement('button');
-        exportBtn.type = 'button';
-        exportBtn.className = 'btn btn--secondary btn--sm';
-        exportBtn.textContent = 'Export .sav';
-        exportBtn.addEventListener('click', () => {
-          void this.exportRomSaveFromLibrary(rom);
-        });
-        actions.appendChild(exportBtn);
-
-        const exportBundleBtn = document.createElement('button');
-        exportBundleBtn.type = 'button';
-        exportBundleBtn.className = 'btn btn--secondary btn--sm';
-        exportBundleBtn.textContent = 'Bundle (.zip)';
-        exportBundleBtn.title = 'Export .sav + save-meta.json + screenshot.png bundle';
-        exportBundleBtn.addEventListener('click', () => {
-          void this.exportRomSaveBundleFromLibrary(rom);
-        });
-        actions.appendChild(exportBundleBtn);
-      }
-
-      const importSavBtn = document.createElement('button');
-      importSavBtn.type = 'button';
-      importSavBtn.className = 'btn btn--secondary btn--sm';
-      importSavBtn.textContent = 'Import .sav';
-      importSavBtn.title = 'Import raw .sav or save bundle .zip';
-      importSavBtn.addEventListener('click', () => {
-        this.pendingImportSaveRomId = rom.id;
-        byId<HTMLInputElement>('library-import-sav-input').click();
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'btn btn--secondary rom-action-more';
+      moreBtn.textContent = '⋯';
+      moreBtn.title = `More actions for ${display.primaryTitle}`;
+      moreBtn.setAttribute('aria-label', `More actions for ${display.primaryTitle}`);
+      moreBtn.setAttribute('aria-haspopup', 'menu');
+      moreBtn.setAttribute('aria-expanded', 'false');
+      moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.toggleCardOverflowMenu(rom, display, moreBtn);
       });
-      actions.appendChild(importSavBtn);
+      actions.appendChild(moreBtn);
 
-      if (rom.hasPreOverwriteBackup) {
-        const restoreBtn = document.createElement('button');
-        restoreBtn.type = 'button';
-        restoreBtn.className = 'btn btn--ghost btn--sm';
-        restoreBtn.textContent = 'Restore Prev .sav';
-        restoreBtn.title = rom.preOverwriteBackupAt
-          ? `Restore backup saved ${formatShortTimestamp(rom.preOverwriteBackupAt)}`
-          : 'Restore previous .sav backup';
-        restoreBtn.addEventListener('click', () => {
-          void this.restoreBackupForRom(rom.id, rom.title);
-        });
-        actions.appendChild(restoreBtn);
-      }
-
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'btn btn--danger btn--sm';
-      delBtn.textContent = 'Delete';
-      delBtn.addEventListener('click', () => {
-        if (window.confirm(`Delete "${rom.title}" and its saved data from this device?`)) {
-          void this.deleteRom(rom.id);
-        }
-      });
-      actions.appendChild(delBtn);
-
-      li.appendChild(info);
       li.appendChild(actions);
       listEl.appendChild(li);
     }
@@ -3086,8 +3284,12 @@ class RustBoyAdvanceApp {
       void this.checkForAppUpdate();
     });
 
-    // BIOS inputs — reset input.value ONLY after async read finishes so iOS FileProvider handles stay alive
-    for (const id of ['bios-file-input', 'bios-replace-input']) {
+    // BIOS collapse toggle & file inputs — reset input.value ONLY after async read finishes so iOS FileProvider handles stay alive
+    byId('bios-collapse-toggle').addEventListener('click', () => {
+      this.renderBiosUi(this.biosCard.toggleExpanded());
+    });
+
+    for (const id of ['bios-file-input', 'bios-replace-input', 'settings-bios-file-input']) {
       const input = byId<HTMLInputElement>(id);
       input.addEventListener('change', () => {
         const selected = input.files?.[0];
@@ -3096,6 +3298,48 @@ class RustBoyAdvanceApp {
         });
       });
     }
+
+    // Library fuzzy search controls
+    const romSearchInput = byId<HTMLInputElement>('rom-search-input');
+    romSearchInput.addEventListener('input', () => {
+      this.librarySearchQuery = romSearchInput.value;
+      this.renderLibraryList();
+    });
+    romSearchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.librarySearchQuery.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.clearLibrarySearch(true);
+      }
+    });
+    byId('rom-search-clear').addEventListener('click', () => {
+      this.clearLibrarySearch(true);
+    });
+    byId('btn-clear-rom-search').addEventListener('click', () => {
+      this.clearLibrarySearch(true);
+    });
+
+    // Close card overflow menu on outside tap/click or viewport scroll/resize
+    document.addEventListener('pointerdown', (e) => {
+      if (!this.overflowMenu.isOpen()) return;
+      const target = e.target as Node | null;
+      const menuEl = byId('rom-overflow-menu');
+      const inside =
+        (target !== null && menuEl.contains(target)) ||
+        (target !== null && this.overflowMenuAnchorBtn?.contains(target) === true);
+      if (this.overflowMenu.handleOutsideInteraction(inside)) {
+        this.closeCardOverflowMenu(false);
+      }
+    });
+    window.addEventListener(
+      'scroll',
+      () => {
+        if (this.overflowMenu.isOpen()) {
+          this.closeCardOverflowMenu(false);
+        }
+      },
+      { passive: true },
+    );
 
     // Batch save import modal controls
     byId('btn-close-batch-save-modal').addEventListener('click', () => this.closeBatchSaveModal());
@@ -3392,9 +3636,14 @@ class RustBoyAdvanceApp {
       void this.persistSettings();
     });
 
-    // Escape closes active modals or exits fullscreen (and native fullscreenchange syncs state)
+    // Escape closes active card overflow menu, modals, or exits fullscreen (and native fullscreenchange syncs state)
     window.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
+      if (this.overflowMenu.isOpen()) {
+        e.preventDefault();
+        this.closeCardOverflowMenu(true);
+        return;
+      }
       if (!byId('game-metadata-modal').hidden) {
         e.preventDefault();
         this.closeGameMetadataModal();
@@ -3425,6 +3674,9 @@ class RustBoyAdvanceApp {
 
     // Viewport resize & orientation tracking for landscape+gamepad fullscreen gating & integer scaling
     const onViewportChange = () => {
+      if (this.overflowMenu.isOpen()) {
+        this.closeCardOverflowMenu(false);
+      }
       this.updateFullscreenConditions();
     };
     window.addEventListener('resize', onViewportChange);
@@ -3446,7 +3698,10 @@ class RustBoyAdvanceApp {
       this.fastForward.toggleSource('hudButton');
     });
 
-    byId('lib-settings-btn').addEventListener('click', () => this.openSettingsModal());
+    byId('lib-settings-btn').addEventListener('click', () => {
+      this.closeCardOverflowMenu(false);
+      this.openSettingsModal();
+    });
     byId('btn-player-settings').addEventListener('click', () => this.openSettingsModal());
     byId('btn-close-settings').addEventListener('click', () => this.closeSettingsModal());
     byId('settings-modal').addEventListener('click', (e) => {
