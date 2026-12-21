@@ -139,10 +139,9 @@ impl Gpu {
                     if screen_x >= screen_width {
                         break;
                     }
-                    if self
-                        .obj_buffer_get(screen_x as usize, screen_y as usize)
-                        .priority
-                        <= attrs.2.priority()
+                    let cur = self.obj_buffer_get(screen_x as usize, screen_y as usize);
+                    if cur.priority <= attrs.2.priority()
+                        && !cur.color.is_transparent()
                         && !attrs.is_obj_window()
                     {
                         continue;
@@ -162,14 +161,12 @@ impl Gpu {
                             self.$read_pixel_index_fn(tile_addr, tile_x as u32, tile_y as u32);
                         let pixel_color =
                             self.get_palette_color(pixel_index as u32, palette_bank, PALRAM_OFS_FG);
-                        if pixel_color != Rgb15::TRANSPARENT {
-                            self.write_obj_pixel(
-                                screen_x as usize,
-                                screen_y as usize,
-                                pixel_color,
-                                &attrs,
-                            );
-                        }
+                        self.write_obj_pixel(
+                            screen_x as usize,
+                            screen_y as usize,
+                            pixel_color,
+                            &attrs,
+                        );
                     }
                 }
             };
@@ -231,10 +228,9 @@ impl Gpu {
                     if screen_x >= screen_width {
                         break;
                     }
-                    if self
-                        .obj_buffer_get(screen_x as usize, screen_y as usize)
-                        .priority
-                        <= attrs.2.priority()
+                    let cur = self.obj_buffer_get(screen_x as usize, screen_y as usize);
+                    if cur.priority <= attrs.2.priority()
+                        && !cur.color.is_transparent()
                         && !attrs.is_obj_window()
                     {
                         continue;
@@ -260,14 +256,12 @@ impl Gpu {
                         self.$read_pixel_index_fn(tile_addr, tile_x as u32, tile_y as u32);
                     let pixel_color =
                         self.get_palette_color(pixel_index as u32, palette_bank, PALRAM_OFS_FG);
-                    if pixel_color != Rgb15::TRANSPARENT {
-                        self.write_obj_pixel(
-                            screen_x as usize,
-                            screen_y as usize,
-                            pixel_color,
-                            &attrs,
-                        );
-                    }
+                    self.write_obj_pixel(
+                        screen_x as usize,
+                        screen_y as usize,
+                        pixel_color,
+                        &attrs,
+                    );
                 }
             };
         }
@@ -283,12 +277,18 @@ impl Gpu {
         let obj_mode = attrs.0.objmode();
         match obj_mode {
             ObjMode::Normal | ObjMode::Sfx => {
-                current_obj.color = pixel_color;
-                current_obj.priority = attrs.2.priority();
-                current_obj.alpha = obj_mode == ObjMode::Sfx;
+                if attrs.2.priority() < current_obj.priority || current_obj.color.is_transparent() {
+                    if pixel_color != Rgb15::TRANSPARENT {
+                        current_obj.color = pixel_color;
+                        current_obj.alpha = obj_mode == ObjMode::Sfx;
+                    }
+                    current_obj.priority = attrs.2.priority();
+                }
             }
             ObjMode::Window => {
-                current_obj.window = true;
+                if pixel_color != Rgb15::TRANSPARENT {
+                    current_obj.window = true;
+                }
             }
             ObjMode::Forbidden => unreachable!(),
         }
