@@ -43,21 +43,25 @@
     <main id="library-view" class="library-view">
       <header class="app-header">
         <div class="brand">
-          <img class="brand-icon" src="./icons/icon-192.png" alt="RustBoyAdvance" width="40" height="40" />
-          <div>
+          <img class="brand-icon" src="./icons/icon-192.png" alt="RustBoyAdvance" width="38" height="38" />
+          <div class="brand-text">
             <h1>RustBoyAdvance</h1>
             <p class="brand-sub">GBA WebAssembly Handheld</p>
           </div>
         </div>
-        <div class="header-actions">
-          <span id="lib-gamepad-pill" class="status-pill status-pill--muted" title="Bluetooth Gamepad Status">
+        <div class="header-status-row">
+          <span
+            id="lib-gamepad-pill"
+            class="status-pill status-pill--muted status-pill--library"
+            title="Bluetooth Gamepad Status"
+          >
             <span class="dot"></span>
             <span class="pill-text">No Pad</span>
           </span>
-          <button id="lib-settings-btn" class="icon-btn" type="button" aria-label="Settings">
-            Settings
-          </button>
         </div>
+        <button id="lib-settings-btn" class="icon-btn header-settings-btn" type="button" aria-label="Settings">
+          Settings
+        </button>
       </header>
 
       <!-- iOS Safari Add to Home Screen Hint -->
@@ -69,79 +73,144 @@
         <button id="dismiss-ios-banner" class="btn btn--ghost btn--sm" type="button">Dismiss</button>
       </section>
 
-      <!-- BIOS Onboarding / Status Card -->
-      <section id="bios-card" class="card">
-        <div class="card-header">
-          <div>
-            <h2>1. GBA BIOS</h2>
-            <p id="bios-subtitle" class="muted">Required once. Stored privately on this device.</p>
+      <!-- BIOS Onboarding / Compact Status Card -->
+      <section id="bios-card" class="card bios-card">
+        <div id="bios-missing-panel" class="bios-missing-panel">
+          <div class="card-header">
+            <div>
+              <h2>1. GBA BIOS</h2>
+              <p id="bios-subtitle" class="muted">Required once. Stored privately on this device.</p>
+            </div>
+            <span id="bios-badge" class="badge badge--warn">Required</span>
           </div>
-          <span id="bios-badge" class="badge badge--warn">Missing</span>
+
+          <div id="bios-missing-body" class="bios-onboarding">
+            <p class="help-text">
+              Select your 16 KB GBA BIOS file (for example <code>gba_bios.bin</code>). It stays in local
+              IndexedDB storage and is never uploaded anywhere.
+            </p>
+            <div class="row-actions">
+              <label class="btn btn--primary file-btn">
+                Select BIOS File
+                <input id="bios-file-input" type="file" class="sr-only" />
+              </label>
+            </div>
+          </div>
         </div>
 
-        <div id="bios-missing-body" class="bios-onboarding">
-          <p class="help-text">
-            Select your 16 KB GBA BIOS file (for example <code>gba_bios.bin</code>). It stays in local
-            IndexedDB storage and is never uploaded anywhere.
-          </p>
-          <div class="row-actions">
-            <label class="btn btn--primary file-btn">
-              Select BIOS File
-              <input id="bios-file-input" type="file" class="sr-only" />
-            </label>
-          </div>
-        </div>
+        <div id="bios-ready-panel" class="bios-ready-panel" hidden>
+          <button
+            id="bios-collapse-toggle"
+            class="bios-compact-row"
+            type="button"
+            aria-expanded="false"
+            aria-controls="bios-ready-body"
+          >
+            <span class="bios-compact-left">
+              <span class="bios-ready-dot" aria-hidden="true"></span>
+              <span class="bios-compact-title">BIOS Ready</span>
+              <span id="bios-compact-size" class="bios-chip mono">16.0 KB</span>
+              <span id="bios-compact-verified" class="badge badge--ok badge--xs">Verified</span>
+            </span>
+            <span class="bios-compact-right">
+              <span class="bios-compact-details-label">Details</span>
+              <span class="bios-chevron" aria-hidden="true">&#9662;</span>
+            </span>
+          </button>
 
-        <div id="bios-ready-body" class="bios-ready" hidden>
-          <div class="bios-meta">
-            <span id="bios-name" class="mono"></span>
-            <span id="bios-hash-note" class="muted"></span>
-          </div>
-          <div class="row-actions">
-            <label class="btn btn--secondary btn--sm file-btn">
-              Replace BIOS
-              <input id="bios-replace-input" type="file" class="sr-only" />
-            </label>
+          <div id="bios-ready-body" class="bios-ready-drawer" hidden>
+            <div class="bios-meta">
+              <span id="bios-name" class="mono"></span>
+              <span id="bios-hash-note" class="muted"></span>
+            </div>
+            <div class="row-actions">
+              <label class="btn btn--secondary btn--sm file-btn">
+                Replace BIOS
+                <input id="bios-replace-input" type="file" class="sr-only" />
+              </label>
+            </div>
           </div>
         </div>
       </section>
 
       <!-- ROM Library Card -->
       <section id="rom-library-card" class="card drop-target">
-        <div class="card-header">
-          <div>
-            <h2>2. Game Library</h2>
-            <p class="muted">
-              Add <code>.gba</code>, <code>.zip</code>, or <code>.sav</code> files (multi-select &amp; drag-and-drop supported).
-              On iOS/iPadOS, the native Files picker works directly with <strong>iCloud Drive</strong>, <strong>Google Drive</strong> (when the app is installed), and <strong>network/SMB shares</strong> (e.g. TrueNAS).
-            </p>
+        <div class="library-toolbar">
+          <div class="library-header-row">
+            <div class="library-heading">
+              <h2>Game Library</h2>
+              <span id="rom-count-badge" class="library-count-pill" hidden>0</span>
+            </div>
+            <div class="library-header-actions">
+              <label class="btn btn--secondary btn--sm file-btn library-btn-nowrap">
+                Import .sav
+                <!-- Omit accept attribute so iOS Files picker (iCloud, Google Drive, SMB shares) never greys out .sav or .zip -->
+                <input id="library-batch-import-sav-input" type="file" multiple class="sr-only" />
+              </label>
+              <label class="btn btn--primary btn--sm file-btn library-btn-nowrap">
+                + Add ROM
+                <!-- Omit accept attribute so iOS Files picker (iCloud, Google Drive, SMB shares) never greys out .gba, .zip, or .sav -->
+                <input id="rom-file-input" type="file" multiple class="sr-only" />
+              </label>
+            </div>
           </div>
-          <div class="row-actions">
-            <label class="btn btn--secondary btn--sm file-btn">
-              Import .sav
-              <!-- Omit accept attribute so iOS Files picker (iCloud, Google Drive, SMB shares) never greys out .sav or .zip -->
-              <input id="library-batch-import-sav-input" type="file" multiple class="sr-only" />
-            </label>
-            <label class="btn btn--primary btn--sm file-btn">
-              + Add ROM
-              <!-- Omit accept attribute so iOS Files picker (iCloud, Google Drive, SMB shares) never greys out .gba, .zip, or .sav -->
-              <input id="rom-file-input" type="file" multiple class="sr-only" />
-            </label>
+
+          <p id="rom-library-hint" class="library-hint muted" hidden>
+            Supports <code>.gba</code>, <code>.zip</code> &amp; <code>.sav</code> via iOS Files or drag &amp; drop.
+          </p>
+
+          <div id="rom-search-bar" class="rom-search-bar" hidden>
+            <div class="rom-search-input-wrap">
+              <svg class="rom-search-icon" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <circle cx="8.75" cy="8.75" r="5.75" stroke="currentColor" stroke-width="1.8" />
+                <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              </svg>
+              <input
+                id="rom-search-input"
+                class="rom-search-input"
+                type="search"
+                inputmode="search"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder="Search games, codes, genres..."
+                aria-label="Search game library"
+              />
+              <span id="rom-search-count" class="rom-search-count" hidden></span>
+              <button
+                id="rom-search-clear"
+                class="rom-search-clear"
+                type="button"
+                aria-label="Clear search"
+                hidden
+              >
+                &times;
+              </button>
+            </div>
           </div>
         </div>
 
         <div id="rom-empty-state" class="empty-state">
           <p>No games in your library yet.</p>
           <p class="muted">
-            Tap <strong>+ Add ROM</strong> to import <code>.gba</code>, <code>.zip</code>, or <code>.sav</code> files from Files (iCloud Drive, Google Drive, or SMB/TrueNAS shares) or drag &amp; drop them here.
+            Tap <strong>+ Add ROM</strong> to import <code>.gba</code>, <code>.zip</code>, or <code>.sav</code> files from Files (<strong>iCloud Drive</strong>, <strong>Google Drive</strong>, or <strong>SMB/TrueNAS shares</strong>) or drag &amp; drop them here.
           </p>
+        </div>
+
+        <div id="rom-search-empty" class="empty-state empty-state--search" hidden>
+          <p id="rom-search-empty-title">No matching games.</p>
+          <p class="muted small">Try a title, abbreviation, 4-letter game code, or genre.</p>
+          <button id="btn-clear-rom-search" class="btn btn--secondary btn--sm" type="button">
+            Clear search
+          </button>
         </div>
 
         <ul id="rom-list" class="rom-list" hidden></ul>
 
         <div class="library-footer">
           <p class="muted small">
-            Saves and thumbnail previews are stored locally in IndexedDB. Export <code>.sav</code> or save bundle <code>.zip</code> backups regularly on iOS to protect against Safari storage cleanup.
+            Saves and previews stay local in IndexedDB. Export <code>.sav</code> or bundle <code>.zip</code> backups regularly on iOS.
           </p>
         </div>
       </section>
@@ -362,6 +431,20 @@
                   <button class="btn btn--primary btn--sm" type="button" data-load-slot="3" disabled>Load</button>
                 </div>
               </div>
+            </div>
+          </section>
+
+          <!-- GBA BIOS Management (accessible even when BIOS bar is collapsed on Library screen) -->
+          <section id="settings-bios-section" class="settings-section">
+            <h3>GBA BIOS</h3>
+            <div class="settings-bios-row">
+              <p id="settings-bios-status" class="muted small">
+                No GBA BIOS loaded yet. Select a 16 KB BIOS file to play.
+              </p>
+              <label class="btn btn--secondary btn--sm file-btn library-btn-nowrap">
+                <span id="settings-bios-btn-label">Select BIOS File</span>
+                <input id="settings-bios-file-input" type="file" class="sr-only" />
+              </label>
             </div>
           </section>
 
@@ -668,6 +751,15 @@
         </footer>
       </div>
     </div>
+
+    <!-- Floating Card Overflow Menu (viewport-positioned so it never clips inside cards or off screen edges) -->
+    <div
+      id="rom-overflow-menu"
+      class="rom-overflow-menu"
+      role="menu"
+      aria-label="Game actions"
+      hidden
+    ></div>
 
     <!-- Visually hidden file input used for importing .sav / .zip save bundles from Library rows (avoid display:none for iOS Safari) -->
     <input id="library-import-sav-input" type="file" class="sr-only" />
