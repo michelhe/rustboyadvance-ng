@@ -1,9 +1,7 @@
 use std::fmt;
 
 use ansi_term::Style;
-use bit::BitIndex;
 use log::debug;
-use num::FromPrimitive;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "debugger")]
@@ -216,6 +214,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         self.dbg.verbose = v;
     }
 
+    #[inline(always)]
     pub fn get_reg(&self, r: usize) -> u32 {
         match r {
             0..=14 => self.gpr[r],
@@ -264,6 +263,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
         }
     }
 
+    #[inline(always)]
     pub fn set_reg(&mut self, r: usize, val: u32) {
         match r {
             0..=14 => self.gpr[r] = val,
@@ -474,12 +474,14 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
                 let insn = self.pipeline[0];
                 self.pipeline[0] = self.pipeline[1];
                 self.pipeline[1] = fetched_now;
-                let cond = ArmCond::from_u8(insn.bit_range(28..32) as u8)
-                    .unwrap_or_else(|| unsafe { std::hint::unreachable_unchecked() });
-                if cond != ArmCond::AL && !self.check_arm_cond(cond) {
-                    self.advance_arm();
-                    self.next_fetch_access = MemoryAccess::Seq;
-                    return;
+                let cond_bits = (insn >> 28) as u8;
+                if cond_bits != 0xE {
+                    let cond = ArmCond::from_bits(cond_bits);
+                    if !self.check_arm_cond(cond) {
+                        self.advance_arm();
+                        self.next_fetch_access = MemoryAccess::Seq;
+                        return;
+                    }
                 }
                 match self.step_arm_exec(insn) {
                     CpuAction::AdvancePC(access) => {

@@ -57,6 +57,30 @@ pub enum ArmCond {
     Invalid = 0b1111,
 }
 
+impl ArmCond {
+    #[inline(always)]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0x0f {
+            0b0000 => Self::EQ,
+            0b0001 => Self::NE,
+            0b0010 => Self::HS,
+            0b0011 => Self::LO,
+            0b0100 => Self::MI,
+            0b0101 => Self::PL,
+            0b0110 => Self::VS,
+            0b0111 => Self::VC,
+            0b1000 => Self::HI,
+            0b1001 => Self::LS,
+            0b1010 => Self::GE,
+            0b1011 => Self::LT,
+            0b1100 => Self::GT,
+            0b1101 => Self::LE,
+            0b1110 => Self::AL,
+            _ => Self::Invalid,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ArmFormat {
     BranchExchange = 0,
