@@ -1,10 +1,10 @@
 // Auto-generated offline PWA Service Worker for RustBoyAdvance
-const CACHE_NAME = "rba-pwa-c0833b37a731";
+const CACHE_NAME = "rba-pwa-dd0cccd072dd";
 const PRECACHE_URLS = [
   "./",
-  "./assets/index-CdizODnc.js",
+  "./assets/index-BMCqqVa-.js",
   "./assets/index-DIe2RyYY.css",
-  "./assets/rustboyadvance_wasm_bg-yyTwx36z.wasm",
+  "./assets/rustboyadvance_wasm_bg-DsNNjs4i.wasm",
   "./audio-worklet.js",
   "./icons/apple-touch-icon-180.png",
   "./icons/favicon-32.png",
