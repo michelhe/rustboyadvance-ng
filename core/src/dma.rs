@@ -4,9 +4,27 @@ use super::interrupt::{self, Interrupt, InterruptConnect, SharedInterruptFlags};
 use super::iodev::consts::{REG_FIFO_A, REG_FIFO_B};
 use super::sched::{EventType, Scheduler};
 use super::sysbus::SysBus;
+use super::sysbus::consts::{GAMEPAK_WS0_LO, SRAM_LO};
+
+use std::ops::Range;
 
 use num::FromPrimitive;
 use serde::{Deserialize, Serialize};
+
+/// Upper-halfword masks for DMA source/destination address registers (27-bit vs 28-bit bus).
+const DMA_ADDR_HIGH_MASK_27BIT: u16 = 0x07FF;
+const DMA_ADDR_HIGH_MASK_28BIT: u16 = 0x0FFF;
+
+/// Word-count masks for DMA0-2 (14-bit) and DMA3 (16-bit).
+const DMA_WORD_COUNT_MASK_14BIT: u16 = 0x3FFF;
+const DMA_WORD_COUNT_MASK_16BIT: u16 = 0xFFFF;
+
+/// Readable/writable control register masks (DMA3 adds bit 11 Game Pak DRQ).
+const DMA_CTRL_MASK_CH0_2: u16 = 0xF7E0;
+const DMA_CTRL_MASK_CH3: u16 = 0xFFE0;
+
+/// Game Pak ROM address range (`0x0800_0000..0x0E00_0000`), where DMA always auto-increments `src_addr`.
+const DMA_ROM_ADDR_RANGE: Range<u32> = GAMEPAK_WS0_LO..SRAM_LO;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DmaChannel {
@@ -22,6 +40,8 @@ pub struct DmaChannel {
 
     running: bool,
     fifo_mode: bool,
+    /// Set after a repeat-enabled transfer finishes so `internal.count` (and `internal.dst_addr`
+    /// in Increment+Reload mode) reload from the user-facing registers when the *next* trigger starts.
     needs_reload: bool,
     irq: Interrupt,
     interrupt_flags: SharedInterruptFlags,
@@ -66,7 +86,11 @@ impl DmaChannel {
 
     pub fn write_src_high(&mut self, high: u16) {
         let src = self.src;
-        let mask = if self.id == 0 { 0x07ff } else { 0x0fff };
+        let mask = if self.id == 0 {
+            DMA_ADDR_HIGH_MASK_27BIT
+        } else {
+            DMA_ADDR_HIGH_MASK_28BIT
+        };
         let high = (high & mask) as u32;
         self.src = (src & 0xffff) | (high << 16);
     }
@@ -78,19 +102,31 @@ impl DmaChannel {
 
     pub fn write_dst_high(&mut self, high: u16) {
         let dst = self.dst;
-        let mask = if self.id == 3 { 0x0fff } else { 0x07ff };
+        let mask = if self.id == 3 {
+            DMA_ADDR_HIGH_MASK_28BIT
+        } else {
+            DMA_ADDR_HIGH_MASK_27BIT
+        };
         let high = (high & mask) as u32;
         self.dst = (dst & 0xffff) | (high << 16);
     }
 
     pub fn write_word_count(&mut self, value: u16) {
-        let mask = if self.id == 3 { 0xffff } else { 0x3fff };
+        let mask = if self.id == 3 {
+            DMA_WORD_COUNT_MASK_16BIT
+        } else {
+            DMA_WORD_COUNT_MASK_14BIT
+        };
         self.wc = (value & mask) as u32;
     }
 
     #[inline]
     fn ctrl_mask(&self) -> u16 {
-        if self.id == 3 { 0xffe0 } else { 0xf7e0 }
+        if self.id == 3 {
+            DMA_CTRL_MASK_CH3
+        } else {
+            DMA_CTRL_MASK_CH0_2
+        }
     }
 
     pub fn write_dma_ctrl(&mut self, value: u16, #[cfg(feature = "debugger")] trace: bool) -> bool {
@@ -172,6 +208,11 @@ impl DmaController {
 
             let (word_size, count, mut src_addr, mut dst_addr, fifo_mode, src_adj, dst_adj) = {
                 let ch = &mut sb.io.dmac.channels[id];
+                // On repeat triggers (after the initial latched transfer), reload internal count
+                // from `wc` and—for Increment+Reload (`dst_adj == 3`)—reload `dst_addr` from `dst`.
+                // Doing this at the start of the subsequent trigger (rather than the end of the
+                // previous one) ensures writes to DMAxCNT_L / DMAxDAD between triggers take effect
+                // on the next trigger while keeping the first trigger's enable-time latch intact.
                 if ch.needs_reload {
                     ch.internal.count = ch.wc;
                     if ch.ctrl.dst_adj() == 3 {
@@ -194,7 +235,7 @@ impl DmaController {
                 let src_addr = ch.internal.src_addr & !(word_size - 1);
                 let dst_addr = ch.internal.dst_addr & !(word_size - 1);
                 // Game Pak ROM transfers always increment source address regardless of src_adj.
-                let src_in_rom = (0x0800_0000..0x0E00_0000).contains(&src_addr);
+                let src_in_rom = DMA_ROM_ADDR_RANGE.contains(&src_addr);
                 let src_adj = if src_in_rom {
                     word_size
                 } else {
