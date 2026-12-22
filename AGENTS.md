@@ -22,7 +22,8 @@ Guidelines for AI coding agents working in `rustboyadvance-ng`.
 - Public tests and CI may only use open-source/public assets:
   - `mgba-emu/suite` (MPL-2.0)
   - `Cult-of-GBA/BIOS` (MIT)
-  - `external/gba-tests` (`jsmolka/gba-tests`)
+  - `external/gba-tests` (`jsmolka/gba-tests`, MIT)
+  - `DenSinH/FuzzARM` (GPL-3.0, pinned commit + SHA-256 cached by `scripts/ci_test_suite.py`)
   - Synthetic or devkitPro C regression ROMs committed under `tests/roms/`
 - Never include ROM binaries in exported Debug Info bundles.
 
@@ -137,8 +138,16 @@ Run the checks relevant to the crates you touch before opening or updating a PR:
   wasm-pack build platform/rustboyadvance-wasm --target web --release
   cd platform/rustboyadvance-wasm/app && npm test && npm run build
   ```
+- **Headless accuracy suites (local run, see [tests/README.md](tests/README.md)):**
+  ```bash
+  python3 scripts/ci_test_suite.py --download-assets --assets-dir ~/.cache/rba-test-assets
+  cargo build --release -p gba-inspect
+  python3 scripts/ci_test_suite.py --run --inspect-bin target/release/gba-inspect --assets-dir ~/.cache/rba-test-assets --gba-tests-dir external/gba-tests --out /tmp/rba-suite.json
+  python3 scripts/ci_test_suite.py --report /tmp/rba-suite.json --baseline tests/ci_baseline.json --fail-on-regression
+  python3 -m unittest discover -s scripts -p "test_*.py" -v
+  ```
 - **GitHub Actions workflows:**
-  - `.github/workflows/test-suite.yml` runs Cargo tests, `jsmolka/gba-tests`, `mgba-emu/suite` (plus video pixel-diff tests), Criterion statistical benchmarks (informational, ±3% noise threshold), posts a sticky PR comparison report, and runs the parallel `wasm-test-suite` job.
+  - `.github/workflows/test-suite.yml` runs CI harness unit tests, Cargo tests, `jsmolka/gba-tests`, `DenSinH/FuzzARM`, `mgba-emu/suite` (plus video pixel-diff tests), Criterion statistical benchmarks (informational, ±3% noise threshold), posts a sticky PR comparison report, and runs the parallel `wasm-test-suite` job.
   - `.github/workflows/deploy.yml` builds and deploys the PWA to `gh-pages` on push to `master` (or PR preview only when the maintainer applies `force-deploy-webapp`).
   - `.github/workflows/build.yml` builds desktop and Android artifacts.
   - Note: GitHub Actions `shell: bash` runs with `-e -o pipefail`; steps capturing informational exit codes must explicitly run `set +e`.

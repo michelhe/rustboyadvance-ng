@@ -3,11 +3,16 @@
 
 Pure Python 3 stdlib only (no external pip dependencies).
 
-Uses 100% open-source test assets:
+Uses 100% open-source licensed test assets for automated CI:
   - mGBA Test Suite (suite.gba, MPL-2.0): https://s3.amazonaws.com/mgba/suite-latest.zip
   - Cult-of-GBA Replacement BIOS (bios.bin, MIT):
     https://raw.githubusercontent.com/Cult-of-GBA/BIOS/61158c3ca38e5742425c65ae3d7080c02f59df57/bios.bin
-  - jsmolka/gba-tests (submodule): external/gba-tests/
+  - jsmolka/gba-tests (MIT, submodule): external/gba-tests/
+  - DenSinH/FuzzARM (GPL-3.0, pinned commit a675329cd5):
+    https://github.com/DenSinH/FuzzARM
+
+Excluded from automated CI download (unlicensed / all rights reserved):
+  - armwrestler (no upstream license file; optional local --armwrestler)
 """
 
 from __future__ import annotations
@@ -40,6 +45,50 @@ BIOS_EXPECTED_SHA256 = "5b5178cb8bc10c2a95546c9a72cd59575120d2a3034e900fc772c38c
 
 SUITE_ZIP_URL = "https://s3.amazonaws.com/mgba/suite-latest.zip"
 USER_AGENT = "rustboyadvance-ng-ci-test-suite/1.0"
+
+FUZZARM_REPO = "DenSinH/FuzzARM"
+FUZZARM_COMMIT = "a675329cd57da48e3e406216ba2d79dd7e09ee20"
+FUZZARM_LICENSE = "GPL-3.0"
+FUZZARM_BASE_URL = f"https://raw.githubusercontent.com/{FUZZARM_REPO}/{FUZZARM_COMMIT}"
+
+# DenSinH/FuzzARM pre-generated ROMs (10,000 randomized CPU tests each, GPL-3.0):
+# (display_name, filename, expected_size, expected_sha256)
+FUZZARM_ROMS: list[tuple[str, str, int, str]] = [
+    (
+        "ARM_DataProcessing",
+        "ARM_DataProcessing.gba",
+        203708,
+        "c9b96170c8a511eb3bb8adcf42fbf39eb51be09bbe0470150a51224238ea2f64",
+    ),
+    (
+        "ARM_Any",
+        "ARM_Any.gba",
+        203708,
+        "5db4e020a61a0760043cb66b7149fa1777501080dbfc1b956c9600d44a4500f5",
+    ),
+    (
+        "THUMB_DataProcessing",
+        "THUMB_DataProcessing.gba",
+        203708,
+        "ad48a27d7a956f703a8813358f61de866b0e9a9988fb5603c7b2af91d38b0adc",
+    ),
+    (
+        "THUMB_Any",
+        "THUMB_Any.gba",
+        203708,
+        "c89d9e0894d9ef5af5de6bf7819b32383acad535ec5ab8c7e5b4f6278dff34f6",
+    ),
+    (
+        "FuzzARM",
+        "FuzzARM.gba",
+        203708,
+        "266e3d4f1dc231aadf9d296b13897cdc0de4c3cef73cf0c83806c0cef3422269",
+    ),
+]
+
+FUZZARM_EWRAM_ADDR = 0x02000000
+FUZZARM_EWRAM_LEN = 64
+VALID_ONLY_SUITES = frozenset({"mgba", "video", "gba-tests", "fuzzarm", "nes", "local"})
 
 # Menu order in mgba-emu/suite src/main.c:
 # (menu_index, display_name, extra_frames_after_A)
@@ -171,11 +220,54 @@ def download_assets(assets_dir: Path) -> dict[str, str]:
     else:
         print(f"Using cached mGBA Test Suite -> {suite_path}", flush=True)
 
+    # 3. DenSinH/FuzzARM (GPL-3.0, pinned by commit + per-ROM SHA-256)
+    fuzzarm_dir = assets_dir / "fuzzarm"
+    fuzzarm_dir.mkdir(parents=True, exist_ok=True)
+    fuzzarm_info: dict[str, dict[str, str]] = {}
+
+    for display_name, filename, expected_size, expected_sha in FUZZARM_ROMS:
+        rom_path = fuzzarm_dir / filename
+        need_rom = True
+        if rom_path.is_file() and rom_path.stat().st_size == expected_size:
+            if sha256_file(rom_path) == expected_sha:
+                need_rom = False
+
+        if need_rom:
+            url = f"{FUZZARM_BASE_URL}/{filename}"
+            print(
+                f"Downloading {FUZZARM_REPO} ({FUZZARM_COMMIT[:10]}) {filename} -> {rom_path}",
+                flush=True,
+            )
+            rom_bytes = download_bytes(url)
+            actual_sha = hashlib.sha256(rom_bytes).hexdigest()
+            if len(rom_bytes) != expected_size or actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"FuzzARM {filename} integrity mismatch: "
+                    f"size={len(rom_bytes)} (expected {expected_size}) "
+                    f"sha256={actual_sha} (expected {expected_sha})"
+                )
+            if not validate_gba_rom(rom_bytes):
+                raise RuntimeError(f"Downloaded {filename} failed GBA header checksum validation")
+            tmp = rom_path.with_suffix(".gba.tmp")
+            tmp.write_bytes(rom_bytes)
+            tmp.replace(rom_path)
+        else:
+            print(f"Using cached FuzzARM {filename} -> {rom_path}", flush=True)
+
+        fuzzarm_info[display_name] = {
+            "path": str(rom_path),
+            "sha256": sha256_file(rom_path),
+        }
+
     return {
         "bios": str(bios_path),
         "bios_sha256": sha256_file(bios_path),
         "suite": str(suite_path),
         "suite_sha256": sha256_file(suite_path),
+        "fuzzarm_dir": str(fuzzarm_dir),
+        "fuzzarm_commit": FUZZARM_COMMIT,
+        "fuzzarm_license": FUZZARM_LICENSE,
+        "fuzzarm": fuzzarm_info,
     }
 
 
@@ -691,6 +783,290 @@ def run_gba_test_rom(
     }
 
 
+def parse_fuzzarm_ewram(dumped_mem: dict[int, int]) -> dict[str, Any] | None:
+    """Parse DenSinH/FuzzARM's 64-byte eWRAM error dump at 0x02000000.
+
+    Layout from DenSinH/FuzzARM `asm/run_tests.asm`:
+      0x00..0x04: b'AAAA' (ARM) or b'TTTT' (THUMB); b'\\x00\\x00\\x00\\x00' if no failure
+      0x04..0x10: 12-byte ASCII opcode + shift/load-store name (space padded)
+      0x10..0x20: initial r0, r1, r2, CPSR (u32 LE)
+      0x20..0x30: got r3, r4, 0, CPSR (u32 LE)
+      0x30..0x40: expected r3, r4, 0, CPSR (u32 LE)
+    """
+    if not all((FUZZARM_EWRAM_ADDR + i) in dumped_mem for i in range(FUZZARM_EWRAM_LEN)):
+        return None
+    raw = bytes(dumped_mem[FUZZARM_EWRAM_ADDR + i] for i in range(FUZZARM_EWRAM_LEN))
+    hdr = raw[:4]
+    if hdr == b"\x00\x00\x00\x00":
+        return {"failed": False}
+    if hdr not in (b"AAAA", b"TTTT"):
+        return None
+
+    mode = "ARM" if hdr == b"AAAA" else "THUMB"
+    opcode = " ".join(raw[4:16].decode("ascii", errors="replace").split())
+    words = struct.unpack("<12I", raw[16:64])
+    init_r0, init_r1, init_r2, init_cpsr = words[0:4]
+    got_r3, got_r4, _, got_cpsr = words[4:8]
+    exp_r3, exp_r4, _, exp_cpsr = words[8:12]
+
+    diffs: list[str] = []
+    if got_r3 != exp_r3:
+        diffs.append(f"r3 0x{got_r3:08x}!=0x{exp_r3:08x}")
+    if got_r4 != exp_r4:
+        diffs.append(f"r4 0x{got_r4:08x}!=0x{exp_r4:08x}")
+    if got_cpsr != exp_cpsr:
+        diffs.append(f"CPSR 0x{got_cpsr:08x}!=0x{exp_cpsr:08x}")
+
+    diff_suffix = f" ({', '.join(diffs)})" if diffs else ""
+    return {
+        "failed": True,
+        "mode": mode,
+        "opcode": opcode,
+        "summary": f"{mode} {opcode}{diff_suffix}",
+        "input": {
+            "r0": f"0x{init_r0:08x}",
+            "r1": f"0x{init_r1:08x}",
+            "r2": f"0x{init_r2:08x}",
+            "cpsr": f"0x{init_cpsr:08x}",
+        },
+        "got": {
+            "r3": f"0x{got_r3:08x}",
+            "r4": f"0x{got_r4:08x}",
+            "cpsr": f"0x{got_cpsr:08x}",
+        },
+        "expected": {
+            "r3": f"0x{exp_r3:08x}",
+            "r4": f"0x{exp_r4:08x}",
+            "cpsr": f"0x{exp_cpsr:08x}",
+        },
+    }
+
+
+def run_fuzzarm_rom(
+    inspect_bin: Path,
+    bios_path: Path,
+    rom_path: Path,
+    name: str,
+) -> tuple[str, dict[str, Any]]:
+    if not rom_path.is_file():
+        return name, {
+            "status": "error",
+            "passed": False,
+            "failed_mode": None,
+            "failed_opcode": None,
+            "failure_summary": None,
+            "failure_detail": None,
+            "elapsed_ms": 0.0,
+            "error": f"ROM not found: {rom_path}",
+        }
+
+    rom_bytes = rom_path.read_bytes()
+    last_exec_pc: int | None = None
+    elapsed_ms = 0.0
+
+    for frames in (1000, 2000):
+        cmd = [
+            str(inspect_bin),
+            "--bios",
+            str(bios_path),
+            "--rom",
+            str(rom_path),
+            "--skip-bios",
+            "--frames",
+            str(frames),
+            "--summary-every",
+            "0",
+            "--dump-state",
+            "--dump-mem",
+            f"0x{FUZZARM_EWRAM_ADDR:08x}:{FUZZARM_EWRAM_LEN}",
+        ]
+        t0 = time.perf_counter()
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=SUBPROCESS_TIMEOUT_SECS,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return name, {
+                "status": "timeout",
+                "passed": False,
+                "failed_mode": None,
+                "failed_opcode": None,
+                "failure_summary": None,
+                "failure_detail": None,
+                "elapsed_ms": elapsed_ms,
+                "error": f"subprocess timed out after {SUBPROCESS_TIMEOUT_SECS}s",
+            }
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if res.returncode != 0:
+            return name, {
+                "status": "panic",
+                "passed": False,
+                "failed_mode": None,
+                "failed_opcode": None,
+                "failure_summary": None,
+                "failure_detail": None,
+                "returncode": res.returncode,
+                "elapsed_ms": elapsed_ms,
+                "error": extract_panic_summary(res.stdout, res.stderr),
+            }
+
+        m_exec = re.search(r"\(exec=0x([0-9a-fA-F]{8})\)", res.stdout)
+        m_thumb = re.search(r"\bthumb=([01])\b", res.stdout)
+        if not (m_exec and m_thumb):
+            return name, {
+                "status": "error",
+                "passed": False,
+                "failed_mode": None,
+                "failed_opcode": None,
+                "failure_summary": None,
+                "failure_detail": None,
+                "elapsed_ms": elapsed_ms,
+                "error": "could not parse CPU state from gba-inspect output",
+            }
+
+        exec_pc = int(m_exec.group(1), 16)
+        last_exec_pc = exec_pc
+        in_thumb = m_thumb.group(1) == "1"
+        dumped_mem = parse_hex_dump_map(res.stdout)
+        ewram = parse_fuzzarm_ewram(dumped_mem)
+
+        if ewram is not None and ewram.get("failed"):
+            return name, {
+                "status": "ok",
+                "passed": False,
+                "failed_mode": ewram["mode"],
+                "failed_opcode": ewram["opcode"],
+                "failure_summary": ewram["summary"],
+                "failure_detail": {
+                    "input": ewram["input"],
+                    "got": ewram["got"],
+                    "expected": ewram["expected"],
+                },
+                "elapsed_ms": elapsed_ms,
+            }
+
+        if (
+            ewram is not None
+            and not ewram.get("failed")
+            and not in_thumb
+            and check_gba_test_idle(exec_pc, False, rom_bytes, {})
+        ):
+            return name, {
+                "status": "ok",
+                "passed": True,
+                "failed_mode": None,
+                "failed_opcode": None,
+                "failure_summary": None,
+                "failure_detail": None,
+                "elapsed_ms": elapsed_ms,
+            }
+
+    pc_str = f"0x{last_exec_pc:08x}" if last_exec_pc is not None else "unknown"
+    return name, {
+        "status": "timeout",
+        "passed": False,
+        "failed_mode": None,
+        "failed_opcode": None,
+        "failure_summary": None,
+        "failure_detail": None,
+        "elapsed_ms": elapsed_ms,
+        "error": f"did not finish 10,000 tests within 2000 frames (exec={pc_str})",
+    }
+
+
+def run_local_rom_check(
+    inspect_bin: Path,
+    bios_path: Path,
+    rom_path: Path,
+    name: str,
+    frames: int = 300,
+) -> tuple[str, dict[str, Any]]:
+    """Run a user-supplied local ROM (e.g. --armwrestler) headlessly.
+
+    Contains no unlicensed URLs or hashes; only executes when the user explicitly
+    provides a local ROM path.
+    """
+    if not rom_path.is_file():
+        return name, {
+            "status": "error",
+            "frames": frames,
+            "elapsed_ms": 0.0,
+            "error": f"ROM not found: {rom_path}",
+        }
+    rom_bytes = rom_path.read_bytes()
+    if not validate_gba_rom(rom_bytes):
+        return name, {
+            "status": "error",
+            "frames": frames,
+            "elapsed_ms": 0.0,
+            "error": "file failed GBA header checksum validation",
+        }
+
+    cmd = [
+        str(inspect_bin),
+        "--bios",
+        str(bios_path),
+        "--rom",
+        str(rom_path),
+        "--skip-bios",
+        "--frames",
+        str(frames),
+        "--summary-every",
+        "0",
+        "--dump-state",
+        "--capture-mgba-log",
+    ]
+    t0 = time.perf_counter()
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return name, {
+            "status": "timeout",
+            "frames": frames,
+            "elapsed_ms": elapsed_ms,
+            "error": f"subprocess timed out after {SUBPROCESS_TIMEOUT_SECS}s",
+        }
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    if res.returncode != 0:
+        return name, {
+            "status": "panic",
+            "frames": frames,
+            "returncode": res.returncode,
+            "elapsed_ms": elapsed_ms,
+            "error": extract_panic_summary(res.stdout, res.stderr),
+        }
+
+    m_exec = re.search(r"\(exec=0x([0-9a-fA-F]{8})\)", res.stdout)
+    m_sha = re.search(r"FRAMEBUFFER_SHA256=([0-9a-fA-F]{64})", res.stdout)
+    m_nb = re.search(r"nonblack=([0-9.]+)%", res.stdout)
+    mgba_logs = [
+        line.strip()
+        for line in res.stdout.splitlines()
+        if line.strip().startswith("[mGBA:")
+    ]
+    return name, {
+        "status": "ok",
+        "frames": frames,
+        "exec_pc": f"0x{m_exec.group(1).lower()}" if m_exec else None,
+        "framebuffer_sha256": m_sha.group(1).lower() if m_sha else None,
+        "nonblack_pct": float(m_nb.group(1)) if m_nb else None,
+        "mgba_log_lines": mgba_logs[:20],
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def run_nes_benchmark(
     inspect_bin: Path,
     bios_path: Path,
@@ -892,42 +1268,105 @@ def run_cargo_in_dir(repo_dir: Path, target_dir: Path | None = None) -> dict[str
     return result
 
 
+def parse_only_suites(only_arg: str | None) -> set[str] | None:
+    if not only_arg:
+        return None
+    picked = {tok.strip().lower() for tok in only_arg.split(",") if tok.strip()}
+    unknown = sorted(picked - VALID_ONLY_SUITES)
+    if unknown:
+        raise ValueError(
+            f"unknown suite(s) in --only: {', '.join(unknown)} "
+            f"(valid: {', '.join(sorted(VALID_ONLY_SUITES))})"
+        )
+    return picked
+
+
 def run_suite_command(args: argparse.Namespace) -> int:
+    try:
+        only = parse_only_suites(args.only)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    def want(name: str) -> bool:
+        return only is None or name in only
+
+    assets_dir = Path(args.assets_dir) if args.assets_dir else None
     inspect_bin = Path(args.inspect_bin)
-    suite_path = Path(args.suite)
-    bios_path = Path(args.bios)
-    gba_tests_dir = Path(args.gba_tests_dir) if args.gba_tests_dir else None
-    nes_rom = Path(args.nes_rom) if args.nes_rom else None
+    bios_path = Path(args.bios) if args.bios else (assets_dir / "bios.bin" if assets_dir else None)
+    suite_path = (
+        Path(args.suite)
+        if args.suite
+        else (assets_dir / "suite.gba" if assets_dir and (want("mgba") or want("video")) else None)
+    )
+    fuzzarm_dir = Path(args.fuzzarm_dir) if args.fuzzarm_dir else None
+    if fuzzarm_dir is None and assets_dir is not None and want("fuzzarm"):
+        candidate = assets_dir / "fuzzarm"
+        if candidate.is_dir() or (only is not None and "fuzzarm" in only):
+            fuzzarm_dir = candidate
+
+    gba_tests_dir = Path(args.gba_tests_dir) if args.gba_tests_dir and want("gba-tests") else None
+    nes_rom = Path(args.nes_rom) if args.nes_rom and want("nes") else None
+    armwrestler_rom = Path(args.armwrestler) if args.armwrestler and want("local") else None
     out_path = Path(args.out)
 
-    for label, p in [("inspect-bin", inspect_bin), ("suite", suite_path), ("bios", bios_path)]:
-        if not p.is_file():
-            print(f"error: --{label} not found: {p}", file=sys.stderr)
-            return 2
+    run_mgba = want("mgba") and suite_path is not None
+    run_video = want("video") and suite_path is not None
+    run_fuzzarm = want("fuzzarm") and fuzzarm_dir is not None
+
+    if not inspect_bin.is_file():
+        print(f"error: --inspect-bin not found: {inspect_bin}", file=sys.stderr)
+        return 2
+    if bios_path is None or not bios_path.is_file():
+        print(f"error: --bios not found: {bios_path}", file=sys.stderr)
+        return 2
+    if (run_mgba or run_video) and (suite_path is None or not suite_path.is_file()):
+        print(f"error: --suite not found: {suite_path}", file=sys.stderr)
+        return 2
     if gba_tests_dir is not None and not gba_tests_dir.is_dir():
         print(f"error: --gba-tests-dir not found: {gba_tests_dir}", file=sys.stderr)
         return 2
+    if run_fuzzarm and (fuzzarm_dir is None or not fuzzarm_dir.is_dir()):
+        print(f"error: --fuzzarm-dir not found: {fuzzarm_dir}", file=sys.stderr)
+        return 2
     if nes_rom is not None and not nes_rom.is_file():
         print(f"error: --nes-rom not found: {nes_rom}", file=sys.stderr)
+        return 2
+    if armwrestler_rom is not None and not armwrestler_rom.is_file():
+        print(f"error: --armwrestler not found: {armwrestler_rom}", file=sys.stderr)
         return 2
 
     t_start = time.perf_counter()
     jobs = max(1, args.jobs)
 
-    # 1. Run all 13 mGBA suites + 7 Video subtests + jsmolka/gba-tests in parallel
+    # 1. Run mGBA suites, Video subtests, jsmolka/gba-tests, FuzzARM, and optional local ROMs in parallel
     mgba_results: dict[str, dict[str, Any]] = {}
     video_results: dict[str, dict[str, Any]] = {}
     gba_tests_results: dict[str, dict[str, Any]] = {}
+    fuzzarm_results: dict[str, dict[str, Any]] = {}
+    local_results: dict[str, dict[str, Any]] = {}
+
+    local_rom_specs: list[tuple[str, Path]] = []
+    if armwrestler_rom is not None:
+        local_rom_specs.append(("armwrestler", armwrestler_rom))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        suite_futs = [
-            pool.submit(run_mgba_suite, inspect_bin, bios_path, suite_path, idx, name, extra)
-            for idx, name, extra in MGBA_SUITES
-        ]
-        video_futs = [
-            pool.submit(run_mgba_video_subtest, inspect_bin, bios_path, suite_path, vidx, vname)
-            for vidx, vname in MGBA_VIDEO_SUBTESTS
-        ]
+        suite_futs = (
+            [
+                pool.submit(run_mgba_suite, inspect_bin, bios_path, suite_path, idx, name, extra)
+                for idx, name, extra in MGBA_SUITES
+            ]
+            if run_mgba and suite_path is not None
+            else []
+        )
+        video_futs = (
+            [
+                pool.submit(run_mgba_video_subtest, inspect_bin, bios_path, suite_path, vidx, vname)
+                for vidx, vname in MGBA_VIDEO_SUBTESTS
+            ]
+            if run_video and suite_path is not None
+            else []
+        )
         gba_test_futs = (
             [
                 pool.submit(
@@ -944,6 +1383,25 @@ def run_suite_command(args: argparse.Namespace) -> int:
             if gba_tests_dir is not None
             else []
         )
+        fuzzarm_futs = (
+            [
+                pool.submit(
+                    run_fuzzarm_rom,
+                    inspect_bin,
+                    bios_path,
+                    fuzzarm_dir / filename,
+                    fname,
+                )
+                for fname, filename, _, _ in FUZZARM_ROMS
+            ]
+            if run_fuzzarm and fuzzarm_dir is not None
+            else []
+        )
+        local_futs = [
+            pool.submit(run_local_rom_check, inspect_bin, bios_path, lpath, lname)
+            for lname, lpath in local_rom_specs
+        ]
+
         for fut in suite_futs:
             name, res = fut.result()
             mgba_results[name] = res
@@ -953,13 +1411,29 @@ def run_suite_command(args: argparse.Namespace) -> int:
         for fut in gba_test_futs:
             name, res = fut.result()
             gba_tests_results[name] = res
+        for fut in fuzzarm_futs:
+            name, res = fut.result()
+            fuzzarm_results[name] = res
+        for fut in local_futs:
+            name, res = fut.result()
+            local_results[name] = res
 
     # Preserve canonical ordering
-    mgba_ordered = {name: mgba_results[name] for _, name, _ in MGBA_SUITES}
-    video_ordered = {name: video_results[name] for _, name in MGBA_VIDEO_SUBTESTS}
+    mgba_ordered = {name: mgba_results[name] for _, name, _ in MGBA_SUITES} if run_mgba else {}
+    video_ordered = {name: video_results[name] for _, name in MGBA_VIDEO_SUBTESTS} if run_video else {}
     gba_tests_ordered = (
         {name: gba_tests_results[name] for name, _, _, _ in GBA_TESTS_ROMS}
         if gba_tests_dir is not None
+        else None
+    )
+    fuzzarm_ordered = (
+        {name: fuzzarm_results[name] for name, _, _, _ in FUZZARM_ROMS}
+        if run_fuzzarm
+        else None
+    )
+    local_ordered = (
+        {lname: local_results[lname] for lname, _ in local_rom_specs}
+        if local_rom_specs
         else None
     )
 
@@ -1012,14 +1486,32 @@ def run_suite_command(args: argparse.Namespace) -> int:
             "total": len(gba_tests_ordered),
         }
 
+    fuzzarm_totals = None
+    if fuzzarm_ordered is not None:
+        fuzzarm_totals = {
+            "passed": sum(
+                1 for r in fuzzarm_ordered.values() if r.get("status") == "ok" and r.get("passed")
+            ),
+            "failed": sum(
+                1 for r in fuzzarm_ordered.values() if r.get("status") == "ok" and not r.get("passed")
+            ),
+            "errors": sum(
+                1 for r in fuzzarm_ordered.values() if r.get("status") != "ok"
+            ),
+            "total": len(fuzzarm_ordered),
+        }
+
     assets_meta: dict[str, Any] = {
         "bios": f"Cult-of-GBA/BIOS@{BIOS_COMMIT[:10]} (MIT)",
         "bios_sha256": sha256_file(bios_path),
-        "suite": "mgba-emu/suite (MPL-2.0)",
-        "suite_sha256": sha256_file(suite_path),
     }
+    if suite_path is not None and (run_mgba or run_video):
+        assets_meta["suite"] = "mgba-emu/suite (MPL-2.0)"
+        assets_meta["suite_sha256"] = sha256_file(suite_path)
     if gba_tests_ordered is not None:
-        assets_meta["gba_tests"] = "jsmolka/gba-tests"
+        assets_meta["gba_tests"] = "jsmolka/gba-tests (MIT)"
+    if fuzzarm_ordered is not None:
+        assets_meta["fuzzarm"] = f"{FUZZARM_REPO}@{FUZZARM_COMMIT[:10]} ({FUZZARM_LICENSE})"
 
     payload: dict[str, Any] = {
         "schema_version": 2,
@@ -1029,6 +1521,8 @@ def run_suite_command(args: argparse.Namespace) -> int:
         "assets": assets_meta,
         "gba_tests": gba_tests_ordered,
         "gba_tests_totals": gba_tests_totals,
+        "fuzzarm": fuzzarm_ordered,
+        "fuzzarm_totals": fuzzarm_totals,
         "mgba_suites": mgba_ordered,
         "mgba_totals": {
             "passed": total_passed,
@@ -1045,22 +1539,35 @@ def run_suite_command(args: argparse.Namespace) -> int:
         "nes_benchmark": nes_bench,
         "cargo_tests": cargo_results,
     }
+    if local_ordered is not None:
+        payload["local_suites"] = local_ordered
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
-    gba_tests_summary = ""
+    summary_parts: list[str] = []
     if gba_tests_totals is not None:
-        gba_tests_summary = (
-            f"gba-tests: {gba_tests_totals['passed']}/{gba_tests_totals['total']} passed, "
+        summary_parts.append(
+            f"gba-tests: {gba_tests_totals['passed']}/{gba_tests_totals['total']} passed"
         )
-    print(
-        f"[{payload['label']}] {gba_tests_summary}mGBA: {total_passed}/{total_tests} "
-        f"({payload['mgba_totals']['suites_ok']}/{payload['mgba_totals']['suites_total']} suites ok), "
-        f"Video: {exact_video_count}/{len(video_ordered)} exact ({total_video_diff} px diff), "
-        f"time={payload['elapsed_total_s']}s",
-        flush=True,
-    )
+    if fuzzarm_totals is not None:
+        summary_parts.append(
+            f"FuzzARM: {fuzzarm_totals['passed']}/{fuzzarm_totals['total']} passed"
+        )
+    if mgba_ordered:
+        summary_parts.append(
+            f"mGBA: {total_passed}/{total_tests} "
+            f"({payload['mgba_totals']['suites_ok']}/{payload['mgba_totals']['suites_total']} suites ok)"
+        )
+    if video_ordered:
+        summary_parts.append(
+            f"Video: {exact_video_count}/{len(video_ordered)} exact ({total_video_diff} px diff)"
+        )
+    if local_ordered:
+        local_ok = sum(1 for r in local_ordered.values() if r.get("status") == "ok")
+        summary_parts.append(f"Local: {local_ok}/{len(local_ordered)} ok")
+    summary_parts.append(f"time={payload['elapsed_total_s']}s")
+    print(f"[{payload['label']}] {', '.join(summary_parts)}", flush=True)
     if nes_bench and nes_bench.get("status") == "ok":
         print(
             f"[{payload['label']}] nes.gba: {nes_bench['fps']} FPS "
@@ -1101,23 +1608,75 @@ def fmt_video_cell(entry: dict[str, Any] | None) -> str:
     return f"⚠️ {status}"
 
 
-def fmt_gba_test_cell(entry: dict[str, Any] | None) -> str:
+def fmt_gba_test_cell(
+    entry: dict[str, Any] | None,
+    *,
+    is_known_failure: bool = False,
+    newly_fixed: bool = False,
+) -> str:
     if not entry:
         return "—"
     status = entry.get("status")
     if status == "ok":
         if entry.get("passed"):
-            return "PASS ✅"
+            return "PASS ✅ *(newly fixed)*" if newly_fixed else "PASS ✅"
         n = entry.get("failed_test")
         sec = entry.get("section")
+        suffix = " *(known baseline)*" if is_known_failure else ""
         if sec:
-            return f"Failed test {n} ({sec}) ❌"
-        return f"Failed test {n} ❌"
+            return f"Failed test {n} ({sec}) ❌{suffix}"
+        return f"Failed test {n} ❌{suffix}"
     if status == "panic":
         return "💥 PANIC"
     if status == "timeout":
         return "⏱️ TIMEOUT"
     return f"⚠️ {status}"
+
+
+def fmt_fuzzarm_cell(
+    entry: dict[str, Any] | None,
+    *,
+    is_known_failure: bool = False,
+    newly_fixed: bool = False,
+) -> str:
+    if not entry:
+        return "—"
+    status = entry.get("status")
+    if status == "ok":
+        if entry.get("passed"):
+            return "PASS ✅ *(newly fixed)*" if newly_fixed else "PASS ✅"
+        summary = entry.get("failure_summary") or "failed"
+        suffix = " *(known baseline)*" if is_known_failure else ""
+        return f"FAIL: `{summary}` ❌{suffix}"
+    if status == "panic":
+        return "💥 PANIC"
+    if status == "timeout":
+        return "⏱️ TIMEOUT"
+    return f"⚠️ {status}"
+
+
+def fmt_local_cell(entry: dict[str, Any] | None) -> str:
+    if not entry:
+        return "—"
+    status = entry.get("status")
+    if status == "ok":
+        sha = (entry.get("framebuffer_sha256") or "")[:12]
+        nb = entry.get("nonblack_pct")
+        nb_s = f", {nb:.1f}% non-black" if nb is not None else ""
+        return f"OK ({entry.get('frames', 0)}f, fb `{sha}`{nb_s})"
+    if status == "panic":
+        return "💥 PANIC"
+    if status == "timeout":
+        return "⏱️ TIMEOUT"
+    return f"⚠️ {status}"
+
+
+def load_baseline(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    if not path.is_file():
+        raise FileNotFoundError(f"baseline file not found: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def fmt_cargo_cell(entry: dict[str, Any] | None) -> str:
@@ -1325,6 +1884,7 @@ def render_comparison(
     head: dict[str, Any],
     criterion_benchmarks: list[dict[str, Any]] | None = None,
     criterion_noise_threshold: float = DEFAULT_CRITERION_NOISE_THRESHOLD,
+    baseline: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     regressions: list[str] = []
     lines: list[str] = [REPORT_MARKER]
@@ -1333,131 +1893,157 @@ def render_comparison(
     base_sha = (base.get("sha") or "")[:7] if base else ""
 
     # --- Evaluate mGBA suites ---
-    suite_names = list(head.get("mgba_suites", {}).keys())
-    if base:
-        for k in base.get("mgba_suites", {}).keys():
+    h_mgba = head.get("mgba_suites") or {}
+    b_mgba = (base.get("mgba_suites") or {}) if base else {}
+    suite_names = list(h_mgba.keys())
+    if b_mgba:
+        for k in b_mgba.keys():
             if k not in suite_names:
                 suite_names.append(k)
 
     suite_rows: list[str] = []
     net_suite_delta = 0
-    for name in suite_names:
-        b = base["mgba_suites"].get(name) if base else None
-        h = head["mgba_suites"].get(name)
-        if base is None:
-            suite_rows.append(f"| {name} | {fmt_suite_cell(h)} |")
-            continue
+    if suite_names:
+        for name in suite_names:
+            b = b_mgba.get(name) if b_mgba else None
+            h = h_mgba.get(name)
+            if base is None or not b_mgba:
+                suite_rows.append(f"| {name} | {fmt_suite_cell(h)} |")
+                continue
 
-        b_ok = b is not None and b.get("status") == "ok"
-        h_ok = h is not None and h.get("status") == "ok"
-        if b_ok and h_ok:
-            delta = h["passed"] - b["passed"]
-            net_suite_delta += delta
-            if delta > 0:
-                delta_s = f"**+{delta}** 🟢"
-            elif delta < 0:
-                delta_s = f"**{delta}** 🔴"
-                regressions.append(f"mGBA `{name}`: {b['passed']}/{b['total']} → {h['passed']}/{h['total']} ({delta})")
+            b_ok = b is not None and b.get("status") == "ok"
+            h_ok = h is not None and h.get("status") == "ok"
+            if b_ok and h_ok:
+                delta = h["passed"] - b["passed"]
+                net_suite_delta += delta
+                if delta > 0:
+                    delta_s = f"**+{delta}** 🟢"
+                elif delta < 0:
+                    delta_s = f"**{delta}** 🔴"
+                    regressions.append(
+                        f"mGBA `{name}`: {b['passed']}/{b['total']} → {h['passed']}/{h['total']} ({delta})"
+                    )
+                else:
+                    delta_s = "0"
+            elif b_ok and not h_ok:
+                st = (h or {}).get("status", "missing").upper()
+                delta_s = f"**{st}** 🔴"
+                regressions.append(f"mGBA `{name}`: {b['passed']}/{b['total']} → {st}")
+            elif not b_ok and h_ok:
+                net_suite_delta += h["passed"]
+                delta_s = f"**+{h['passed']} (PASS)** 🟢"
             else:
-                delta_s = "0"
-        elif b_ok and not h_ok:
-            st = (h or {}).get("status", "missing").upper()
-            delta_s = f"**{st}** 🔴"
-            regressions.append(f"mGBA `{name}`: {b['passed']}/{b['total']} → {st}")
-        elif not b_ok and h_ok:
-            net_suite_delta += h["passed"]
-            delta_s = f"**+{h['passed']} (PASS)** 🟢"
-        else:
-            delta_s = "—"
+                delta_s = "—"
 
-        suite_rows.append(f"| {name} | {fmt_suite_cell(b)} | {fmt_suite_cell(h)} | {delta_s} |")
+            suite_rows.append(f"| {name} | {fmt_suite_cell(b)} | {fmt_suite_cell(h)} | {delta_s} |")
 
     # Total mGBA row
-    h_tot_p = head["mgba_totals"]["passed"]
-    h_tot_t = head["mgba_totals"]["total"]
-    if base is not None:
-        b_tot_p = base["mgba_totals"]["passed"]
-        b_tot_t = base["mgba_totals"]["total"]
-        tot_delta = h_tot_p - b_tot_p
-        if tot_delta > 0:
-            tot_delta_s = f"**+{tot_delta}** 🟢"
-        elif tot_delta < 0:
-            tot_delta_s = f"**{tot_delta}** 🔴"
+    h_mgba_tot = head.get("mgba_totals") or {"passed": 0, "total": 0}
+    h_tot_p = h_mgba_tot.get("passed", 0)
+    h_tot_t = h_mgba_tot.get("total", 0)
+    if suite_names:
+        if base is not None and b_mgba:
+            b_mgba_tot = base.get("mgba_totals") or {"passed": 0, "total": 0}
+            b_tot_p = b_mgba_tot.get("passed", 0)
+            b_tot_t = b_mgba_tot.get("total", 0)
+            tot_delta = h_tot_p - b_tot_p
+            if tot_delta > 0:
+                tot_delta_s = f"**+{tot_delta}** 🟢"
+            elif tot_delta < 0:
+                tot_delta_s = f"**{tot_delta}** 🔴"
+            else:
+                tot_delta_s = "**0**"
+            suite_rows.append(
+                f"| **Total** | **{b_tot_p}/{b_tot_t}** | **{h_tot_p}/{h_tot_t}** | {tot_delta_s} |"
+            )
         else:
-            tot_delta_s = "**0**"
-        suite_rows.append(
-            f"| **Total** | **{b_tot_p}/{b_tot_t}** | **{h_tot_p}/{h_tot_t}** | {tot_delta_s} |"
-        )
-    else:
-        suite_rows.append(f"| **Total** | **{h_tot_p}/{h_tot_t}** |")
+            suite_rows.append(f"| **Total** | **{h_tot_p}/{h_tot_t}** |")
 
     # --- Evaluate Video subtests ---
-    video_names = list(head.get("video_tests", {}).keys())
-    if base:
-        for k in base.get("video_tests", {}).keys():
+    h_video = head.get("video_tests") or {}
+    b_video = (base.get("video_tests") or {}) if base else {}
+    video_names = list(h_video.keys())
+    if b_video:
+        for k in b_video.keys():
             if k not in video_names:
                 video_names.append(k)
 
     video_rows: list[str] = []
     video_improved = 0
-    for name in video_names:
-        b = base["video_tests"].get(name) if base else None
-        h = head["video_tests"].get(name)
-        if base is None:
-            video_rows.append(f"| {name} | {fmt_video_cell(h)} |")
-            continue
+    if video_names:
+        for name in video_names:
+            b = b_video.get(name) if b_video else None
+            h = h_video.get(name)
+            if base is None or not b_video:
+                video_rows.append(f"| {name} | {fmt_video_cell(h)} |")
+                continue
 
-        b_ok = b is not None and b.get("status") == "ok" and b.get("diff_pixels") is not None
-        h_ok = h is not None and h.get("status") == "ok" and h.get("diff_pixels") is not None
-        if b_ok and h_ok:
-            diff_delta = h["diff_pixels"] - b["diff_pixels"]
-            if diff_delta < 0:
+            b_ok = b is not None and b.get("status") == "ok" and b.get("diff_pixels") is not None
+            h_ok = h is not None and h.get("status") == "ok" and h.get("diff_pixels") is not None
+            if b_ok and h_ok:
+                diff_delta = h["diff_pixels"] - b["diff_pixels"]
+                if diff_delta < 0:
+                    video_improved += 1
+                    suffix = " (PASS)" if h["diff_pixels"] == 0 else ""
+                    delta_s = f"**{diff_delta:,} px{suffix}** 🟢"
+                elif diff_delta > 0:
+                    delta_s = f"**+{diff_delta:,} px** 🔴"
+                    regressions.append(
+                        f"Video `{name}`: {b['diff_pixels']:,} px diff → {h['diff_pixels']:,} px diff (+{diff_delta:,} px)"
+                    )
+                else:
+                    delta_s = "0 px"
+            elif b_ok and not h_ok:
+                st = (h or {}).get("status", "missing").upper()
+                delta_s = f"**{st}** 🔴"
+                regressions.append(f"Video `{name}`: {b['diff_pixels']:,} px diff → {st}")
+            elif not b_ok and h_ok:
                 video_improved += 1
-                suffix = " (PASS)" if h["diff_pixels"] == 0 else ""
-                delta_s = f"**{diff_delta:,} px{suffix}** 🟢"
-            elif diff_delta > 0:
-                delta_s = f"**+{diff_delta:,} px** 🔴"
-                regressions.append(
-                    f"Video `{name}`: {b['diff_pixels']:,} px diff → {h['diff_pixels']:,} px diff (+{diff_delta:,} px)"
-                )
+                delta_s = "**RECOVERED** 🟢"
             else:
-                delta_s = "0 px"
-        elif b_ok and not h_ok:
-            st = (h or {}).get("status", "missing").upper()
-            delta_s = f"**{st}** 🔴"
-            regressions.append(f"Video `{name}`: {b['diff_pixels']:,} px diff → {st}")
-        elif not b_ok and h_ok:
-            video_improved += 1
-            delta_s = "**RECOVERED** 🟢"
-        else:
-            delta_s = "—"
+                delta_s = "—"
 
-        video_rows.append(f"| {name} | {fmt_video_cell(b)} | {fmt_video_cell(h)} | {delta_s} |")
+            video_rows.append(f"| {name} | {fmt_video_cell(b)} | {fmt_video_cell(h)} | {delta_s} |")
 
-    h_v_exact = head["video_totals"]["exact_matches"]
-    h_v_total = head["video_totals"]["tests_total"]
-    h_v_px = head["video_totals"]["total_diff_pixels"]
-    if base is not None:
-        b_v_exact = base["video_totals"]["exact_matches"]
-        b_v_total = base["video_totals"]["tests_total"]
-        b_v_px = base["video_totals"]["total_diff_pixels"]
-        v_px_delta = h_v_px - b_v_px
-        if v_px_delta < 0:
-            v_delta_s = f"**{v_px_delta:,} px** 🟢"
-        elif v_px_delta > 0:
-            v_delta_s = f"**+{v_px_delta:,} px** 🔴"
+    h_vid_tot = head.get("video_totals") or {
+        "exact_matches": 0,
+        "tests_total": 0,
+        "total_diff_pixels": 0,
+    }
+    h_v_exact = h_vid_tot.get("exact_matches", 0)
+    h_v_total = h_vid_tot.get("tests_total", 0)
+    h_v_px = h_vid_tot.get("total_diff_pixels", 0)
+    if video_names:
+        if base is not None and b_video:
+            b_vid_tot = base.get("video_totals") or {
+                "exact_matches": 0,
+                "tests_total": 0,
+                "total_diff_pixels": 0,
+            }
+            b_v_exact = b_vid_tot.get("exact_matches", 0)
+            b_v_total = b_vid_tot.get("tests_total", 0)
+            b_v_px = b_vid_tot.get("total_diff_pixels", 0)
+            v_px_delta = h_v_px - b_v_px
+            if v_px_delta < 0:
+                v_delta_s = f"**{v_px_delta:,} px** 🟢"
+            elif v_px_delta > 0:
+                v_delta_s = f"**+{v_px_delta:,} px** 🔴"
+            else:
+                v_delta_s = "**0 px**"
+            video_rows.append(
+                f"| **Total** | **{b_v_exact}/{b_v_total} exact ({b_v_px:,} px)** | "
+                f"**{h_v_exact}/{h_v_total} exact ({h_v_px:,} px)** | {v_delta_s} |"
+            )
         else:
-            v_delta_s = "**0 px**"
-        video_rows.append(
-            f"| **Total** | **{b_v_exact}/{b_v_total} exact ({b_v_px:,} px)** | "
-            f"**{h_v_exact}/{h_v_total} exact ({h_v_px:,} px)** | {v_delta_s} |"
-        )
-    else:
-        video_rows.append(f"| **Total** | **{h_v_exact}/{h_v_total} exact ({h_v_px:,} px)** |")
+            video_rows.append(f"| **Total** | **{h_v_exact}/{h_v_total} exact ({h_v_px:,} px)** |")
 
     # --- Evaluate jsmolka/gba-tests ---
     h_gba_tests = head.get("gba_tests") or {}
     b_gba_tests = (base.get("gba_tests") or {}) if base else {}
+    gt_baseline = (baseline.get("gba_tests") or {}) if baseline else {}
+    gt_expected_pass = set(gt_baseline.get("expected_pass") or [])
+    gt_known_failures: dict[str, Any] = gt_baseline.get("known_failures") or {}
+
     gba_test_names = list(h_gba_tests.keys())
     if b_gba_tests:
         for k in b_gba_tests.keys():
@@ -1470,8 +2056,40 @@ def render_comparison(
         for name in gba_test_names:
             b = b_gba_tests.get(name) if b_gba_tests else None
             h = h_gba_tests.get(name)
+            in_known = name in gt_known_failures
             if base is None or not b_gba_tests:
-                gba_test_rows.append(f"| `{name}` | {fmt_gba_test_cell(h)} |")
+                h_ok = h is not None and h.get("status") == "ok"
+                h_pass = h_ok and bool(h.get("passed"))
+                newly_fixed = in_known and h_pass
+                if gt_baseline:
+                    if name in gt_expected_pass and not h_pass:
+                        regressions.append(
+                            f"gba-tests `{name}`: expected PASS per baseline → {fmt_gba_test_cell(h)}"
+                        )
+                    elif in_known:
+                        if not h_ok:
+                            st = (h or {}).get("status", "missing").upper()
+                            regressions.append(
+                                f"gba-tests `{name}`: regressed from known failure to {st}"
+                            )
+                        elif not h_pass:
+                            base_ft = gt_known_failures[name].get("failed_test")
+                            head_ft = h.get("failed_test")
+                            if (
+                                isinstance(base_ft, int)
+                                and isinstance(head_ft, int)
+                                and head_ft < base_ft
+                            ):
+                                regressions.append(
+                                    f"gba-tests `{name}`: Failed test {base_ft} (baseline) → Failed test {head_ft}"
+                                )
+                    elif not h_pass:
+                        regressions.append(
+                            f"gba-tests `{name}`: unexpected failure ({fmt_gba_test_cell(h)})"
+                        )
+                gba_test_rows.append(
+                    f"| `{name}` | {fmt_gba_test_cell(h, is_known_failure=(in_known and not h_pass), newly_fixed=newly_fixed)} |"
+                )
                 continue
 
             b_ok = b is not None and b.get("status") == "ok"
@@ -1542,6 +2160,121 @@ def render_comparison(
         else:
             gba_test_rows.append(f"| **Total** | **{h_gt_p}/{h_gt_t} passed** |")
 
+    # --- Evaluate DenSinH/FuzzARM ---
+    h_fuzzarm = head.get("fuzzarm") or {}
+    b_fuzzarm = (base.get("fuzzarm") or {}) if base else {}
+    fa_baseline = (baseline.get("fuzzarm") or {}) if baseline else {}
+    fa_expected_pass = set(fa_baseline.get("expected_pass") or [])
+    fa_known_failures: dict[str, Any] = fa_baseline.get("known_failures") or {}
+
+    fuzzarm_names = list(h_fuzzarm.keys())
+    if b_fuzzarm:
+        for k in b_fuzzarm.keys():
+            if k not in fuzzarm_names:
+                fuzzarm_names.append(k)
+
+    fuzzarm_rows: list[str] = []
+    fuzzarm_net_delta = 0
+    if fuzzarm_names:
+        for name in fuzzarm_names:
+            b = b_fuzzarm.get(name) if b_fuzzarm else None
+            h = h_fuzzarm.get(name)
+            in_known = name in fa_known_failures
+            if base is None or not b_fuzzarm:
+                h_ok = h is not None and h.get("status") == "ok"
+                h_pass = h_ok and bool(h.get("passed"))
+                newly_fixed = in_known and h_pass
+                if fa_baseline:
+                    if name in fa_expected_pass and not h_pass:
+                        regressions.append(
+                            f"FuzzARM `{name}`: expected PASS per baseline → {fmt_fuzzarm_cell(h)}"
+                        )
+                    elif in_known:
+                        if not h_ok:
+                            st = (h or {}).get("status", "missing").upper()
+                            regressions.append(
+                                f"FuzzARM `{name}`: regressed from known failure to {st}"
+                            )
+                    elif not h_pass:
+                        regressions.append(
+                            f"FuzzARM `{name}`: unexpected failure ({fmt_fuzzarm_cell(h)})"
+                        )
+                fuzzarm_rows.append(
+                    f"| `{name}` | {fmt_fuzzarm_cell(h, is_known_failure=(in_known and not h_pass), newly_fixed=newly_fixed)} |"
+                )
+                continue
+
+            b_ok = b is not None and b.get("status") == "ok"
+            h_ok = h is not None and h.get("status") == "ok"
+            h_pass = h_ok and bool(h.get("passed"))
+            if b_ok and h_ok:
+                b_pass = bool(b.get("passed"))
+                if b_pass and h_pass:
+                    delta_s = "—"
+                elif not b_pass and h_pass:
+                    delta_s = "**FIXED** 🟢"
+                elif b_pass and not h_pass:
+                    delta_s = "**REGRESSED** 🔴"
+                    regressions.append(
+                        f"FuzzARM `{name}`: PASS → {h.get('failure_summary') or 'FAIL'}"
+                    )
+                else:
+                    b_op = f"{b.get('failed_mode') or ''} {b.get('failed_opcode') or ''}".strip()
+                    h_op = f"{h.get('failed_mode') or ''} {h.get('failed_opcode') or ''}".strip()
+                    if b_op and h_op and b_op != h_op:
+                        delta_s = f"`{b_op}` → `{h_op}`"
+                    else:
+                        delta_s = "—"
+            elif b_ok and not h_ok:
+                st = (h or {}).get("status", "missing").upper()
+                delta_s = f"**{st}** 🔴"
+                regressions.append(f"FuzzARM `{name}`: {fmt_fuzzarm_cell(b)} → {st}")
+            elif not b_ok and h_ok:
+                delta_s = "**FIXED** 🟢" if h_pass else "**RECOVERED** 🟢"
+            else:
+                delta_s = "—"
+
+            fuzzarm_rows.append(
+                f"| `{name}` | {fmt_fuzzarm_cell(b, is_known_failure=(in_known and b_ok and not b.get('passed')))} | "
+                f"{fmt_fuzzarm_cell(h, is_known_failure=(in_known and h_ok and not h_pass), newly_fixed=(in_known and h_pass))} | {delta_s} |"
+            )
+
+        h_fa_tot = head.get("fuzzarm_totals") or {
+            "passed": sum(
+                1 for r in h_fuzzarm.values() if r.get("status") == "ok" and r.get("passed")
+            ),
+            "total": len(h_fuzzarm),
+        }
+        h_fa_p, h_fa_t = h_fa_tot["passed"], h_fa_tot["total"]
+        if base is not None and b_fuzzarm:
+            b_fa_tot = base.get("fuzzarm_totals") or {
+                "passed": sum(
+                    1 for r in b_fuzzarm.values() if r.get("status") == "ok" and r.get("passed")
+                ),
+                "total": len(b_fuzzarm),
+            }
+            b_fa_p, b_fa_t = b_fa_tot["passed"], b_fa_tot["total"]
+            fuzzarm_net_delta = h_fa_p - b_fa_p
+            if fuzzarm_net_delta > 0:
+                fa_delta_s = f"**+{fuzzarm_net_delta}** 🟢"
+            elif fuzzarm_net_delta < 0:
+                fa_delta_s = f"**{fuzzarm_net_delta}** 🔴"
+            else:
+                fa_delta_s = "**0**"
+            fuzzarm_rows.append(
+                f"| **Total** | **{b_fa_p}/{b_fa_t} passed** | **{h_fa_p}/{h_fa_t} passed** | {fa_delta_s} |"
+            )
+        else:
+            fuzzarm_rows.append(f"| **Total** | **{h_fa_p}/{h_fa_t} passed** |")
+
+    # --- Evaluate optional local user-supplied suites ---
+    h_local = head.get("local_suites") or {}
+    local_rows: list[str] = []
+    for lname, lentry in h_local.items():
+        if lentry.get("status") == "panic":
+            regressions.append(f"Local `{lname}`: PANIC ({lentry.get('error', '')})")
+        local_rows.append(f"| `{lname}` | {fmt_local_cell(lentry)} |")
+
     # --- Evaluate Cargo tests ---
     cargo_rows: list[str] = []
     h_cargo = head.get("cargo_tests") or {}
@@ -1607,10 +2340,12 @@ def render_comparison(
         headline = f"### ❌ Automated Test Suite — Regression detected ({len(regressions)} issue{'s' if len(regressions) != 1 else ''})"
     elif base is not None:
         parts: list[str] = []
-        tot_delta = h_tot_p - base["mgba_totals"]["passed"]
-        v_px_delta = h_v_px - base["video_totals"]["total_diff_pixels"]
+        tot_delta = h_tot_p - (base.get("mgba_totals") or {}).get("passed", 0) if (suite_names and b_mgba) else 0
+        v_px_delta = h_v_px - (base.get("video_totals") or {}).get("total_diff_pixels", 0) if (video_names and b_video) else 0
         if gba_tests_net_delta > 0:
             parts.append(f"+{gba_tests_net_delta} gba-tests")
+        if fuzzarm_net_delta > 0:
+            parts.append(f"+{fuzzarm_net_delta} FuzzARM")
         if tot_delta > 0:
             parts.append(f"+{tot_delta} mGBA tests")
         if v_px_delta < 0:
@@ -1618,13 +2353,33 @@ def render_comparison(
         if parts:
             headline = f"### ✅ Automated Test Suite — {', '.join(parts)} (no regressions)"
         else:
-            headline = f"### ✅ Automated Test Suite — No regressions ({h_tot_p}/{h_tot_t} mGBA tests)"
+            summary_bits: list[str] = []
+            if h_fuzzarm:
+                h_fa_tot = head.get("fuzzarm_totals") or {}
+                summary_bits.append(
+                    f"{h_fa_tot.get('passed', 0)}/{h_fa_tot.get('total', len(h_fuzzarm))} FuzzARM"
+                )
+            if suite_names:
+                summary_bits.append(f"{h_tot_p}/{h_tot_t} mGBA tests")
+            detail = f" ({', '.join(summary_bits)})" if summary_bits else ""
+            headline = f"### ✅ Automated Test Suite — No regressions{detail}"
     else:
-        gt_part = ""
+        summary_bits = []
         if h_gba_tests:
             h_gt_tot = head.get("gba_tests_totals") or {}
-            gt_part = f"{h_gt_tot.get('passed', 0)}/{h_gt_tot.get('total', len(h_gba_tests))} gba-tests, "
-        headline = f"### ✅ Automated Test Suite — {gt_part}{h_tot_p}/{h_tot_t} mGBA tests, {h_v_exact}/{h_v_total} video exact"
+            summary_bits.append(
+                f"{h_gt_tot.get('passed', 0)}/{h_gt_tot.get('total', len(h_gba_tests))} gba-tests"
+            )
+        if h_fuzzarm:
+            h_fa_tot = head.get("fuzzarm_totals") or {}
+            summary_bits.append(
+                f"{h_fa_tot.get('passed', 0)}/{h_fa_tot.get('total', len(h_fuzzarm))} FuzzARM"
+            )
+        if suite_names:
+            summary_bits.append(f"{h_tot_p}/{h_tot_t} mGBA tests")
+        if video_names:
+            summary_bits.append(f"{h_v_exact}/{h_v_total} video exact")
+        headline = f"### ✅ Automated Test Suite — {', '.join(summary_bits) if summary_bits else 'OK'}"
 
     lines.append(headline)
     lines.append("")
@@ -1636,11 +2391,16 @@ def render_comparison(
         meta_parts.append(f"**Comparing:** {b_ref} → {h_ref}")
     elif head_sha:
         meta_parts.append(f"**Commit:** `{head_sha}` *(base comparison unavailable)*")
-    meta_parts.append(f"**BIOS:** `{head['assets']['bios']}`")
-    if head["assets"].get("gba_tests"):
-        meta_parts.append(f"**Suites:** `{head['assets']['gba_tests']}`, `{head['assets']['suite']}`")
-    else:
-        meta_parts.append(f"**ROM:** `{head['assets']['suite']}`")
+    assets_obj = head.get("assets") or {}
+    if assets_obj.get("bios"):
+        meta_parts.append(f"**BIOS:** `{assets_obj['bios']}`")
+    suite_labels = [
+        f"`{assets_obj[k]}`"
+        for k in ("gba_tests", "fuzzarm", "suite")
+        if assets_obj.get(k)
+    ]
+    if suite_labels:
+        meta_parts.append(f"**Suites:** {', '.join(suite_labels)}")
     lines.append(" · ".join(meta_parts))
     lines.append("")
 
@@ -1675,27 +2435,49 @@ def render_comparison(
         lines.extend(gba_test_rows)
         lines.append("")
 
+    # DenSinH/FuzzARM table
+    if fuzzarm_rows:
+        lines.append(f"#### FuzzARM (`{FUZZARM_REPO}@{FUZZARM_COMMIT[:10]}`, {FUZZARM_LICENSE})")
+        if base is not None and b_fuzzarm:
+            lines.append("| ROM | Base | PR | Delta |")
+            lines.append("| :--- | :---: | :---: | :---: |")
+        else:
+            lines.append("| ROM | Result |")
+            lines.append("| :--- | :---: |")
+        lines.extend(fuzzarm_rows)
+        lines.append("")
+
     # mGBA Test Suite table
-    lines.append("#### mGBA Test Suite")
-    if base is not None:
-        lines.append("| Suite | Base | PR | Delta |")
-        lines.append("| :--- | :---: | :---: | :---: |")
-    else:
-        lines.append("| Suite | Result |")
-        lines.append("| :--- | :---: |")
-    lines.extend(suite_rows)
-    lines.append("")
+    if suite_rows:
+        lines.append("#### mGBA Test Suite")
+        if base is not None and b_mgba:
+            lines.append("| Suite | Base | PR | Delta |")
+            lines.append("| :--- | :---: | :---: | :---: |")
+        else:
+            lines.append("| Suite | Result |")
+            lines.append("| :--- | :---: |")
+        lines.extend(suite_rows)
+        lines.append("")
 
     # Video table
-    lines.append("#### mGBA Video Tests (Actual vs Expected Framebuffer Diff)")
-    if base is not None:
-        lines.append("| Video Test | Base | PR | Delta |")
-        lines.append("| :--- | :---: | :---: | :---: |")
-    else:
-        lines.append("| Video Test | Result |")
+    if video_rows:
+        lines.append("#### mGBA Video Tests (Actual vs Expected Framebuffer Diff)")
+        if base is not None and b_video:
+            lines.append("| Video Test | Base | PR | Delta |")
+            lines.append("| :--- | :---: | :---: | :---: |")
+        else:
+            lines.append("| Video Test | Result |")
+            lines.append("| :--- | :---: |")
+        lines.extend(video_rows)
+        lines.append("")
+
+    # Local user-supplied suites table (optional)
+    if local_rows:
+        lines.append("#### Local User-Supplied Suites *(informational — excluded from public CI)*")
+        lines.append("| Suite | Result |")
         lines.append("| :--- | :---: |")
-    lines.extend(video_rows)
-    lines.append("")
+        lines.extend(local_rows)
+        lines.append("")
 
     # Criterion statistical benchmarks (preferred) or legacy single-run nes.gba fallback
     if criterion_benchmarks:
@@ -1750,12 +2532,18 @@ def render_comparison(
     for name, entry in (head.get("gba_tests") or {}).items():
         if entry.get("status") != "ok":
             diag_lines.append(f"- **gba-tests `{name}`** ({entry.get('status')}): `{entry.get('error', '')}`")
-    for name, entry in head.get("mgba_suites", {}).items():
+    for name, entry in (head.get("fuzzarm") or {}).items():
+        if entry.get("status") != "ok":
+            diag_lines.append(f"- **FuzzARM `{name}`** ({entry.get('status')}): `{entry.get('error', '')}`")
+    for name, entry in (head.get("mgba_suites") or {}).items():
         if entry.get("status") != "ok":
             diag_lines.append(f"- **mGBA `{name}`** ({entry.get('status')}): `{entry.get('error', '')}`")
-    for name, entry in head.get("video_tests", {}).items():
+    for name, entry in (head.get("video_tests") or {}).items():
         if entry.get("status") != "ok":
             diag_lines.append(f"- **Video `{name}`** ({entry.get('status')}): `{entry.get('error', '')}`")
+    for name, entry in (head.get("local_suites") or {}).items():
+        if entry.get("status") != "ok":
+            diag_lines.append(f"- **Local `{name}`** ({entry.get('status')}): `{entry.get('error', '')}`")
     if diag_lines:
         lines.append("<details>")
         lines.append("<summary>Diagnostics for non-passing suites</summary>")
@@ -1775,6 +2563,7 @@ def compare_command(args: argparse.Namespace) -> int:
     if base_arg.lower() != "none" and Path(base_arg).is_file():
         base_data = json.loads(Path(base_arg).read_text(encoding="utf-8"))
 
+    baseline_data = load_baseline(Path(args.baseline)) if args.baseline else None
     criterion_benchmarks = (
         load_criterion_benchmarks(Path(args.criterion_dir), args.criterion_noise_threshold)
         if args.criterion_dir
@@ -1785,6 +2574,7 @@ def compare_command(args: argparse.Namespace) -> int:
         head_data,
         criterion_benchmarks=criterion_benchmarks,
         criterion_noise_threshold=args.criterion_noise_threshold,
+        baseline=baseline_data,
     )
     if args.markdown_out:
         out_p = Path(args.markdown_out)
@@ -1804,6 +2594,7 @@ def compare_command(args: argparse.Namespace) -> int:
 
 def report_command(args: argparse.Namespace) -> int:
     head_data = json.loads(Path(args.report).read_text(encoding="utf-8"))
+    baseline_data = load_baseline(Path(args.baseline)) if args.baseline else None
     criterion_benchmarks = (
         load_criterion_benchmarks(Path(args.criterion_dir), args.criterion_noise_threshold)
         if args.criterion_dir
@@ -1814,6 +2605,7 @@ def report_command(args: argparse.Namespace) -> int:
         head_data,
         criterion_benchmarks=criterion_benchmarks,
         criterion_noise_threshold=args.criterion_noise_threshold,
+        baseline=baseline_data,
     )
     if args.markdown_out:
         out_p = Path(args.markdown_out)
@@ -1821,8 +2613,12 @@ def report_command(args: argparse.Namespace) -> int:
         out_p.write_text(md, encoding="utf-8")
     else:
         sys.stdout.write(md)
-    if regressions and args.fail_on_regression:
-        return 1
+    if regressions:
+        print(f"Regressions detected ({len(regressions)}):", file=sys.stderr)
+        for r in regressions:
+            print(f"  - {r}", file=sys.stderr)
+        if args.fail_on_regression:
+            return 1
     return 0
 
 
@@ -1834,12 +2630,12 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--download-assets",
         action="store_true",
-        help="Download and verify open-source Cult-of-GBA BIOS and mGBA Test Suite.",
+        help="Download and verify open-source Cult-of-GBA BIOS, mGBA Test Suite, and FuzzARM ROMs.",
     )
     mode.add_argument(
         "--run",
         action="store_true",
-        help="Run mGBA suites, Video pixel-diff tests, and nes.gba benchmark.",
+        help="Run headless GBA test suites (mGBA, Video, gba-tests, FuzzARM, optional local ROMs).",
     )
     mode.add_argument(
         "--compare",
@@ -1853,14 +2649,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Render a standalone Markdown report from a single JSON result file.",
     )
 
-    # Asset download options
-    p.add_argument("--assets-dir", help="Directory to store/cache bios.bin and suite.gba.")
+    # Asset download & shared asset cache options
+    p.add_argument(
+        "--assets-dir",
+        help="Directory to store/cache bios.bin, suite.gba, and fuzzarm/ (also accepted by --run).",
+    )
 
     # Run options
     p.add_argument("--inspect-bin", help="Path to gba-inspect binary.")
     p.add_argument("--suite", help="Path to mGBA suite.gba ROM.")
     p.add_argument("--bios", help="Path to open-source GBA BIOS binary.")
     p.add_argument("--gba-tests-dir", help="Path to external/gba-tests directory (jsmolka/gba-tests).")
+    p.add_argument("--fuzzarm-dir", help="Path to cached DenSinH/FuzzARM ROM directory.")
+    p.add_argument(
+        "--armwrestler",
+        help="Optional local path to a user-supplied armwrestler GBA ROM (excluded from CI auto-download).",
+    )
+    p.add_argument(
+        "--only",
+        help=(
+            "Optional comma-separated subset of suites to run: "
+            + ",".join(sorted(VALID_ONLY_SUITES))
+        ),
+    )
     p.add_argument("--nes-rom", help="Path to external/gba-tests/nes/nes.gba ROM.")
     p.add_argument("--nes-frames", type=int, default=1200, help="Frames for nes.gba throughput check.")
     p.add_argument("--out", help="Output JSON path for --run.")
@@ -1870,7 +2681,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--jobs",
         type=int,
         default=min(4, os.cpu_count() or 1),
-        help="Parallel worker count for mGBA suites.",
+        help="Parallel worker count for headless suites.",
     )
 
     # Optional Cargo test summary ingestion
@@ -1884,6 +2695,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cargo-arm7-doc-rc", type=int, default=None, help="Exit code of arm7tdmi doctest.")
 
     # Compare / report options
+    p.add_argument(
+        "--baseline",
+        help="Optional JSON baseline file (e.g. tests/ci_baseline.json) for known-failure & regression checks.",
+    )
     p.add_argument(
         "--criterion-dir",
         help="Path to Criterion output directory (e.g. target/criterion) for statistical benchmark table.",
@@ -1919,12 +2734,12 @@ def main() -> int:
             f"--{flag}"
             for flag, val in [
                 ("inspect-bin", args.inspect_bin),
-                ("suite", args.suite),
-                ("bios", args.bios),
                 ("out", args.out),
             ]
             if not val
         ]
+        if not args.bios and not args.assets_dir:
+            missing.append("--bios (or --assets-dir)")
         if missing:
             parser.error(f"--run requires: {', '.join(missing)}")
         return run_suite_command(args)

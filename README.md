@@ -97,6 +97,10 @@ Special key bindings
 | F9           	| Load snapshot file 	|
 
 
+# Testing & Accuracy Suites
+
+See [tests/README.md](tests/README.md) for instructions on downloading pinned open-source test assets (`Cult-of-GBA/BIOS`, `mgba-emu/suite`, `DenSinH/FuzzARM`) and running the headless accuracy suites (`jsmolka/gba-tests`, `FuzzARM`, and `mGBA`) locally.
+
 # Android Application
 
 The android project is placed inside `platform/android`.
