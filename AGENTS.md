@@ -76,6 +76,8 @@ Workspace setup & scoping:
     2. Demonstrating a real, observable software bug being resolved (keeping copyrighted titles, ROMs, and local paths out of public commits and PRs).
   - Every PR must define **measurable, observable success criteria** (e.g., a regression test or open-source suite score that improves, a verified pixel/register/timing divergence closed against mGBA or NanoBoyAdvance, a crash/hang fixed, or a statistically significant Criterion improvement).
   - **Be pragmatic:** do not spend time on theoretical or obscure edge cases that impact nothing real. Even mature emulators like mGBA have many known bugs and quirks that are not worth fixing; prioritize issues that break real software or show concrete divergence from mature emulators.
+- **Check `git blame` / `git log` before changing existing logic:**
+  - Before replacing, deleting, or bypassing existing logic in a bugfix or refactor, run `git blame` / `git log` on the modified lines to understand why the code was written that way and verify no prior issue fix is regressed.
 - **Prove changes work through actual emulation:**
   - Compiling or passing isolated unit tests is not sufficient for emulation or runtime changes. Demonstrate real end-to-end execution via `gba-inspect`, the compiled `wasm32 --release` binary (`scripts/test_wasm.mjs`), or deterministic replay (`--state` + `--inputs` + `FRAMEBUFFER_SHA256`), and report concrete before/after results (test suite scores, pixel diffs, register/memory state, or Criterion benchmark deltas).
 - **Regression tests grounded in hardware specifications:**

@@ -150,14 +150,28 @@ impl IoDevices {
         self.try_read_16(addr, sched).unwrap_or(0)
     }
 
-    /// Internal halfword read used for 8-bit read-modify-write on write-only registers.
+    /// Internal halfword read used for 8-bit read-modify-write on write-only
+    /// or read/write-asymmetric I/O registers.
     fn read_16_internal(&mut self, addr: Addr, sched: &Scheduler) -> u16 {
-        if let Some(val) = self.try_read_16(addr, sched) {
-            return val;
-        }
         let io = self;
         let io_addr = addr + IO_BASE;
         match io_addr {
+            // Read/write-asymmetric registers must be handled BEFORE `try_read_16`:
+            // - DMAxCNT_L reads 0 to software, but 8-bit writes preserve `ch.wc`.
+            // - TMxCNT_L reads the live counter, but 8-bit writes update `initial_data` (reload).
+            // - IF reads pending flags, but writes are write-1-to-clear (untouched byte must be 0).
+            DMA_BASE..=REG_DMA3CNT_H => {
+                let ofs = io_addr - DMA_BASE;
+                let channel_id = (ofs / 12) as usize;
+                io.dmac.read_16_internal(channel_id, ofs % 12)
+            }
+            REG_TM0CNT_L => io.timers[0].initial_data,
+            REG_TM1CNT_L => io.timers[1].initial_data,
+            REG_TM2CNT_L => io.timers[2].initial_data,
+            REG_TM3CNT_L => io.timers[3].initial_data,
+            REG_IF => 0,
+
+            // Write-only GPU registers (`try_read_16` returns `None` for open bus).
             REG_WIN0H => (io.gpu.win0.left as u16) << 8 | (io.gpu.win0.right as u16),
             REG_WIN1H => (io.gpu.win1.left as u16) << 8 | (io.gpu.win1.right as u16),
             REG_WIN0V => (io.gpu.win0.top as u16) << 8 | (io.gpu.win0.bottom as u16),
@@ -188,12 +202,8 @@ impl IoDevices {
             REG_BG3Y_H => (io.gpu.bg_aff[1].y >> 16) as u16,
             REG_MOSAIC => io.gpu.mosaic.0,
             REG_BLDY => io.gpu.bldy,
-            DMA_BASE..=REG_DMA3CNT_H => {
-                let ofs = io_addr - DMA_BASE;
-                let channel_id = (ofs / 12) as usize;
-                io.dmac.read_16_internal(channel_id, ofs % 12)
-            }
-            _ => 0,
+
+            _ => io.try_read_16(addr, sched).unwrap_or(0),
         }
     }
 
@@ -629,4 +639,120 @@ pub fn io_reg_string(addr: u32) -> &'static str {
 fn sign_extend_i32(value: i32, size: u32) -> i32 {
     let shift = 32 - size;
     (value << shift) >> shift
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::interrupt::{Interrupt, IrqBitmask, signal_irq};
+
+    fn make_io() -> (IoDevices, Scheduler, SharedInterruptFlags) {
+        let irq_flags = Rc::new(Cell::new(IrqBitmask(0)));
+        let mut sched = Scheduler::new();
+        let intc = InterruptController::new(irq_flags.clone());
+        let gpu = Box::new(Gpu::new(&mut sched, irq_flags.clone()));
+        let dmac = DmaController::new(irq_flags.clone());
+        let timers = Timers::new(irq_flags.clone());
+        let sound = Box::new(SoundController::new(&mut sched, 48_000.0));
+        let io = IoDevices::new(intc, gpu, dmac, timers, sound);
+        (io, sched, irq_flags)
+    }
+
+    #[test]
+    fn test_write_8_dma_cnt_l_and_addrs_preserve_untouched_bytes() {
+        let (mut io, mut sched, _) = make_io();
+
+        for ch in 0..4usize {
+            let cnt_l_off = (DMA_BASE - IO_BASE) + (ch as u32) * 12 + 8;
+            io.write_8(cnt_l_off, 0x34, &mut sched);
+            io.write_8(cnt_l_off + 1, 0x12, &mut sched);
+            assert_eq!(io.dmac.channels[ch].wc, 0x1234);
+            assert_eq!(io.try_read_16(cnt_l_off, &sched), Some(0));
+
+            // High-then-low overwrite preserves high byte (masked to 14-bit for ch 0..2, 16-bit for ch 3)
+            io.write_8(cnt_l_off + 1, 0xAB, &mut sched);
+            io.write_8(cnt_l_off, 0xCD, &mut sched);
+            let expected = if ch == 3 { 0xABCD } else { 0xABCD & 0x3FFF };
+            assert_eq!(io.dmac.channels[ch].wc, expected);
+            assert_eq!(io.try_read_16(cnt_l_off, &sched), Some(0));
+        }
+
+        // DMA1SAD / DMA1DAD byte writes preserve all 4 bytes while try_read_16 stays open-bus (None)
+        let dma1_sad = REG_DMA1SAD - IO_BASE;
+        io.write_8(dma1_sad, 0x78, &mut sched);
+        io.write_8(dma1_sad + 1, 0x56, &mut sched);
+        io.write_8(dma1_sad + 2, 0x34, &mut sched);
+        io.write_8(dma1_sad + 3, 0x02, &mut sched);
+        assert_eq!(io.dmac.channels[1].src, 0x0234_5678);
+        assert_eq!(io.try_read_16(dma1_sad, &sched), None);
+        assert_eq!(io.try_read_16(dma1_sad + 2, &sched), None);
+    }
+
+    #[test]
+    fn test_write_8_timer_cnt_l_preserves_reload_not_live_counter() {
+        let (mut io, mut sched, _) = make_io();
+
+        for ch in 0..4usize {
+            let cnt_l = (REG_TM0CNT_L - IO_BASE) + (ch as u32) * 4;
+            let cnt_h = cnt_l + 2;
+
+            io.write_16(cnt_l, 0x1000, &mut sched);
+            io.write_16(cnt_h, 0x0080, &mut sched); // enable /1
+            sched.update(0x0150); // advance live counter to ~0x114E
+
+            // Update reload via 16-bit write while running
+            io.write_16(cnt_l, 0xAA55, &mut sched);
+            let live = io.try_read_16(cnt_l, &sched).unwrap();
+            assert_ne!(live >> 8, 0xAA);
+            assert_ne!(live & 0xFF, 0x55);
+
+            // Low-byte write must preserve high byte 0xAA of reload (not live counter)
+            io.write_8(cnt_l, 0x33, &mut sched);
+            assert_eq!(io.timers[ch].initial_data, 0xAA33);
+
+            // High-byte write must preserve low byte 0x33 of reload (not live counter)
+            io.write_8(cnt_l + 1, 0x77, &mut sched);
+            assert_eq!(io.timers[ch].initial_data, 0x7733);
+        }
+    }
+
+    #[test]
+    fn test_write_8_reg_if_acknowledges_only_written_byte() {
+        let (mut io, mut sched, irq_flags) = make_io();
+        signal_irq(&irq_flags, Interrupt::Timer0_Overflow); // bit 3 (0x0008)
+        signal_irq(&irq_flags, Interrupt::DMA0); // bit 8 (0x0100)
+
+        let if_off = REG_IF - IO_BASE;
+        assert_eq!(io.try_read_16(if_off, &sched), Some(0x0108));
+
+        // Acknowledge low byte bit 3 only; high byte bit 8 must stay set
+        io.write_8(if_off, 0x08, &mut sched);
+        assert_eq!(io.try_read_16(if_off, &sched), Some(0x0100));
+
+        // Re-set bit 3, then acknowledge high byte bit 8 only; bit 3 must stay set
+        signal_irq(&irq_flags, Interrupt::Timer0_Overflow);
+        io.write_8(if_off + 1, 0x01, &mut sched);
+        assert_eq!(io.try_read_16(if_off, &sched), Some(0x0008));
+    }
+
+    #[test]
+    fn test_write_8_write_only_gpu_registers_preserve_untouched_byte() {
+        let (mut io, mut sched, _) = make_io();
+
+        let win0h = REG_WIN0H - IO_BASE;
+        io.write_8(win0h, 0xF0, &mut sched);
+        io.write_8(win0h + 1, 0x10, &mut sched);
+        assert_eq!(io.gpu.win0.right, 0xF0);
+        assert_eq!(io.gpu.win0.left, 0x10);
+        assert_eq!(io.try_read_16(win0h, &sched), None);
+
+        let bg0hofs = REG_BG0HOFS - IO_BASE;
+        io.write_8(bg0hofs, 0x55, &mut sched);
+        io.write_8(bg0hofs + 1, 0x01, &mut sched);
+        assert_eq!(io.gpu.bg_hofs[0], 0x0155);
+        assert_eq!(io.try_read_16(bg0hofs, &sched), None);
+    }
 }
