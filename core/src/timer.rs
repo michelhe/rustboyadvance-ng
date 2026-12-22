@@ -8,6 +8,8 @@ use num::FromPrimitive;
 use serde::{Deserialize, Serialize};
 
 const SHIFT_LUT: [usize; 4] = [0, 6, 8, 10];
+/// GBA timers have a 2-cycle startup delay when enabled (0 -> 1).
+const TIMER_ENABLE_DELAY: usize = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Timer {
@@ -16,7 +18,10 @@ pub struct Timer {
     pub data: u16,
     pub initial_data: u16,
 
+    /// Cycle at which the timer actively begins counting (after enable delay).
     start_time: usize,
+    /// Aligned prescaler tick origin (`start_time & !((1 << prescalar_shift) - 1)`).
+    tick_base: usize,
     is_scheduled: bool,
 
     irq: Interrupt,
@@ -39,21 +44,78 @@ impl Timer {
             initial_data: 0,
             prescalar_shift: 0,
             start_time: 0,
+            tick_base: 0,
             is_scheduled: false,
         }
     }
 
     #[inline]
-    fn ticks_to_overflow(&self) -> u32 {
-        0x1_0000 - (self.data as u32)
+    fn ticks_to_overflow(&self) -> usize {
+        0x1_0000 - (self.data as usize)
     }
 
+    /// Advance `data` by `ticks_passed` ticks, returning `(new_data, num_overflows)`.
     #[inline]
-    fn sync_timer_data(&mut self, timestamp: usize) {
-        let elapsed = timestamp.wrapping_sub(self.start_time) as isize;
+    fn advance_counter_with_overflows(
+        data: u16,
+        initial_data: u16,
+        ticks_passed: usize,
+    ) -> (u16, usize) {
+        let to_overflow = 0x1_0000usize - (data as usize);
+        if ticks_passed < to_overflow {
+            ((data as usize + ticks_passed) as u16, 0)
+        } else {
+            let period = 0x1_0000usize - (initial_data as usize);
+            let after_first = ticks_passed - to_overflow;
+            let overflows = 1 + after_first / period;
+            let rem = after_first % period;
+            ((initial_data as usize + rem) as u16, overflows)
+        }
+    }
+
+    /// Return `(live_data, unpopped_overflows)` at `timestamp` without mutating state.
+    #[inline]
+    fn eval_at(&self, timestamp: usize) -> (u16, usize) {
+        if !self.is_scheduled {
+            return (self.data, 0);
+        }
+        // Before startup delay completes, counter still holds its initial/latched value.
+        if (timestamp.wrapping_sub(self.start_time) as isize) <= 0 {
+            return (self.data, 0);
+        }
+        let mask = (1usize << self.prescalar_shift) - 1;
+        let aligned_now = timestamp & !mask;
+        let elapsed = aligned_now.wrapping_sub(self.tick_base) as isize;
         if elapsed > 0 {
             let ticks_passed = (elapsed as usize) >> self.prescalar_shift;
-            self.data = self.data.wrapping_add(ticks_passed as u16);
+            Self::advance_counter_with_overflows(self.data, self.initial_data, ticks_passed)
+        } else {
+            (self.data, 0)
+        }
+    }
+
+    /// Commit elapsed ticks up to `timestamp` into `self.data`, returning the number of overflows.
+    #[inline]
+    fn sync_timer_data(&mut self, timestamp: usize) -> usize {
+        if !self.is_scheduled {
+            return 0;
+        }
+        if (timestamp.wrapping_sub(self.start_time) as isize) <= 0 {
+            return 0;
+        }
+        let mask = (1usize << self.prescalar_shift) - 1;
+        let aligned_now = timestamp & !mask;
+        let elapsed = aligned_now.wrapping_sub(self.tick_base) as isize;
+        if elapsed > 0 {
+            let ticks_passed = (elapsed as usize) >> self.prescalar_shift;
+            let (new_data, overflows) =
+                Self::advance_counter_with_overflows(self.data, self.initial_data, ticks_passed);
+            self.data = new_data;
+            self.tick_base = aligned_now;
+            self.start_time = timestamp;
+            overflows
+        } else {
+            0
         }
     }
 
@@ -64,33 +126,6 @@ impl Timer {
         if self.ctl.irq_enabled() {
             interrupt::signal_irq(&self.interrupt_flags, self.irq);
         }
-    }
-
-    /// increments the timer with an amount of ticks
-    /// returns the number of times it overflowed
-    fn update(&mut self, ticks: usize) -> usize {
-        let mut ticks = ticks as u32;
-        let mut num_overflows = 0;
-
-        let ticks_remaining = self.ticks_to_overflow();
-
-        if ticks >= ticks_remaining {
-            num_overflows += 1;
-            ticks -= ticks_remaining;
-            self.data = self.initial_data;
-
-            let ticks_remaining = self.ticks_to_overflow();
-            num_overflows += ticks / ticks_remaining;
-            ticks %= ticks_remaining;
-
-            if self.ctl.irq_enabled() {
-                interrupt::signal_irq(&self.interrupt_flags, self.irq);
-            }
-        }
-
-        self.data += ticks as u16;
-
-        num_overflows as usize
     }
 }
 
@@ -140,11 +175,26 @@ impl Timers {
         }
     }
 
-    fn prepare_next_overflow_event(&mut self, id: usize, start_time: usize) -> FutureEvent {
+    fn schedule_overflow_from(&mut self, id: usize, start_time: usize, sched: &mut Scheduler) {
         let timer = &mut self.timers[id];
+        let mask = (1usize << timer.prescalar_shift) - 1;
+        let tick_base = start_time & !mask;
         timer.is_scheduled = true;
         timer.start_time = start_time;
-        let cycles = (timer.ticks_to_overflow() as usize) << timer.prescalar_shift;
+        timer.tick_base = tick_base;
+        let overflow_time =
+            tick_base.wrapping_add(timer.ticks_to_overflow() << timer.prescalar_shift);
+        sched.schedule_at(EventType::TimerOverflow(id), overflow_time);
+    }
+
+    fn prepare_next_overflow_event(&mut self, id: usize, overflow_time: usize) -> FutureEvent {
+        let timer = &mut self.timers[id];
+        let mask = (1usize << timer.prescalar_shift) - 1;
+        let tick_base = overflow_time & !mask;
+        timer.is_scheduled = true;
+        timer.start_time = overflow_time;
+        timer.tick_base = tick_base;
+        let cycles = timer.ticks_to_overflow() << timer.prescalar_shift;
         (EventType::TimerOverflow(id), cycles)
     }
 
@@ -163,8 +213,13 @@ impl Timers {
         if id != 3 {
             let next_timer_id = id + 1;
             let next_timer = &mut self.timers[next_timer_id];
-            if next_timer.ctl.cascade() && next_timer.update(1) > 0 {
-                self.handle_timer_overflow(next_timer_id, apu, dmac);
+            if next_timer.ctl.enabled() && next_timer.ctl.cascade() {
+                let (new_data, overflowed) = next_timer.data.overflowing_add(1);
+                if overflowed {
+                    self.handle_timer_overflow(next_timer_id, apu, dmac);
+                } else {
+                    next_timer.data = new_data;
+                }
             }
         }
         if id == 0 || id == 1 {
@@ -183,22 +238,87 @@ impl Timers {
         self.prepare_next_overflow_event(id, overflow_time)
     }
 
-    pub fn write_timer_ctl(&mut self, id: usize, value: u16, sched: &mut Scheduler) {
-        let timer = &mut self.timers[id];
-        let new_ctl = TimerCtl(value);
-        #[cfg(feature = "debugger")]
-        let old_enabled = timer.ctl.enabled();
-        let new_enabled = new_ctl.enabled();
-        let cascade = new_ctl.cascade();
-        timer.prescalar_shift = SHIFT_LUT[new_ctl.prescalar() as usize];
-        timer.ctl = new_ctl;
-        if new_enabled && !cascade {
-            self.running_timers |= 1 << id;
+    fn propagate_cascade_overflows(&mut self, id: usize, overflows: usize) {
+        if overflows == 0 || id == 3 {
+            return;
+        }
+        let next_id = id + 1;
+        let next = &mut self.timers[next_id];
+        if next.ctl.enabled() && next.ctl.cascade() {
+            let (new_data, next_ovf) =
+                Timer::advance_counter_with_overflows(next.data, next.initial_data, overflows);
+            next.data = new_data;
+            if next_ovf > 0 {
+                if next.ctl.irq_enabled() {
+                    interrupt::signal_irq(&next.interrupt_flags, next.irq);
+                }
+                self.propagate_cascade_overflows(next_id, next_ovf);
+            }
+        }
+    }
+
+    /// Flush any overdue overflows on timer `id` (and reschedule it if still running).
+    fn flush_overdue(&mut self, id: usize, now: usize, sched: &mut Scheduler) {
+        if !self.timers[id].is_scheduled {
+            return;
+        }
+        let (_, overflows) = self.timers[id].eval_at(now);
+        if overflows > 0 {
+            let ovf = self.timers[id].sync_timer_data(now);
+            if self.timers[id].ctl.irq_enabled() {
+                interrupt::signal_irq(&self.timers[id].interrupt_flags, self.timers[id].irq);
+            }
+            self.propagate_cascade_overflows(id, ovf);
             self.cancel_timer_event(id, sched);
-            sched.schedule(self.prepare_next_overflow_event(id, sched.timestamp()));
+            self.schedule_overflow_from(id, now, sched);
+        }
+    }
+
+    pub fn write_timer_ctl(&mut self, id: usize, value: u16, sched: &mut Scheduler) {
+        let now = sched.timestamp();
+        // Flush any overdue parent overflows so cascade state is exact before modifying `id`.
+        for parent in 0..id {
+            self.flush_overdue(parent, now, sched);
+        }
+
+        let old_enabled = self.timers[id].ctl.enabled();
+        let old_scheduled = self.timers[id].is_scheduled;
+
+        // Sync active counter (and propagate any overdue overflows) before changing state.
+        if old_scheduled {
+            let overflows = self.timers[id].sync_timer_data(now);
+            if overflows > 0 {
+                if self.timers[id].ctl.irq_enabled() {
+                    interrupt::signal_irq(&self.timers[id].interrupt_flags, self.timers[id].irq);
+                }
+                self.propagate_cascade_overflows(id, overflows);
+            }
+            self.cancel_timer_event(id, sched);
+        }
+
+        let new_ctl = TimerCtl(value & 0x00C7);
+        let new_enabled = new_ctl.enabled();
+        let effective_cascade = id != 0 && new_ctl.cascade();
+
+        {
+            let timer = &mut self.timers[id];
+            timer.prescalar_shift = SHIFT_LUT[new_ctl.prescalar() as usize];
+            timer.ctl = new_ctl;
+            if !old_enabled && new_enabled {
+                timer.data = timer.initial_data;
+            }
+        }
+
+        if new_enabled && !effective_cascade {
+            self.running_timers |= 1 << id;
+            let start_time = if !old_enabled {
+                now.wrapping_add(TIMER_ENABLE_DELAY)
+            } else {
+                now
+            };
+            self.schedule_overflow_from(id, start_time, sched);
         } else {
             self.running_timers &= !(1 << id);
-            self.cancel_timer_event(id, sched);
         }
 
         #[cfg(feature = "debugger")]
@@ -213,16 +333,25 @@ impl Timers {
         }
     }
 
-    #[inline]
-    fn read_timer_data(&mut self, id: usize, sched: &Scheduler) -> u16 {
-        let timer = &mut self.timers[id];
-        if timer.is_scheduled {
-            // this timer is controlled by the sched so we need to manually calculate
-            // the current value of the counter
-            timer.sync_timer_data(sched.timestamp());
+    /// Evaluate live `(data, pending_overflows)` for timer `id`, accounting for unpopped
+    /// parent overflows in cascade chains.
+    fn eval_timer_with_cascade(&self, id: usize, now: usize) -> (u16, usize) {
+        let timer = &self.timers[id];
+        if id > 0 && timer.ctl.enabled() && timer.ctl.cascade() {
+            let (_, parent_ovf) = self.eval_timer_with_cascade(id - 1, now);
+            if parent_ovf > 0 {
+                Timer::advance_counter_with_overflows(timer.data, timer.initial_data, parent_ovf)
+            } else {
+                (timer.data, 0)
+            }
+        } else {
+            timer.eval_at(now)
         }
+    }
 
-        timer.data
+    #[inline]
+    fn read_timer_data(&self, id: usize, sched: &Scheduler) -> u16 {
+        self.eval_timer_with_cascade(id, sched.timestamp()).0
     }
 
     pub fn handle_read(&mut self, io_addr: u32, sched: &Scheduler) -> u16 {
@@ -240,27 +369,28 @@ impl Timers {
     }
 
     pub fn handle_write(&mut self, io_addr: u32, value: u16, sched: &mut Scheduler) {
+        let now = sched.timestamp();
         match io_addr {
             REG_TM0CNT_L => {
-                self.timers[0].data = value;
+                self.flush_overdue(0, now, sched);
                 self.timers[0].initial_data = value;
             }
             REG_TM0CNT_H => self.write_timer_ctl(0, value, sched),
 
             REG_TM1CNT_L => {
-                self.timers[1].data = value;
+                self.flush_overdue(1, now, sched);
                 self.timers[1].initial_data = value;
             }
             REG_TM1CNT_H => self.write_timer_ctl(1, value, sched),
 
             REG_TM2CNT_L => {
-                self.timers[2].data = value;
+                self.flush_overdue(2, now, sched);
                 self.timers[2].initial_data = value;
             }
             REG_TM2CNT_H => self.write_timer_ctl(2, value, sched),
 
             REG_TM3CNT_L => {
-                self.timers[3].data = value;
+                self.flush_overdue(3, now, sched);
                 self.timers[3].initial_data = value;
             }
             REG_TM3CNT_H => self.write_timer_ctl(3, value, sched),
@@ -304,14 +434,23 @@ mod tests {
         timers.handle_write(REG_TM0CNT_L, 0xF800, &mut sched);
         timers.handle_write(REG_TM0CNT_H, 0x00C0, &mut sched); // enable + IRQ, prescaler /1
 
-        // Advance 1,500 cycles (timestamp wraps to 500, before overflow at 1,048)
+        // Advance 1,500 cycles (timestamp wraps to 500, before overflow at 1,050 including 2-cycle startup delay)
         sched.update(1_500);
         assert_eq!(sched.timestamp(), 500);
-        assert_eq!(timers.handle_read(REG_TM0CNT_L, &sched), 0xF800 + 1_500);
+        let expected_after_1500 = 0xF800 + (1_500 - TIMER_ENABLE_DELAY) as u16;
+        assert_eq!(
+            timers.handle_read(REG_TM0CNT_L, &sched),
+            expected_after_1500
+        );
+        // Repeated read at the same timestamp must NOT double-count elapsed cycles
+        assert_eq!(
+            timers.handle_read(REG_TM0CNT_L, &sched),
+            expected_after_1500
+        );
 
-        // Fire the overflow event at start.wrapping_add(2_048) (wrapped past 0)
-        let overflow_time = start.wrapping_add(2_048);
-        assert_eq!(overflow_time, 1_048);
+        // Fire the overflow event at start.wrapping_add(TIMER_ENABLE_DELAY + 2_048) (wrapped past 0)
+        let overflow_time = start.wrapping_add(TIMER_ENABLE_DELAY + 2_048);
+        assert_eq!(overflow_time, 1_050);
         let (next_ev, next_delay) =
             timers.handle_overflow_event(0, overflow_time, &mut apu, &mut dmac);
         assert_eq!(next_ev, EventType::TimerOverflow(0));
@@ -319,9 +458,10 @@ mod tests {
         assert!(irq_flags.get().Timer0_Overflow());
         assert_eq!(timers[0].data, 0xF800);
 
-        // Disabled timer sitting across a wrap must keep its counter value untouched
+        // Disabled timer sitting across a wrap must keep its latched counter value untouched
         timers.handle_write(REG_TM1CNT_L, 0x1234, &mut sched);
-        timers.handle_write(REG_TM1CNT_H, 0x0000, &mut sched);
+        timers.handle_write(REG_TM1CNT_H, 0x0080, &mut sched); // 0 -> 1 loads 0x1234
+        timers.handle_write(REG_TM1CNT_H, 0x0000, &mut sched); // 1 -> 0 latches counter before delay expires
         sched.update(usize::MAX - sched.timestamp() + 100);
         assert_eq!(timers.handle_read(REG_TM1CNT_L, &sched), 0x1234);
     }
