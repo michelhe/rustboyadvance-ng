@@ -106,12 +106,12 @@ impl CycleLookupTables {
         // update SRAM access
         let sram_wait_cycles = 1 + S_GAMEPAK_NSEQ_CYCLES[waitcnt.sram_wait_control() as usize];
         self.n_cycles32[PAGE_SRAM_LO] = sram_wait_cycles;
-        self.n_cycles32[PAGE_SRAM_LO] = sram_wait_cycles;
-        self.n_cycles16[PAGE_SRAM_HI] = sram_wait_cycles;
+        self.n_cycles32[PAGE_SRAM_HI] = sram_wait_cycles;
+        self.n_cycles16[PAGE_SRAM_LO] = sram_wait_cycles;
         self.n_cycles16[PAGE_SRAM_HI] = sram_wait_cycles;
         self.s_cycles32[PAGE_SRAM_LO] = sram_wait_cycles;
-        self.s_cycles32[PAGE_SRAM_LO] = sram_wait_cycles;
-        self.s_cycles16[PAGE_SRAM_HI] = sram_wait_cycles;
+        self.s_cycles32[PAGE_SRAM_HI] = sram_wait_cycles;
+        self.s_cycles16[PAGE_SRAM_LO] = sram_wait_cycles;
         self.s_cycles16[PAGE_SRAM_HI] = sram_wait_cycles;
 
         // update both pages of each waitstate
@@ -292,29 +292,31 @@ impl SysBus {
     fn read_32_with_cpu(&mut self, addr: Addr, cpu: CpuBusState) -> u32 {
         match addr & 0xff000000 {
             BIOS_ADDR => {
-                if addr <= 0x3ffc {
-                    self.bios.read_32_with_pc(addr, cpu.pc)
+                let aligned = addr & !3;
+                if aligned <= 0x3ffc {
+                    self.bios.read_32_with_pc(aligned, cpu.pc)
                 } else {
-                    self.read_invalid(addr, cpu)
+                    self.read_invalid(aligned, cpu)
                 }
             }
             EWRAM_ADDR => self.ewram.read_32(addr & 0x3_fffc),
             IWRAM_ADDR => self.iwram.read_32(addr & 0x7ffc),
             IOMEM_ADDR => {
-                let addr = if addr & 0xfffc == 0x8000 {
+                let aligned = addr & !3;
+                let io_off = if aligned & 0xfffc == 0x8000 {
                     0x800
                 } else {
-                    addr & 0x00fffffc
+                    aligned & 0x00fffffc
                 };
-                self.io.read_32(addr, &self.scheduler)
+                self.io
+                    .try_read_32(io_off, &self.scheduler)
+                    .unwrap_or_else(|| self.read_invalid(aligned, cpu))
             }
-            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.read_32(addr),
-            GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO => {
-                self.cartridge.read_32(addr)
-            }
-            GAMEPAK_WS2_HI => self.cartridge.read_32(addr),
+            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.read_32(addr & !3),
+            GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO
+            | GAMEPAK_WS2_HI => self.cartridge.read_32(addr & !3),
             SRAM_LO | SRAM_HI => self.cartridge.read_32(addr),
-            _ => self.read_invalid(addr, cpu),
+            _ => self.read_invalid(addr & !3, cpu),
         }
     }
 
@@ -322,29 +324,31 @@ impl SysBus {
     fn read_16_with_cpu(&mut self, addr: Addr, cpu: CpuBusState) -> u16 {
         match addr & 0xff000000 {
             BIOS_ADDR => {
-                if addr <= 0x3ffe {
-                    self.bios.read_16_with_pc(addr, cpu.pc)
+                let aligned = addr & !1;
+                if aligned <= 0x3ffe {
+                    self.bios.read_16_with_pc(aligned, cpu.pc)
                 } else {
-                    self.read_invalid(addr, cpu) as u16
+                    self.read_invalid(aligned, cpu) as u16
                 }
             }
             EWRAM_ADDR => self.ewram.read_16(addr & 0x3_fffe),
             IWRAM_ADDR => self.iwram.read_16(addr & 0x7ffe),
             IOMEM_ADDR => {
-                let addr = if addr & 0xfffe == 0x8000 {
+                let aligned = addr & !1;
+                let io_off = if aligned & 0xfffe == 0x8000 {
                     0x800
                 } else {
-                    addr & 0x00fffffe
+                    aligned & 0x00fffffe
                 };
-                self.io.read_16(addr, &self.scheduler)
+                self.io
+                    .try_read_16(io_off, &self.scheduler)
+                    .unwrap_or_else(|| self.read_invalid(aligned, cpu) as u16)
             }
-            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.read_16(addr),
-            GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO => {
-                self.cartridge.read_16(addr)
-            }
-            GAMEPAK_WS2_HI => self.cartridge.read_16(addr),
+            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.read_16(addr & !1),
+            GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO
+            | GAMEPAK_WS2_HI => self.cartridge.read_16(addr & !1),
             SRAM_LO | SRAM_HI => self.cartridge.read_16(addr),
-            _ => self.read_invalid(addr, cpu) as u16,
+            _ => self.read_invalid(addr & !1, cpu) as u16,
         }
     }
 
@@ -361,20 +365,68 @@ impl SysBus {
             EWRAM_ADDR => self.ewram.read_8(addr & 0x3_ffff),
             IWRAM_ADDR => self.iwram.read_8(addr & 0x7fff),
             IOMEM_ADDR => {
-                let addr = if addr & 0xffff == 0x8000 {
+                let io_off = if addr & 0xffff == 0x8000 {
                     0x800
                 } else {
                     addr & 0x00ffffff
                 };
-                self.io.read_8(addr, &self.scheduler)
+                self.io
+                    .try_read_8(io_off, &self.scheduler)
+                    .unwrap_or_else(|| self.read_invalid(addr, cpu) as u8)
             }
             PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.read_8(addr),
-            GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO => {
-                self.cartridge.read_8(addr)
-            }
-            GAMEPAK_WS2_HI => self.cartridge.read_8(addr),
+            GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO
+            | GAMEPAK_WS2_HI => self.cartridge.read_8(addr),
             SRAM_LO | SRAM_HI => self.cartridge.read_8(addr),
             _ => self.read_invalid(addr, cpu) as u8,
+        }
+    }
+
+    /// DMA 32-bit read: returns `None` when the source is open bus (BIOS/unused/unmapped I/O),
+    /// signaling `DmaController` to reuse its latched transfer value.
+    #[inline]
+    pub(crate) fn dma_load_32(&mut self, addr: u32, access: MemoryAccess) -> Option<u32> {
+        let aligned = addr & !3;
+        self.add_cycles(aligned, access, MemoryAccessWidth::MemoryAccess32);
+        match aligned & 0xff00_0000 {
+            EWRAM_ADDR => Some(self.ewram.read_32(aligned & 0x3_fffc)),
+            IWRAM_ADDR => Some(self.iwram.read_32(aligned & 0x7ffc)),
+            IOMEM_ADDR => {
+                let io_off = if aligned & 0xfffc == 0x8000 {
+                    0x800
+                } else {
+                    aligned & 0x00fffffc
+                };
+                self.io.try_read_32(io_off, &self.scheduler)
+            }
+            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => Some(self.io.gpu.read_32(aligned)),
+            GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO
+            | GAMEPAK_WS2_HI | SRAM_LO | SRAM_HI => Some(self.cartridge.read_32(aligned)),
+            _ => None,
+        }
+    }
+
+    /// DMA 16-bit read: returns `None` when the source is open bus (BIOS/unused/unmapped I/O),
+    /// signaling `DmaController` to reuse its latched transfer value.
+    #[inline]
+    pub(crate) fn dma_load_16(&mut self, addr: u32, access: MemoryAccess) -> Option<u16> {
+        let aligned = addr & !1;
+        self.add_cycles(aligned, access, MemoryAccessWidth::MemoryAccess16);
+        match aligned & 0xff00_0000 {
+            EWRAM_ADDR => Some(self.ewram.read_16(aligned & 0x3_fffe)),
+            IWRAM_ADDR => Some(self.iwram.read_16(aligned & 0x7ffe)),
+            IOMEM_ADDR => {
+                let io_off = if aligned & 0xfffe == 0x8000 {
+                    0x800
+                } else {
+                    aligned & 0x00fffffe
+                };
+                self.io.try_read_16(io_off, &self.scheduler)
+            }
+            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => Some(self.io.gpu.read_16(aligned)),
+            GAMEPAK_WS0_LO | GAMEPAK_WS0_HI | GAMEPAK_WS1_LO | GAMEPAK_WS1_HI | GAMEPAK_WS2_LO
+            | GAMEPAK_WS2_HI | SRAM_LO | SRAM_HI => Some(self.cartridge.read_16(aligned)),
+            _ => None,
         }
     }
 }
@@ -403,20 +455,21 @@ impl BusIO for SysBus {
             EWRAM_ADDR => self.ewram.write_32(addr & 0x3_fffc, value),
             IWRAM_ADDR => self.iwram.write_32(addr & 0x7ffc, value),
             IOMEM_ADDR => {
-                let addr = if addr & 0xfffc == 0x8000 {
+                let aligned = addr & !3;
+                let io_off = if aligned & 0xfffc == 0x8000 {
                     0x800
                 } else {
-                    addr & 0x00fffffc
+                    aligned & 0x00fffffc
                 };
                 let old_waitcnt = self.io.waitcnt.0;
-                self.io.write_32(addr, value, &mut self.scheduler);
+                self.io.write_32(io_off, value, &mut self.scheduler);
                 if self.io.waitcnt.0 != old_waitcnt {
                     self.on_waitcnt_written(self.io.waitcnt);
                 }
             }
-            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.write_32(addr, value),
-            GAMEPAK_WS0_LO => self.cartridge.write_32(addr, value),
-            GAMEPAK_WS2_HI => self.cartridge.write_32(addr, value),
+            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.write_32(addr & !3, value),
+            GAMEPAK_WS0_LO => self.cartridge.write_32(addr & !3, value),
+            GAMEPAK_WS2_HI => self.cartridge.write_32(addr & !3, value),
             SRAM_LO | SRAM_HI => self.cartridge.write_32(addr, value),
             _ => {
                 // warn!("trying to write invalid address {:#x}", addr);
@@ -432,20 +485,21 @@ impl BusIO for SysBus {
             EWRAM_ADDR => self.ewram.write_16(addr & 0x3_fffe, value),
             IWRAM_ADDR => self.iwram.write_16(addr & 0x7ffe, value),
             IOMEM_ADDR => {
-                let addr = if addr & 0xfffe == 0x8000 {
+                let aligned = addr & !1;
+                let io_off = if aligned & 0xfffe == 0x8000 {
                     0x800
                 } else {
-                    addr & 0x00fffffe
+                    aligned & 0x00fffffe
                 };
                 let old_waitcnt = self.io.waitcnt.0;
-                self.io.write_16(addr, value, &mut self.scheduler);
+                self.io.write_16(io_off, value, &mut self.scheduler);
                 if self.io.waitcnt.0 != old_waitcnt {
                     self.on_waitcnt_written(self.io.waitcnt);
                 }
             }
-            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.write_16(addr, value),
-            GAMEPAK_WS0_LO => self.cartridge.write_16(addr, value),
-            GAMEPAK_WS2_HI => self.cartridge.write_16(addr, value),
+            PALRAM_ADDR | VRAM_ADDR | OAM_ADDR => self.io.gpu.write_16(addr & !1, value),
+            GAMEPAK_WS0_LO => self.cartridge.write_16(addr & !1, value),
+            GAMEPAK_WS2_HI => self.cartridge.write_16(addr & !1, value),
             SRAM_LO | SRAM_HI => self.cartridge.write_16(addr, value),
             _ => {
                 // warn!("trying to write invalid address {:#x}", addr);
@@ -557,13 +611,13 @@ impl MemoryInterface for SysBus {
 
     #[inline]
     fn store_16(&mut self, addr: u32, value: u16, access: MemoryAccess) {
-        self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess8);
+        self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess16);
         self.write_16(addr, value);
     }
 
     #[inline]
     fn store_32(&mut self, addr: u32, value: u32, access: MemoryAccess) {
-        self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess8);
+        self.add_cycles(addr, access, MemoryAccessWidth::MemoryAccess32);
         self.write_32(addr, value);
     }
 

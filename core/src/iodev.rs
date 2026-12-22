@@ -71,53 +71,97 @@ impl InterruptConnect for IoDevices {
 }
 
 impl IoDevices {
-    pub fn read_32(&mut self, addr: Addr, sched: &Scheduler) -> u32 {
-        self.read_16(addr, sched) as u32 | (self.read_16(addr + 2, sched) as u32) << 16
+    pub fn try_read_32(&mut self, addr: Addr, sched: &Scheduler) -> Option<u32> {
+        let lo = self.try_read_16(addr, sched);
+        let hi = self.try_read_16(addr + 2, sched);
+        match (lo, hi) {
+            (None, None) => None,
+            (lo, hi) => Some((lo.unwrap_or(0) as u32) | ((hi.unwrap_or(0) as u32) << 16)),
+        }
     }
 
-    pub fn read_16(&mut self, addr: Addr, sched: &Scheduler) -> u16 {
+    pub fn read_32(&mut self, addr: Addr, sched: &Scheduler) -> u32 {
+        self.try_read_32(addr, sched).unwrap_or(0)
+    }
+
+    pub fn try_read_16(&mut self, addr: Addr, sched: &Scheduler) -> Option<u16> {
         let io = self;
         let io_addr = addr + IO_BASE;
-        // if addr > 0x0800 {
-        //     return 0;
-        // }
 
         match io_addr {
-            REG_DISPCNT => io.gpu.dispcnt.read(),
-            REG_DISPSTAT => io.gpu.dispstat.read(),
-            REG_VCOUNT => io.gpu.vcount as u16,
-            REG_BG0CNT => io.gpu.bgcnt[0].read(),
-            REG_BG1CNT => io.gpu.bgcnt[1].read(),
-            REG_BG2CNT => io.gpu.bgcnt[2].read(),
-            REG_BG3CNT => io.gpu.bgcnt[3].read(),
-            REG_WIN0H => (io.gpu.win0.left as u16) << 8 | (io.gpu.win0.right as u16),
-            REG_WIN1H => (io.gpu.win1.left as u16) << 8 | (io.gpu.win1.right as u16),
-            REG_WIN0V => (io.gpu.win0.top as u16) << 8 | (io.gpu.win0.bottom as u16),
-            REG_WIN1V => (io.gpu.win1.top as u16) << 8 | (io.gpu.win1.bottom as u16),
-            REG_WININ => (io.gpu.win1.flags.bits() << 8) | io.gpu.win0.flags.bits(),
-            REG_WINOUT => (io.gpu.winobj_flags.bits() << 8) | io.gpu.winout_flags.bits(),
-            REG_BLDCNT => io.gpu.bldcnt.read(),
-            REG_BLDALPHA => io.gpu.bldalpha.read(),
+            REG_DISPCNT => Some(io.gpu.dispcnt.read()),
+            REG_GREENSWAP => Some(0),
+            REG_DISPSTAT => Some(io.gpu.dispstat.read()),
+            REG_VCOUNT => Some(io.gpu.vcount as u16),
+            REG_BG0CNT => Some(io.gpu.bgcnt[0].read()),
+            REG_BG1CNT => Some(io.gpu.bgcnt[1].read()),
+            REG_BG2CNT => Some(io.gpu.bgcnt[2].read()),
+            REG_BG3CNT => Some(io.gpu.bgcnt[3].read()),
+            REG_WININ => Some((io.gpu.win1.flags.bits() << 8) | io.gpu.win0.flags.bits()),
+            REG_WINOUT => Some((io.gpu.winobj_flags.bits() << 8) | io.gpu.winout_flags.bits()),
+            REG_BLDCNT => Some(io.gpu.bldcnt.read()),
+            REG_BLDALPHA => Some(io.gpu.bldalpha.read()),
 
-            REG_IME => io.intc.interrupt_master_enable as u16,
-            REG_IE => io.intc.interrupt_enable.0,
-            REG_IF => io.intc.interrupt_flags.get().value(),
+            // Readable sound registers + paired zero halfwords (0x66, 0x6A, 0x6E, 0x76, 0x7A, 0x7E, 0x86, 0x8A).
+            // 0x8C, 0x8E, and 0xA0..=0xAE (FIFO_A/FIFO_B/unused) are open bus.
+            0x0400_0060..=0x0400_008A | 0x0400_0090..=0x0400_009F => {
+                Some(io.sound.handle_read(io_addr))
+            }
 
-            REG_TM0CNT_L..=REG_TM3CNT_H => io.timers.handle_read(io_addr, sched),
-
-            SOUND_BASE..=SOUND_END => io.sound.handle_read(io_addr),
             DMA_BASE..=REG_DMA3CNT_H => {
                 let ofs = io_addr - DMA_BASE;
                 let channel_id = (ofs / 12) as usize;
                 io.dmac.read_16(channel_id, ofs % 12)
             }
 
-            REG_WAITCNT => io.waitcnt.0,
+            REG_TM0CNT_L..=REG_TM3CNT_H => Some(io.timers.handle_read(io_addr, sched)),
 
-            REG_POSTFLG => io.post_boot_flag as u16,
-            REG_HALTCNT => 0,
-            REG_KEYINPUT => io.keyinput,
+            // Stubbed SIO & Keypad readable registers + paired zero halfwords (0x136, 0x142, 0x15A).
+            0x0400_0120..=0x0400_012A => Some(0),
+            REG_KEYINPUT => Some(io.keyinput),
+            REG_KEYCNT | REG_RCNT | REG_IR => Some(0),
+            REG_JOYCNT | 0x0400_0142 => Some(0),
+            0x0400_0150..=0x0400_015A => Some(0),
 
+            REG_IE => Some(io.intc.interrupt_enable.0),
+            REG_IF => Some(io.intc.interrupt_flags.get().value()),
+            REG_WAITCNT => Some(io.waitcnt.0),
+            0x0400_0206 => Some(0),
+            REG_IME => Some(io.intc.interrupt_master_enable as u16),
+            0x0400_020A => Some(0),
+
+            REG_POSTFLG => Some(io.post_boot_flag as u16),
+            0x0400_0302 => Some(0),
+
+            x if DebugPort::is_debug_access(x) => Some(io.debug.read(io_addr)),
+
+            _ => {
+                trace!(
+                    "Open-bus/unmapped IO read from {:x} {}",
+                    io_addr,
+                    io_reg_string(io_addr)
+                );
+                None
+            }
+        }
+    }
+
+    pub fn read_16(&mut self, addr: Addr, sched: &Scheduler) -> u16 {
+        self.try_read_16(addr, sched).unwrap_or(0)
+    }
+
+    /// Internal halfword read used for 8-bit read-modify-write on write-only registers.
+    fn read_16_internal(&mut self, addr: Addr, sched: &Scheduler) -> u16 {
+        if let Some(val) = self.try_read_16(addr, sched) {
+            return val;
+        }
+        let io = self;
+        let io_addr = addr + IO_BASE;
+        match io_addr {
+            REG_WIN0H => (io.gpu.win0.left as u16) << 8 | (io.gpu.win0.right as u16),
+            REG_WIN1H => (io.gpu.win1.left as u16) << 8 | (io.gpu.win1.right as u16),
+            REG_WIN0V => (io.gpu.win0.top as u16) << 8 | (io.gpu.win0.bottom as u16),
+            REG_WIN1V => (io.gpu.win1.top as u16) << 8 | (io.gpu.win1.bottom as u16),
             REG_BG0HOFS => io.gpu.bg_hofs[0],
             REG_BG0VOFS => io.gpu.bg_vofs[0],
             REG_BG1HOFS => io.gpu.bg_hofs[1],
@@ -126,7 +170,6 @@ impl IoDevices {
             REG_BG2VOFS => io.gpu.bg_vofs[2],
             REG_BG3HOFS => io.gpu.bg_hofs[3],
             REG_BG3VOFS => io.gpu.bg_vofs[3],
-
             REG_BG2PA => io.gpu.bg_aff[0].pa as u16,
             REG_BG2PB => io.gpu.bg_aff[0].pb as u16,
             REG_BG2PC => io.gpu.bg_aff[0].pc as u16,
@@ -135,7 +178,6 @@ impl IoDevices {
             REG_BG3PB => io.gpu.bg_aff[1].pb as u16,
             REG_BG3PC => io.gpu.bg_aff[1].pc as u16,
             REG_BG3PD => io.gpu.bg_aff[1].pd as u16,
-
             REG_BG2X_L => io.gpu.bg_aff[0].x as u16,
             REG_BG2X_H => (io.gpu.bg_aff[0].x >> 16) as u16,
             REG_BG2Y_L => io.gpu.bg_aff[0].y as u16,
@@ -144,34 +186,35 @@ impl IoDevices {
             REG_BG3X_H => (io.gpu.bg_aff[1].x >> 16) as u16,
             REG_BG3Y_L => io.gpu.bg_aff[1].y as u16,
             REG_BG3Y_H => (io.gpu.bg_aff[1].y >> 16) as u16,
-
             REG_MOSAIC => io.gpu.mosaic.0,
             REG_BLDY => io.gpu.bldy,
-
-            x if DebugPort::is_debug_access(x) => io.debug.read(io_addr),
-
-            _ => {
-                trace!(
-                    "Unimplemented read from {:x} {}",
-                    io_addr,
-                    io_reg_string(io_addr)
-                );
-                0
+            DMA_BASE..=REG_DMA3CNT_H => {
+                let ofs = io_addr - DMA_BASE;
+                let channel_id = (ofs / 12) as usize;
+                io.dmac.read_16_internal(channel_id, ofs % 12)
             }
+            _ => 0,
         }
     }
 
-    pub fn read_8(&mut self, addr: Addr, sched: &Scheduler) -> u8 {
+    pub fn try_read_8(&mut self, addr: Addr, sched: &Scheduler) -> Option<u8> {
         let io_addr = addr + IO_BASE;
-        if (SOUND_BASE..=SOUND_END).contains(&io_addr) {
-            return self.sound.read_8(io_addr);
+        if (0x0400_0060..=0x0400_008B).contains(&io_addr)
+            || (0x0400_0090..=0x0400_009F).contains(&io_addr)
+        {
+            return Some(self.sound.read_8(io_addr));
         }
-        let t = self.read_16(addr & !1, sched);
-        if addr & 1 != 0 {
-            (t >> 8) as u8
-        } else {
-            t as u8
-        }
+        self.try_read_16(addr & !1, sched).map(|t| {
+            if addr & 1 != 0 {
+                (t >> 8) as u8
+            } else {
+                t as u8
+            }
+        })
+    }
+
+    pub fn read_8(&mut self, addr: Addr, sched: &Scheduler) -> u8 {
+        self.try_read_8(addr, sched).unwrap_or(0)
     }
 
     pub fn debug_read_8(&mut self, addr: Addr, sched: &Scheduler) -> u8 {
@@ -323,7 +366,7 @@ impl IoDevices {
             self.sound.write_8(io_addr, value);
             return;
         }
-        let t = self.read_16(addr & !1, sched);
+        let t = self.read_16_internal(addr & !1, sched);
         let t = if addr & 1 != 0 {
             (t & 0xff) | (value as u16) << 8
         } else {

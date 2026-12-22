@@ -214,7 +214,8 @@ impl BusIO for Cartridge {
             SRAM_LO | SRAM_HI => match &self.backup {
                 BackupMedia::Sram(memory) => memory.read((addr & 0x7FFF) as usize),
                 BackupMedia::Flash(flash) => flash.read(addr),
-                _ => 0,
+                // Unpopulated Game Pak SRAM/Flash space pulls high and reads as 0xFF per GBATEK.
+                _ => 0xFF,
             },
             _ => {
                 if offset >= self.size {
@@ -227,6 +228,14 @@ impl BusIO for Cartridge {
     }
 
     fn read_16(&mut self, addr: u32) -> u16 {
+        // Game Pak SRAM/Flash sits on an 8-bit bus: 16-bit reads fetch the single byte at the
+        // exact (possibly unaligned) address and replicate it across both byte lanes (per GBATEK).
+        if matches!(addr & 0xff00_0000, SRAM_LO | SRAM_HI) {
+            let b = self.read_8(addr) as u16;
+            return b | (b << 8);
+        }
+
+        let addr = addr & !1;
         if is_gpio_access(addr)
             && let Some(gpio) = &self.gpio
         {
@@ -245,6 +254,17 @@ impl BusIO for Cartridge {
         self.default_read_16(addr)
     }
 
+    fn read_32(&mut self, addr: u32) -> u32 {
+        // Game Pak SRAM/Flash sits on an 8-bit bus: 32-bit reads fetch the single byte at the
+        // exact (possibly unaligned) address and replicate it across all four byte lanes.
+        if matches!(addr & 0xff00_0000, SRAM_LO | SRAM_HI) {
+            let b = self.read_8(addr) as u32;
+            return b * 0x0101_0101;
+        }
+        let addr = addr & !3;
+        self.read_16(addr) as u32 | (self.read_16(addr + 2) as u32) << 16
+    }
+
     fn write_8(&mut self, addr: u32, value: u8) {
         match addr & 0xff000000 {
             SRAM_LO | SRAM_HI => match &mut self.backup {
@@ -257,6 +277,15 @@ impl BusIO for Cartridge {
     }
 
     fn write_16(&mut self, addr: u32, value: u16) {
+        // Game Pak SRAM/Flash sits on an 8-bit bus: 16-bit writes store only the single byte
+        // lane matching `(addr & 1)` at the exact byte address, leaving adjacent bytes untouched.
+        if matches!(addr & 0xff00_0000, SRAM_LO | SRAM_HI) {
+            let byte = (value >> ((addr & 1) << 3)) as u8;
+            self.write_8(addr, byte);
+            return;
+        }
+
+        let addr = addr & !1;
         if is_gpio_access(addr)
             && let Some(gpio) = &mut self.gpio
         {
@@ -271,6 +300,19 @@ impl BusIO for Cartridge {
             return spi.write_half(addr, value);
         }
         self.default_write_16(addr, value);
+    }
+
+    fn write_32(&mut self, addr: u32, value: u32) {
+        // Game Pak SRAM/Flash sits on an 8-bit bus: 32-bit writes store only the single byte
+        // lane matching `(addr & 3)` at the exact byte address, leaving adjacent bytes untouched.
+        if matches!(addr & 0xff00_0000, SRAM_LO | SRAM_HI) {
+            let byte = (value >> ((addr & 3) << 3)) as u8;
+            self.write_8(addr, byte);
+            return;
+        }
+        let addr = addr & !3;
+        self.write_16(addr, (value & 0xffff) as u16);
+        self.write_16(addr + 2, (value >> 16) as u16);
     }
 }
 

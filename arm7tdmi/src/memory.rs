@@ -114,13 +114,13 @@ impl<I: MemoryInterface> MemoryInterface for Arm7tdmiCore<I> {
     #[inline]
     fn load_16(&mut self, addr: u32, access: MemoryAccess) -> u16 {
         let cpu = self.bus_state();
-        self.bus.load_16_cpu(addr & !1, access, cpu)
+        self.bus.load_16_cpu(addr, access, cpu)
     }
 
     #[inline]
     fn load_32(&mut self, addr: u32, access: MemoryAccess) -> u32 {
         let cpu = self.bus_state();
-        self.bus.load_32_cpu(addr & !3, access, cpu)
+        self.bus.load_32_cpu(addr, access, cpu)
     }
 
     #[inline]
@@ -129,12 +129,12 @@ impl<I: MemoryInterface> MemoryInterface for Arm7tdmiCore<I> {
     }
     #[inline]
     fn store_16(&mut self, addr: u32, value: u16, access: MemoryAccess) {
-        self.bus.store_16(addr & !1, value, access);
+        self.bus.store_16(addr, value, access);
     }
 
     #[inline]
     fn store_32(&mut self, addr: u32, value: u32, access: MemoryAccess) {
-        self.bus.store_32(addr & !3, value, access);
+        self.bus.store_32(addr, value, access);
     }
 
     #[inline]
@@ -147,12 +147,12 @@ impl<I: MemoryInterface> MemoryInterface for Arm7tdmiCore<I> {
 impl<I: MemoryInterface> Arm7tdmiCore<I> {
     #[inline]
     pub(super) fn store_aligned_32(&mut self, addr: Addr, value: u32, access: MemoryAccess) {
-        self.store_32(addr & !0x3, value, access);
+        self.store_32(addr, value, access);
     }
 
     #[inline]
     pub(super) fn store_aligned_16(&mut self, addr: Addr, value: u16, access: MemoryAccess) {
-        self.store_16(addr & !0x1, value, access);
+        self.store_16(addr, value, access);
     }
 
     /// Helper function for "ldr" instruction that handles misaligned addresses
@@ -160,7 +160,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
     pub(super) fn ldr_word(&mut self, addr: Addr, access: MemoryAccess) -> u32 {
         if addr & 0x3 != 0 {
             let rotation = (addr & 0x3) << 3;
-            let value = self.load_32(addr & !0x3, access);
+            let value = self.load_32(addr, access);
             value.rotate_right(rotation)
         } else {
             self.load_32(addr, access)
@@ -172,7 +172,7 @@ impl<I: MemoryInterface> Arm7tdmiCore<I> {
     pub(super) fn ldr_half(&mut self, addr: Addr, access: MemoryAccess) -> u32 {
         if addr & 0x1 != 0 {
             let rotation = (addr & 0x1) << 3;
-            let value = self.load_16(addr & !0x1, access);
+            let value = self.load_16(addr, access);
             (value as u32).rotate_right(rotation)
         } else {
             self.load_16(addr, access) as u32
