@@ -6,8 +6,10 @@
  *   1. Synthetic BIOS IRQ-return & BIOS read-protection ROM (boots from reset without skip_bios,
  *      triggers VBlank IRQ through 0x0000_0128 -> IWRAM handler -> BX lr -> 0x0000_0138,
  *      and verifies restored registers + BIOS read protection via rendered Mode 3 pixels).
- *   2. Open-source jsmolka/gba-tests ROMs (when --bios and --gba-tests-dir are provided).
- *   3. Built-in core regression ROMs (when --bios and --regression-roms-dir are provided).
+ *   2. Synthetic color ramp ROM drawing all 32,768 RGB555 colors: live and rewind frames must
+ *      match in every color profile, and the raw framebuffer must never change.
+ *   3. Open-source jsmolka/gba-tests ROMs (when --bios and --gba-tests-dir are provided).
+ *   4. Built-in core regression ROMs (when --bios and --regression-roms-dir are provided).
  */
 
 import crypto from 'crypto';
@@ -337,6 +339,33 @@ export function buildSchedulerWrapRom() {
   return rom;
 }
 
+/** Draws every RGB555 color in Mode 3, where pixel `i` holds color `i & 0x7fff`. */
+export function buildColorRampRom() {
+  const rom = new Uint8Array(0x1000);
+  writeU32LE(rom, 0x0000, 0xea00_003e); // B 0x0100
+  const title = 'COLORRAMP';
+  for (let i = 0; i < title.length; i++) rom[0xa0 + i] = title.charCodeAt(i);
+  let chk = 0;
+  for (let i = 0xa0; i <= 0xbc; i++) chk = (chk - rom[i]) & 0xff;
+  rom[0xbd] = (chk - 0x19) & 0xff;
+
+  const main = [
+    0xe3a0_1301, // MOV  r1, #0x04000000
+    0xe3a0_2c04, // MOV  r2, #0x400
+    0xe382_2003, // ORR  r2, r2, #3                  (DISPCNT = Mode 3 + BG2)
+    0xe1c1_20b0, // STRH r2, [r1, #0]
+    0xe3a0_0406, // MOV  r0, #0x06000000             (Mode 3 VRAM)
+    0xe3a0_3000, // MOV  r3, #0
+    0xe0c0_30b2, // STRH r3, [r0], #2
+    0xe283_3001, // ADD  r3, r3, #1
+    0xe353_0c96, // CMP  r3, #0x9600                 (240 * 160 pixels)
+    0x1aff_fffb, // BNE  (back to STRH)
+    0xeaff_fffe, // B .
+  ];
+  main.forEach((w, i) => writeU32LE(rom, 0x0100 + i * 4, w));
+  return rom;
+}
+
 function shiftSavestateSchedulerCycles(stateBytes, deltaCycles) {
   const dv = new DataView(stateBytes.buffer, stateBytes.byteOffset, stateBytes.byteLength);
   dv.setBigUint64(0, dv.getBigUint64(0, true) + deltaCycles, true);
@@ -412,7 +441,7 @@ function assert(cond, msg) {
   }
 }
 
-export function runSuiteWithEmulator(Emulator, opts) {
+export function runSuite({ Emulator, ColorProfile }, opts) {
   let passed = 0;
   let failed = 0;
 
@@ -545,7 +574,52 @@ export function runSuiteWithEmulator(Emulator, opts) {
     }
   });
 
-  // 2. Open-source jsmolka/gba-tests ROMs (if provided)
+  // 2. Color profiles recolor the canvas only, identically for live and rewind frames
+  runCase('synthetic/color-profiles (live = rewind, framebuffer stays raw)', () => {
+    const { ctx, state } = makeMockCanvasCtx();
+    const emu = new Emulator(buildRegressionBios(), buildColorRampRom(), 48000);
+    try {
+      emu.skip_bios();
+      for (let f = 0; f < 10; f++) emu.step_frame();
+
+      const rawHash = emu.framebuffer_sha256();
+      const rawRgb24 = Buffer.from(emu.get_framebuffer_rgb24());
+      const rgb565 = emu.get_framebuffer_rgb565();
+      const colors = new Set(rgb565).size;
+      assert(colors === 1 << 15, `expected all 32768 RGB555 colors on screen, got ${colors}`);
+
+      const canvasHashes = [];
+      for (const profile of [ColorProfile.Agb001, ColorProfile.Ags101, ColorProfile.Raw]) {
+        const name = ColorProfile[profile];
+        emu.set_color_profile(profile);
+        emu.render_frame(ctx);
+
+        const live = new Uint32Array(state.lastImg.data.buffer);
+        const lut = emu.get_color_lut();
+        // Same lookup as Rgb565CanvasRenderer in the PWA's rewindController.ts
+        const rewind = Uint32Array.from(
+          rgb565,
+          (px) => lut[(px >>> 11) | (((px >>> 6) & 0x1f) << 5) | ((px & 0x1f) << 10)]
+        );
+        const mismatches = live.filter((px, i) => px !== rewind[i]).length;
+        assert(mismatches === 0, `${name}: ${mismatches} pixels differ between live and rewind`);
+        assert(emu.framebuffer_sha256() === rawHash, `${name}: framebuffer hash changed`);
+        assert(rawRgb24.equals(emu.get_framebuffer_rgb24()), `${name}: RGB24 output changed`);
+
+        if (profile === ColorProfile.Raw) {
+          const canvasRgb = Uint8Array.from(state.lastImg.data).filter((_, i) => i % 4 !== 3);
+          assert(rawRgb24.equals(canvasRgb), 'Raw: canvas differs from the framebuffer');
+        }
+        canvasHashes.push(frameStats(state.lastImg.data).hash);
+      }
+      assert(new Set(canvasHashes).size === 3, 'expected each profile to draw different colors');
+      return `colors=${colors} framebuffer=${rawHash.slice(0, 12)} canvas=${canvasHashes.join('/')}`;
+    } finally {
+      emu.free();
+    }
+  });
+
+  // 3. Open-source jsmolka/gba-tests ROMs (if provided)
   if (opts.bios && opts.gbaTestsDir) {
     const bios = new Uint8Array(fs.readFileSync(opts.bios));
     const romSpecs = [
@@ -595,7 +669,7 @@ export function runSuiteWithEmulator(Emulator, opts) {
     }
   }
 
-  // 3. Open-source mGBA Test Suite boot check (if provided)
+  // 4. Open-source mGBA Test Suite boot check (if provided)
   if (opts.bios && opts.suite && fs.existsSync(opts.suite)) {
     const bios = new Uint8Array(fs.readFileSync(opts.bios));
     runCase('mgba-suite/boot (30f, no skip_bios)', () => {
@@ -621,7 +695,7 @@ export function runSuiteWithEmulator(Emulator, opts) {
     });
   }
 
-  // 4. Built-in regression ROMs (if provided)
+  // 5. Built-in regression ROMs (if provided)
   if (opts.regressionRomsDir && fs.existsSync(opts.regressionRomsDir)) {
     const regBios = buildRegressionBios();
     const romFiles = fs
@@ -687,12 +761,13 @@ async function main() {
   if (typeof wasmPkg.init === 'function') {
     wasmPkg.init();
   }
-  const { Emulator } = wasmPkg;
-  if (!Emulator) {
-    throw new Error(`Emulator export not found in ${pkgEntry}`);
+  for (const name of ['Emulator', 'ColorProfile']) {
+    if (!wasmPkg[name]) {
+      throw new Error(`${name} export not found in ${pkgEntry}`);
+    }
   }
 
-  const { failed } = runSuiteWithEmulator(Emulator, opts);
+  const { failed } = runSuite(wasmPkg, opts);
   if (failed > 0) {
     process.exit(1);
   }

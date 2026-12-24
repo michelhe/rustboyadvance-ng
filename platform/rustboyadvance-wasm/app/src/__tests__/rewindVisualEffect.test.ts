@@ -346,7 +346,7 @@ describe('RewindVisualEffectController', () => {
           lastBlittedRgba.push(new Uint8ClampedArray(img.data));
         },
       } as unknown as CanvasRenderingContext2D;
-      const renderer = new Rgb565CanvasRenderer();
+      const renderer = new Rgb565CanvasRenderer(new Uint32Array(1 << 15));
 
       // Record 3 seconds (180 frames) of gameplay
       for (let f = 0; f < 3 * GBA_FPS; f++) {

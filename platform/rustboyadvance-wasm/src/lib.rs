@@ -12,6 +12,7 @@ use wasm_bindgen_console_logger::DEFAULT_LOGGER;
 
 use rustboyadvance_core::cartridge;
 
+pub mod color_profile;
 pub mod emulator;
 
 #[wasm_bindgen]
@@ -55,8 +56,8 @@ impl From<cartridge::header::CartridgeHeader> for RomInfo {
 pub fn parse_rom_header(rom_bin: &[u8]) -> Result<RomInfo, JsValue> {
     let extracted = cartridge::loader::extract_rom_bytes(rom_bin)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let header = cartridge::header::parse(&extracted)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let header =
+        cartridge::header::parse(&extracted).map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(header.into())
 }
 
@@ -68,7 +69,10 @@ pub fn extract_rom(rom_bin: &[u8]) -> Result<Uint8Array, JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn validate_and_normalize_backup(rom_bin: &[u8], save_data: &[u8]) -> Result<Uint8Array, JsValue> {
+pub fn validate_and_normalize_backup(
+    rom_bin: &[u8],
+    save_data: &[u8],
+) -> Result<Uint8Array, JsValue> {
     let mut cart = cartridge::GamepakBuilder::new()
         .take_buffer(rom_bin.to_vec().into_boxed_slice())
         .without_backup_to_file()

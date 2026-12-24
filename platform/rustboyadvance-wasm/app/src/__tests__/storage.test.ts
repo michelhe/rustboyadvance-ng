@@ -228,6 +228,21 @@ describe('storage & legacy migration helpers', () => {
     expect(loadedTrue.rewindVisualEffect).toBe(true);
   });
 
+  it('persists displayColorProfile and falls back to raw for legacy or invalid settings', async () => {
+    const defaults = createDefaultSettings();
+    expect(defaults.displayColorProfile).toBe('raw');
+    expect(normalizeSettings({ volume: 0.5 }).displayColorProfile).toBe('raw');
+    expect(
+      normalizeSettings({ displayColorProfile: 'sepia' as unknown as 'raw' }).displayColorProfile,
+    ).toBe('raw');
+
+    const storage = new MemoryStorage();
+    for (const displayColorProfile of ['agb-001', 'ags-101', 'raw'] as const) {
+      await storage.saveSettings({ ...defaults, displayColorProfile });
+      expect((await storage.getSettings()).displayColorProfile).toBe(displayColorProfile);
+    }
+  });
+
   it('defaults fastForwardSpeed to 3, preserves saved 2/4/unlimited, normalizes invalid values, and migrates legacy gamepad Select [8, 6]', async () => {
     const defaults = createDefaultSettings();
     expect(defaults.fastForwardSpeed).toBe(3);
