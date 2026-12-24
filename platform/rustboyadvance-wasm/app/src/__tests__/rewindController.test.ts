@@ -275,12 +275,16 @@ describe('RewindController smooth stepping, truncation, determinism, and edge ca
     expect(rewind.commitAndExit()).toBeNull();
   });
 
-  it('renders RGB565 frames accurately into 2D Canvas ImageData without per-frame allocation', () => {
-    const pixels = new Uint16Array(240 * 160);
-    // Pure red (R=31, G=0, B=0) -> 0xF800; pure green (G=63) -> 0x07E0; pure blue (B=31) -> 0x001F
-    pixels[0] = 0xf800;
-    pixels[1] = 0x07e0;
-    pixels[2] = 0x001f;
+  it('draws every RGB565 frame color through the color LUT without per-frame allocation', () => {
+    // Give every RGB555 color a distinct LUT entry so a swapped or dropped channel bit shows up.
+    const colorLut = Uint32Array.from({ length: 1 << 15 }, (_, color) => 0xff000000 | color);
+    const pixels = Uint16Array.from({ length: 240 * 160 }, (_, i) => {
+      const color = i & 0x7fff;
+      const r5 = color & 0x1f;
+      const g5 = (color >> 5) & 0x1f;
+      const b5 = color >> 10;
+      return (r5 << 11) | (g5 << 6) | b5;
+    });
 
     const putImageData = vi.fn();
     const createImageData = vi.fn((w: number, h: number) => ({
@@ -290,7 +294,7 @@ describe('RewindController smooth stepping, truncation, determinism, and edge ca
     }));
     const fakeCtx = { createImageData, putImageData } as unknown as CanvasRenderingContext2D;
 
-    const renderer = new Rgb565CanvasRenderer();
+    const renderer = new Rgb565CanvasRenderer(colorLut);
     renderer.render(pixels, fakeCtx);
     renderer.render(pixels, fakeCtx);
 
@@ -298,8 +302,7 @@ describe('RewindController smooth stepping, truncation, determinism, and edge ca
     expect(createImageData).toHaveBeenCalledTimes(1);
     expect(putImageData).toHaveBeenCalledTimes(2);
     const img = putImageData.mock.calls[0][0] as ImageData;
-    expect([img.data[0], img.data[1], img.data[2], img.data[3]]).toEqual([255, 0, 0, 255]);
-    expect([img.data[4], img.data[5], img.data[6], img.data[7]]).toEqual([0, 255, 0, 255]);
-    expect([img.data[8], img.data[9], img.data[10], img.data[11]]).toEqual([0, 0, 255, 255]);
+    const drawn = new Uint32Array(img.data.buffer);
+    expect(drawn).toEqual(Uint32Array.from(pixels, (_, i) => colorLut[i & 0x7fff]));
   });
 });

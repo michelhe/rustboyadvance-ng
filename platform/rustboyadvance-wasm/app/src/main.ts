@@ -1,6 +1,7 @@
 import './styles.css';
 
 import initWasm, {
+  ColorProfile,
   Emulator,
   extract_rom,
   init as initWasmLogging,
@@ -10,6 +11,7 @@ import initWasm, {
 import wasmUrl from '../../pkg/rustboyadvance_wasm_bg.wasm?url';
 
 import { AudioEngine } from './audioEngine';
+import { type DisplayColorProfile, normalizeDisplayColorProfile } from './colorProfile';
 import {
   buildDebugInfoZip,
   buildDebugZipFileName,
@@ -126,6 +128,11 @@ import { CanvasVideoRecorder } from './videoRecorder';
 const AUTOSAVE_INTERVAL_MS = 1500;
 const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.0';
 const APP_GIT_SHA = typeof __GIT_SHA__ !== 'undefined' ? __GIT_SHA__ : 'dev';
+const WASM_COLOR_PROFILES: Record<DisplayColorProfile, ColorProfile> = {
+  raw: ColorProfile.Raw,
+  'agb-001': ColorProfile.Agb001,
+  'ags-101': ColorProfile.Ags101,
+};
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -219,7 +226,7 @@ class RustBoyAdvanceApp {
   private replayBuffer = new RollingReplayBuffer();
   private rewind: RewindController | null = null;
   private rewindVisualEffect: RewindVisualEffectController;
-  private rgb565Renderer = new Rgb565CanvasRenderer();
+  private rgb565Renderer: Rgb565CanvasRenderer | null = null;
   private saveSync: SaveRollbackCoordinator;
   private fullscreen: FullscreenController;
   private gamepadCombo = new GamepadFullscreenComboDetector();
@@ -713,6 +720,11 @@ class RustBoyAdvanceApp {
     }
   }
 
+  private applyColorProfile(emu: Emulator): void {
+    emu.set_color_profile(WASM_COLOR_PROFILES[this.settings.displayColorProfile]);
+    this.rgb565Renderer = new Rgb565CanvasRenderer(emu.get_color_lut());
+  }
+
   private createRewindController(emu: Emulator): RewindController {
     return new RewindController(
       this.replayBuffer,
@@ -729,7 +741,7 @@ class RustBoyAdvanceApp {
       },
       {
         speed: this.settings.rewindSpeed,
-        renderRgb565: (pixels) => this.rgb565Renderer.render(pixels, this.ctx),
+        renderRgb565: (pixels) => this.rgb565Renderer?.render(pixels, this.ctx),
       },
     );
   }
@@ -1957,6 +1969,7 @@ class RustBoyAdvanceApp {
         emu.skip_bios();
       }
 
+      this.applyColorProfile(emu);
       this.emulator = emu;
       this.stepTarget = this.createStepTarget(emu);
       this.activeRomId = rom.id;
@@ -2444,6 +2457,7 @@ class RustBoyAdvanceApp {
     this.rewindVisualEffect.reset('import-save');
     const previousEmulator = this.emulator;
     this.emulator = result.emulator;
+    this.applyColorProfile(this.emulator);
     this.stepTarget = this.createStepTarget(this.emulator);
     previousEmulator.free();
 
@@ -2761,6 +2775,7 @@ class RustBoyAdvanceApp {
   }
 
   private syncSettingsForm(): void {
+    byId<HTMLSelectElement>('setting-color-profile').value = this.settings.displayColorProfile;
     byId<HTMLSelectElement>('setting-touch-mode').value = this.settings.touchControlsMode;
     byId<HTMLInputElement>('setting-skip-bios').checked = this.settings.skipBios;
     byId<HTMLSelectElement>('setting-ff-speed').value = String(this.settings.fastForwardSpeed);
@@ -3766,6 +3781,19 @@ class RustBoyAdvanceApp {
     byId<HTMLSelectElement>('setting-touch-mode').addEventListener('change', (e) => {
       this.settings.touchControlsMode = (e.target as HTMLSelectElement).value as TouchControlsMode;
       this.applySettingsToRuntime();
+      void this.persistSettings();
+    });
+
+    byId<HTMLSelectElement>('setting-color-profile').addEventListener('change', (e) => {
+      this.settings.displayColorProfile = normalizeDisplayColorProfile(
+        (e.target as HTMLSelectElement).value,
+      );
+      // The game is paused behind this menu, so redraw its current frame. A crashed emulator
+      // can no longer be called.
+      if (this.emulator && this.lifecycle.getRunState() !== 'crashed') {
+        this.applyColorProfile(this.emulator);
+        this.emulator.render_frame(this.ctx);
+      }
       void this.persistSettings();
     });
 

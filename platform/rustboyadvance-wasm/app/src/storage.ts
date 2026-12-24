@@ -1,4 +1,9 @@
 import {
+  DEFAULT_DISPLAY_COLOR_PROFILE,
+  type DisplayColorProfile,
+  normalizeDisplayColorProfile,
+} from './colorProfile';
+import {
   DEFAULT_FAST_FORWARD_SPEED,
   type FastForwardSpeed,
   normalizeFastForwardSpeed,
@@ -127,6 +132,7 @@ export interface AppSettings {
   rewindEnabled: boolean;
   rewindSpeed: number;
   rewindVisualEffect: boolean;
+  displayColorProfile: DisplayColorProfile;
 }
 
 export function createDefaultSettings(): AppSettings {
@@ -141,6 +147,7 @@ export function createDefaultSettings(): AppSettings {
     rewindEnabled: true,
     rewindSpeed: 2,
     rewindVisualEffect: DEFAULT_REWIND_VISUAL_EFFECT,
+    displayColorProfile: DEFAULT_DISPLAY_COLOR_PROFILE,
   };
 }
 
@@ -179,6 +186,7 @@ export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSetting
       typeof raw.rewindEnabled === 'boolean' ? raw.rewindEnabled : defaults.rewindEnabled,
     rewindSpeed,
     rewindVisualEffect: normalizeRewindVisualEffect(raw.rewindVisualEffect),
+    displayColorProfile: normalizeDisplayColorProfile(raw.displayColorProfile),
   };
 }
 

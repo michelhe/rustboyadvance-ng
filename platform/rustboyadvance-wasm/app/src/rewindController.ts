@@ -84,11 +84,17 @@ const GBA_PIXELS = GBA_WIDTH * GBA_HEIGHT;
 
 /**
  * Reusable zero-allocation RGB565 -> 2D Canvas blitter.
- * Losslessly reconstructs GBA 15-bit colors at ~0.15ms per 240x160 frame.
+ * Uses the live renderer's color LUT so rewind frames match live frames exactly.
  */
 export class Rgb565CanvasRenderer {
+  private readonly colorLut: Uint32Array;
   private imageData: ImageData | null = null;
   private rgba32: Uint32Array | null = null;
+
+  /** `colorLut` comes from `Emulator.get_color_lut()`: RGB555 (red in the low bits) to RGBA. */
+  constructor(colorLut: Uint32Array) {
+    this.colorLut = colorLut;
+  }
 
   render(rgb565: Uint16Array, ctx: CanvasRenderingContext2D): void {
     if (rgb565.length < GBA_PIXELS) return;
@@ -100,13 +106,10 @@ export class Rgb565CanvasRenderer {
     for (let i = 0; i < GBA_PIXELS; i++) {
       const px = rgb565[i];
       const r5 = (px >>> 11) & 0x1f;
-      const g6 = (px >>> 5) & 0x3f;
+      // The GBA has 5-bit green, so the low bit of RGB565 green is always 0.
+      const g5 = (px >>> 6) & 0x1f;
       const b5 = px & 0x1f;
-      const r = (r5 << 3) | (r5 >>> 2);
-      const g = (g6 << 2) | (g6 >>> 4);
-      const b = (b5 << 3) | (b5 >>> 2);
-      // Little-endian ABGR packed u32 for ImageData.data
-      out[i] = 0xff000000 | (b << 16) | (g << 8) | r;
+      out[i] = this.colorLut[r5 | (g5 << 5) | (b5 << 10)];
     }
     ctx.putImageData(this.imageData, 0, 0);
   }

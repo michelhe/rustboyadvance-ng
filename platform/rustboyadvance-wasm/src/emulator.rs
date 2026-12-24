@@ -1,5 +1,5 @@
 use bit::BitIndex;
-use js_sys::{Float32Array, Reflect, Uint8Array, Uint8ClampedArray, Uint16Array};
+use js_sys::{Float32Array, Reflect, Uint8Array, Uint8ClampedArray, Uint16Array, Uint32Array};
 use rustboyadvance_core::keypad as gba_keypad;
 use rustboyadvance_core::prelude::*;
 use rustboyadvance_utils::audio::SampleConsumer;
@@ -7,6 +7,8 @@ use rustboyadvance_utils::{Consumer, Observer};
 use wasm_bindgen::Clamped;
 use wasm_bindgen::prelude::*;
 use web_sys::CanvasRenderingContext2d;
+
+use crate::color_profile::{ColorLut, ColorProfile};
 
 const BIOS_SIZE_BYTES: usize = 0x4000;
 const DEFAULT_SAMPLE_RATE: u32 = 44_100;
@@ -17,15 +19,13 @@ pub struct Emulator {
     audio_consumer: SampleConsumer,
     frame: Option<Box<[u8]>>,
     image_data: Option<(web_sys::ImageData, Uint8ClampedArray)>,
+    color_lut: ColorLut,
 }
 
-fn translate_frame_to_u8(input_fb: &[u32], out_fb: &mut [u8]) {
+fn translate_frame_to_u8(input_fb: &[u32], color_lut: &ColorLut, out_fb: &mut [u8]) {
     let (chunks, _) = out_fb.as_chunks_mut::<4>();
-    for (pixel, out) in input_fb.iter().zip(chunks.iter_mut()) {
-        out[0] = ((pixel >> 16) & 0xff) as u8;
-        out[1] = ((pixel >> 8) & 0xff) as u8;
-        out[2] = (pixel & 0xff) as u8;
-        out[3] = 255;
+    for (&pixel, out) in input_fb.iter().zip(chunks.iter_mut()) {
+        *out = color_lut.rgba(pixel);
     }
 }
 
@@ -67,6 +67,7 @@ impl Emulator {
             audio_consumer,
             frame: Some(vec![0; 240 * 160 * 4].into_boxed_slice()),
             image_data: None,
+            color_lut: ColorLut::new(ColorProfile::default()),
         })
     }
 
@@ -100,7 +101,7 @@ impl Emulator {
 
     pub fn render_frame(&mut self, ctx: &CanvasRenderingContext2d) -> Result<(), JsValue> {
         let mut frame = self.frame.take().unwrap();
-        translate_frame_to_u8(self.gba.get_frame_buffer(), &mut frame);
+        translate_frame_to_u8(self.gba.get_frame_buffer(), &self.color_lut, &mut frame);
 
         let result = (|| -> Result<(), JsValue> {
             if let Some((image_data, data_view)) = &self.image_data {
@@ -122,6 +123,16 @@ impl Emulator {
 
         self.frame.replace(frame);
         result
+    }
+
+    /// Sets how `render_frame` colors the canvas. The framebuffer itself stays raw.
+    pub fn set_color_profile(&mut self, profile: ColorProfile) {
+        self.color_lut = ColorLut::new(profile);
+    }
+
+    /// Returns the active color table so rewind frames can be drawn exactly like live ones.
+    pub fn get_color_lut(&self) -> Uint32Array {
+        Uint32Array::from(self.color_lut.as_slice())
     }
 
     pub fn run_frame(&mut self, ctx: &CanvasRenderingContext2d) -> Result<(), JsValue> {
